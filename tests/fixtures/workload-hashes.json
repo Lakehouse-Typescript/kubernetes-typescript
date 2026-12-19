@@ -1,0 +1,1053 @@
+[
+  {
+    "template": {},
+    "hashes": {
+      "0": "98789f664",
+      "1": "6554565b97",
+      "nil": "54f4c57dcb"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": null
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": null
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "56fdcc77f7",
+      "1": "56fdcc77f6",
+      "nil": "857764c5b7"
+    },
+    "watchHashes": {
+      "0": "98789f664",
+      "1": "6554565b97",
+      "nil": "54f4c57dcb"
+    }
+  },
+  {
+    "template": {
+      "metadata": {
+        "labels": {
+          "app": "web"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx"
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "566fff795b",
+      "1": "6cfbb99f8f",
+      "nil": "969cd65dd"
+    },
+    "encoded": {
+      "metadata": {
+        "labels": {
+          "app": "web"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx",
+            "resources": {}
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {
+            "labels": {
+              "app": "web"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "image": "nginx",
+                "name": "web",
+                "resources": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "5f874d8dff",
+      "1": "5f874d8dfd",
+      "nil": "8495fb4b85"
+    },
+    "watchHashes": {
+      "0": "566fff795b",
+      "1": "6cfbb99f8f",
+      "nil": "969cd65dd"
+    }
+  },
+  {
+    "template": {
+      "metadata": {
+        "annotations": {
+          "foo": "bar"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx:1",
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "5865975b86",
+      "1": "6fdd5f84c9",
+      "nil": "7d5ffccf58"
+    },
+    "encoded": {
+      "metadata": {
+        "annotations": {
+          "foo": "bar"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "nginx:1",
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "64Mi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {
+            "annotations": {
+              "foo": "bar"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "image": "nginx:1",
+                "name": "web",
+                "resources": {
+                  "requests": {
+                    "cpu": "100m",
+                    "memory": "64Mi"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "f8b8d4c98",
+      "1": "f8b8d4c99",
+      "nil": "5864654bcd"
+    },
+    "watchHashes": {
+      "0": "5865975b86",
+      "1": "6fdd5f84c9",
+      "nil": "7d5ffccf58"
+    }
+  },
+  {
+    "template": {
+      "metadata": {
+        "labels": {},
+        "annotations": {}
+      },
+      "spec": {
+        "containers": [],
+        "volumes": [],
+        "hostNetwork": true,
+        "terminationGracePeriodSeconds": 0
+      }
+    },
+    "hashes": {
+      "0": "845584f788",
+      "1": "56d75488d5",
+      "nil": "f5c967d8"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": [],
+        "terminationGracePeriodSeconds": 0,
+        "hostNetwork": true
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [],
+            "hostNetwork": true,
+            "terminationGracePeriodSeconds": 0
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "75cd9877cb",
+      "1": "75cd9877cc",
+      "nil": "b8777fdc6"
+    },
+    "watchHashes": {
+      "0": "6f9cc5c87",
+      "1": "74684cbb4b",
+      "nil": "6dd9489b75"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "example",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "protocol": "TCP"
+              }
+            ],
+            "readinessProbe": {
+              "httpGet": {
+                "path": "/ready",
+                "port": "http"
+              },
+              "initialDelaySeconds": 2
+            },
+            "livenessProbe": {
+              "tcpSocket": {
+                "port": 8080
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "fc7654474",
+      "1": "697fdc68b7",
+      "nil": "5865cbc594"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": [
+          {
+            "name": "web",
+            "image": "example",
+            "ports": [
+              {
+                "containerPort": 8080,
+                "protocol": "TCP"
+              }
+            ],
+            "resources": {},
+            "livenessProbe": {
+              "tcpSocket": {
+                "port": 8080
+              }
+            },
+            "readinessProbe": {
+              "httpGet": {
+                "path": "/ready",
+                "port": "http"
+              },
+              "initialDelaySeconds": 2
+            }
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [
+              {
+                "image": "example",
+                "livenessProbe": {
+                  "tcpSocket": {
+                    "port": 8080
+                  }
+                },
+                "name": "web",
+                "ports": [
+                  {
+                    "containerPort": 8080,
+                    "protocol": "TCP"
+                  }
+                ],
+                "readinessProbe": {
+                  "httpGet": {
+                    "path": "/ready",
+                    "port": "http"
+                  },
+                  "initialDelaySeconds": 2
+                },
+                "resources": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "55cd597b5d",
+      "1": "55cd597b5f",
+      "nil": "88fb6647d"
+    },
+    "watchHashes": {
+      "0": "fc7654474",
+      "1": "697fdc68b7",
+      "nil": "5865cbc594"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "volumes": [
+          {
+            "name": "data",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "config",
+            "configMap": {
+              "name": "config",
+              "defaultMode": 420
+            }
+          }
+        ],
+        "containers": [
+          {
+            "name": "app",
+            "volumeMounts": [
+              {
+                "name": "data",
+                "mountPath": "/data",
+                "readOnly": true
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "9c9bc7c5",
+      "1": "6cd9dc6678",
+      "nil": "cdf6f8b79"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "volumes": [
+          {
+            "name": "data",
+            "emptyDir": {
+              "medium": "Memory",
+              "sizeLimit": "1Gi"
+            }
+          },
+          {
+            "name": "config",
+            "configMap": {
+              "name": "config",
+              "defaultMode": 420
+            }
+          }
+        ],
+        "containers": [
+          {
+            "name": "app",
+            "resources": {},
+            "volumeMounts": [
+              {
+                "name": "data",
+                "readOnly": true,
+                "mountPath": "/data"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "resources": {},
+                "volumeMounts": [
+                  {
+                    "mountPath": "/data",
+                    "name": "data",
+                    "readOnly": true
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "emptyDir": {
+                  "medium": "Memory",
+                  "sizeLimit": "1Gi"
+                },
+                "name": "data"
+              },
+              {
+                "configMap": {
+                  "defaultMode": 420,
+                  "name": "config"
+                },
+                "name": "config"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "7d66d958cd",
+      "1": "7d66d958cf",
+      "nil": "8657cd57cd"
+    },
+    "watchHashes": {
+      "0": "9c9bc7c5",
+      "1": "6cd9dc6678",
+      "nil": "cdf6f8b79"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "initContainers": [
+          {
+            "name": "init",
+            "env": [
+              {
+                "name": "POD",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "metadata.name"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "containers": [
+          {
+            "name": "app",
+            "securityContext": {
+              "runAsUser": 1000,
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "96cf56dc",
+      "1": "6cd54fb594",
+      "nil": "b65fbd84c"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "initContainers": [
+          {
+            "name": "init",
+            "env": [
+              {
+                "name": "POD",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "metadata.name"
+                  }
+                }
+              }
+            ],
+            "resources": {}
+          }
+        ],
+        "containers": [
+          {
+            "name": "app",
+            "resources": {},
+            "securityContext": {
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "runAsUser": 1000,
+              "allowPrivilegeEscalation": false
+            }
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "resources": {},
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "runAsUser": 1000
+                }
+              }
+            ],
+            "initContainers": [
+              {
+                "env": [
+                  {
+                    "name": "POD",
+                    "valueFrom": {
+                      "fieldRef": {
+                        "fieldPath": "metadata.name"
+                      }
+                    }
+                  }
+                ],
+                "name": "init",
+                "resources": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "bbb8857bc",
+      "1": "bbb8857bb",
+      "nil": "698c9d9d65"
+    },
+    "watchHashes": {
+      "0": "96cf56dc",
+      "1": "6cd54fb594",
+      "nil": "b65fbd84c"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "zone",
+                      "operator": "In",
+                      "values": [
+                        "a",
+                        "b"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "tolerations": [
+          {
+            "key": "dedicated",
+            "operator": "Exists",
+            "effect": "NoSchedule",
+            "tolerationSeconds": 12
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "6996d4888",
+      "1": "5d65f86dcc",
+      "nil": "6785cf448"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": null,
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "zone",
+                      "operator": "In",
+                      "values": [
+                        "a",
+                        "b"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "tolerations": [
+          {
+            "key": "dedicated",
+            "operator": "Exists",
+            "effect": "NoSchedule",
+            "tolerationSeconds": 12
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "affinity": {
+              "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                  "nodeSelectorTerms": [
+                    {
+                      "matchExpressions": [
+                        {
+                          "key": "zone",
+                          "operator": "In",
+                          "values": [
+                            "a",
+                            "b"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "containers": null,
+            "tolerations": [
+              {
+                "effect": "NoSchedule",
+                "key": "dedicated",
+                "operator": "Exists",
+                "tolerationSeconds": 12
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "85fd944df",
+      "1": "85fd944dd",
+      "nil": "54fffc46c9"
+    },
+    "watchHashes": {
+      "0": "6996d4888",
+      "1": "5d65f86dcc",
+      "nil": "6785cf448"
+    }
+  },
+  {
+    "template": {
+      "metadata": {
+        "labels": {
+          "z": "last",
+          "é": "unicode",
+          "a": "first"
+        },
+        "creationTimestamp": "2024-01-02T03:04:05Z"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "a",
+            "env": [
+              {
+                "name": "X",
+                "value": "line\n🍀"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "7888d56fd4",
+      "1": "c5b94d55c",
+      "nil": "76fbf6b6b4"
+    },
+    "encoded": {
+      "metadata": {
+        "creationTimestamp": "2024-01-02T03:04:05Z",
+        "labels": {
+          "a": "first",
+          "z": "last",
+          "é": "unicode"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "a",
+            "env": [
+              {
+                "name": "X",
+                "value": "line\n🍀"
+              }
+            ],
+            "resources": {}
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {
+            "creationTimestamp": "2024-01-02T03:04:05Z",
+            "labels": {
+              "a": "first",
+              "z": "last",
+              "é": "unicode"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "env": [
+                  {
+                    "name": "X",
+                    "value": "line\n🍀"
+                  }
+                ],
+                "name": "a",
+                "resources": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "59f66986c5",
+      "1": "59f66986c4",
+      "nil": "7b987575c"
+    },
+    "watchHashes": {
+      "0": "7888d56fd4",
+      "1": "c5b94d55c",
+      "nil": "76fbf6b6b4"
+    }
+  },
+  {
+    "template": {
+      "metadata": {
+        "managedFields": [
+          {
+            "manager": "example",
+            "operation": "Update",
+            "fieldsV1": {
+              "f:spec": {
+                "f:containers": {}
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "67df5bf58f",
+      "1": "d6694bc5b",
+      "nil": "659f9d8b49"
+    },
+    "encoded": {
+      "metadata": {
+        "managedFields": [
+          {
+            "manager": "example",
+            "operation": "Update",
+            "fieldsV1": {
+              "f:spec": {
+                "f:containers": {}
+              }
+            }
+          }
+        ]
+      },
+      "spec": {
+        "containers": null
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {
+            "managedFields": [
+              {
+                "fieldsV1": {
+                  "f:spec": {
+                    "f:containers": {}
+                  }
+                },
+                "manager": "example",
+                "operation": "Update"
+              }
+            ]
+          },
+          "spec": {
+            "containers": null
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "7dd6d4557",
+      "1": "7dd6d4556",
+      "nil": "6b499f9479"
+    },
+    "watchHashes": {
+      "0": "67df5bf58f",
+      "1": "d6694bc5b",
+      "nil": "659f9d8b49"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "app",
+            "resources": {
+              "requests": {
+                "cpu": "0.0000000001",
+                "memory": "1.5Gi",
+                "example.com/units": "12345678901234567890"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "hashes": {
+      "0": "85cff79fc",
+      "1": "758b6fd8b4",
+      "nil": "666c649785"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": [
+          {
+            "name": "app",
+            "resources": {
+              "requests": {
+                "cpu": "1n",
+                "example.com/units": "12345678901234567890",
+                "memory": "1536Mi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "resources": {
+                  "requests": {
+                    "cpu": "1n",
+                    "example.com/units": "12345678901234567890",
+                    "memory": "1536Mi"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "66675c8f7c",
+      "1": "66675c8f7b",
+      "nil": "7db98446c9"
+    },
+    "watchHashes": {
+      "0": "566d7d5d8d",
+      "1": "6cf94886d5",
+      "nil": "76bd96c444"
+    }
+  },
+  {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "app",
+            "resources": {
+              "limits": {
+                "cpu": "1e3",
+                "memory": "1000m"
+              }
+            }
+          }
+        ],
+        "dnsConfig": {
+          "options": [
+            {
+              "name": "ndots",
+              "value": "2"
+            }
+          ]
+        }
+      }
+    },
+    "hashes": {
+      "0": "56b7f8584c",
+      "1": "7ff668b6c4",
+      "nil": "74587fc947"
+    },
+    "encoded": {
+      "metadata": {},
+      "spec": {
+        "containers": [
+          {
+            "name": "app",
+            "resources": {
+              "limits": {
+                "cpu": "1e3",
+                "memory": "1"
+              }
+            }
+          }
+        ],
+        "dnsConfig": {
+          "options": [
+            {
+              "name": "ndots",
+              "value": "2"
+            }
+          ]
+        }
+      }
+    },
+    "revision": {
+      "spec": {
+        "template": {
+          "$patch": "replace",
+          "metadata": {},
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "resources": {
+                  "limits": {
+                    "cpu": "1e3",
+                    "memory": "1"
+                  }
+                }
+              }
+            ],
+            "dnsConfig": {
+              "options": [
+                {
+                  "name": "ndots",
+                  "value": "2"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "revisionHashes": {
+      "0": "5d8f8f8c47",
+      "1": "5d8f8f8c46",
+      "nil": "6896f7dd65"
+    },
+    "watchHashes": {
+      "0": "674ff4fdc8",
+      "1": "7dcb9c674c",
+      "nil": "565c55b8bb"
+    }
+  }
+]

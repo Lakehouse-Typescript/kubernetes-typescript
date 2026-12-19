@@ -1,0 +1,2485 @@
+{
+  "source": "k8s.io/apiserver v0.37.0 library.Format(), github.com/google/cel-go v0.29.2",
+  "cases": [
+    {
+      "expression": "format.dns1123Label().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must not contain dots"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters|a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Label().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 253 characters"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123Subdomain().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters|a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035Label().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must be non-empty|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "prefix part must be non-empty|name part must be non-empty|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label key must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]') with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must be non-empty|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "prefix part must be non-empty"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "prefix part a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must be no more than 63 bytes"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must be no more than 63 bytes"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must be no more than 63 bytes|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "prefix part must be non-empty"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label key must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]') with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label key must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]') with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "prefix part must be non-empty|name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"
+    },
+    {
+      "expression": "format.qualifiedName().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label key must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]') with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must not contain dots"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters|a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123LabelPrefix().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 253 characters"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1123SubdomainPrefix().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 characters|a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.dns1035LabelPrefix().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 bytes"
+    },
+    {
+      "expression": "format.labelValue().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 bytes"
+    },
+    {
+      "expression": "format.labelValue().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "must be no more than 63 bytes|a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.labelValue().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.labelValue().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')"
+    },
+    {
+      "expression": "format.uri().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"\": empty url"
+    },
+    {
+      "expression": "format.uri().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"BAD value!\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"1\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"-\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a-\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"1-\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"ab-\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a.b\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a..b\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"abc-123\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"My_Name\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"example.com/Name\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uri().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a/b/c\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a/\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uri().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"BAD.example/name!\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"éééééééééééééééééééééééééééééééééééééééé\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"123e4567-e89b-12d3-a456-426614174000\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"123e4567e89b12d3a456426614174000\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"aGVsbG8=\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"YWJj\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"a===\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"2024-02-29\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"2023-02-29\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"0000-01-01\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"2024-01-01T00:00:00Z\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"2024-01-01t23:59:59+99:99\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"2024-01-01T24:00:00Z\": invalid URI for request"
+    },
+    {
+      "expression": "format.uri().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uri().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uri().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"http://a:b:c/\": invalid port \":b:c\" after host"
+    },
+    {
+      "expression": "format.uri().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"/a%zz\": invalid URL escape \"%zz\""
+    },
+    {
+      "expression": "format.uri().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "parse \"http://a b/\": invalid character \" \" in host name"
+    },
+    {
+      "expression": "format.uuid().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uuid().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.uuid().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.uuid().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "does not match the UUID format"
+    },
+    {
+      "expression": "format.byte().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.byte().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.byte().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.byte().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.byte().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.byte().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid base64"
+    },
+    {
+      "expression": "format.date().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.date().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.date().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.date().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid date"
+    },
+    {
+      "expression": "format.datetime().validate(\"\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"BAD value!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"1\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"1-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"ab-\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a.b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a..b\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"abc-123\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"My_Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"example.com/Name\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a/b/c\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"BAD.example/name!\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"éééééééééééééééééééééééééééééééééééééééé\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"123e4567-e89b-12d3-a456-426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"123e4567e89b12d3a456426614174000\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"aGVsbG8=\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"YWJj\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"a===\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"2024-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"2023-02-29\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"0000-01-01\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"2024-01-01T00:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.datetime().validate(\"2024-01-01t23:59:59+99:99\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "format.datetime().validate(\"2024-01-01T24:00:00Z\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"/path\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"https://example.com/a\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"http://a:b:c/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"/a%zz\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.datetime().validate(\"http://a b/\").orValue([]).join(\"|\")",
+      "type": "string",
+      "value": "invalid datetime"
+    },
+    {
+      "expression": "format.named(\"dns1123Label\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"dns1123Subdomain\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"dns1035Label\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"qualifiedName\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"dns1123LabelPrefix\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"dns1123SubdomainPrefix\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"dns1035LabelPrefix\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"labelValue\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"uri\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"uuid\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"byte\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"date\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"datetime\").hasValue()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "format.named(\"unknown\").hasValue()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "format.named(\"\").hasValue()",
+      "type": "bool",
+      "value": "false"
+    }
+  ]
+}

@@ -1,0 +1,2239 @@
+{
+  "source": "k8s.io/apiserver v0.37.0 library.URLs(), github.com/google/cel-go v0.29.2",
+  "cases": [
+    {
+      "expression": "isURL(\"\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"\").getQuery()) ? url(\"\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"*\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"*\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"*\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"*\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"*\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"*\").getEscapedPath()",
+      "type": "string",
+      "value": "*"
+    },
+    {
+      "expression": "url(\"*\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"*\").getQuery()) ? url(\"*\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/\").getQuery()) ? url(\"/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"//\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"//\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"//\").getQuery()) ? url(\"//\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"///\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"///\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///\").getEscapedPath()",
+      "type": "string",
+      "value": "///"
+    },
+    {
+      "expression": "url(\"///\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"///\").getQuery()) ? url(\"///\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"//example.com/path\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"//example.com/path\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//example.com/path\").getHost()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"//example.com/path\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"//example.com/path\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"//example.com/path\").getEscapedPath()",
+      "type": "string",
+      "value": "/path"
+    },
+    {
+      "expression": "url(\"//example.com/path\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"//example.com/path\").getQuery()) ? url(\"//example.com/path\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"///example/path\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"///example/path\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///example/path\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///example/path\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///example/path\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"///example/path\").getEscapedPath()",
+      "type": "string",
+      "value": "///example/path"
+    },
+    {
+      "expression": "url(\"///example/path\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"///example/path\").getQuery()) ? url(\"///example/path\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"relative\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"relative\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"relative\").getQuery()) ? url(\"relative\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"../a\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"../a\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"../a\").getQuery()) ? url(\"../a\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"a:b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"a:b\").getScheme()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"a:b\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:b\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:b\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:b\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:b\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"a:b\").getQuery()) ? url(\"a:b\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"a:\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"a:\").getScheme()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"a:\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"a:\").getQuery()) ? url(\"a:\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"a:/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"a:/\").getScheme()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"a:/\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:/\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"a:/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"a:/\").getQuery()) ? url(\"a:/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"a://\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"a://\").getScheme()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"a://\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a://\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a://\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a://\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a://\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"a://\").getQuery()) ? url(\"a://\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"a:///x\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"a:///x\").getScheme()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"a:///x\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:///x\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:///x\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"a:///x\").getEscapedPath()",
+      "type": "string",
+      "value": "/x"
+    },
+    {
+      "expression": "url(\"a:///x\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"a:///x\").getQuery()) ? url(\"a:///x\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"mailto:a@b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getScheme()",
+      "type": "string",
+      "value": "mailto"
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"mailto:a@b\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"mailto:a@b\").getQuery()) ? url(\"mailto:a@b\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getHost()",
+      "type": "string",
+      "value": "EXAMPLE.COM:80"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getHostname()",
+      "type": "string",
+      "value": "EXAMPLE.COM"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getPort()",
+      "type": "string",
+      "value": "80"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getEscapedPath()",
+      "type": "string",
+      "value": "/a%2fb"
+    },
+    {
+      "expression": "url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getQuery().size()",
+      "type": "int",
+      "value": "1"
+    },
+    {
+      "expression": "(\"q\" in url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getQuery()) ? url(\"HTTP://EXAMPLE.COM:80/a%2fb?q=one&q=two#frag\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": "one|two"
+    },
+    {
+      "expression": "isURL(\"https://example.com\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://example.com\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://example.com\").getHost()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://example.com\").getQuery()) ? url(\"https://example.com\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"https://example.com:\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://example.com:\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://example.com:\").getHost()",
+      "type": "string",
+      "value": "example.com:"
+    },
+    {
+      "expression": "url(\"https://example.com:\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com:\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com:\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com:\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://example.com:\").getQuery()) ? url(\"https://example.com:\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"https://example.com:99999/path\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getHost()",
+      "type": "string",
+      "value": "example.com:99999"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getPort()",
+      "type": "string",
+      "value": "99999"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getEscapedPath()",
+      "type": "string",
+      "value": "/path"
+    },
+    {
+      "expression": "url(\"https://example.com:99999/path\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://example.com:99999/path\").getQuery()) ? url(\"https://example.com:99999/path\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://a:b:c/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a:b:c/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://a:b:c/\").getQuery()) ? url(\"http://a:b:c/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"postgres://a:1,b:2/db\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getScheme()",
+      "type": "string",
+      "value": "postgres"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getHost()",
+      "type": "string",
+      "value": "a:1,b:2"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getHostname()",
+      "type": "string",
+      "value": "a:1,b"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getPort()",
+      "type": "string",
+      "value": "2"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getEscapedPath()",
+      "type": "string",
+      "value": "/db"
+    },
+    {
+      "expression": "url(\"postgres://a:1,b:2/db\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"postgres://a:1,b:2/db\").getQuery()) ? url(\"postgres://a:1,b:2/db\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[::1]:80/a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getHost()",
+      "type": "string",
+      "value": "[::1]:80"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getHostname()",
+      "type": "string",
+      "value": "::1"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getPort()",
+      "type": "string",
+      "value": "80"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getEscapedPath()",
+      "type": "string",
+      "value": "/a"
+    },
+    {
+      "expression": "url(\"http://[::1]:80/a\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://[::1]:80/a\").getQuery()) ? url(\"http://[::1]:80/a\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[2001:db8::1]/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getHost()",
+      "type": "string",
+      "value": "[2001:db8::1]"
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getHostname()",
+      "type": "string",
+      "value": "2001:db8::1"
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://[2001:db8::1]/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://[2001:db8::1]/\").getQuery()) ? url(\"http://[2001:db8::1]/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[::ffff:192.0.2.1]/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getHost()",
+      "type": "string",
+      "value": "[::ffff:192.0.2.1]"
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getHostname()",
+      "type": "string",
+      "value": "::ffff:192.0.2.1"
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://[::ffff:192.0.2.1]/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://[::ffff:192.0.2.1]/\").getQuery()) ? url(\"http://[::ffff:192.0.2.1]/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[fe80::1%25eth0]/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getHost()",
+      "type": "string",
+      "value": "[fe80::1%eth0]"
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getHostname()",
+      "type": "string",
+      "value": "fe80::1%eth0"
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://[fe80::1%25eth0]/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://[fe80::1%25eth0]/\").getQuery()) ? url(\"http://[fe80::1%25eth0]/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[127.0.0.1]/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[127.0.0.1]/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://[127.0.0.1]/\").getQuery()) ? url(\"http://[127.0.0.1]/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://[bad]/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[bad]/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://[bad]/\").getQuery()) ? url(\"http://[bad]/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://a b/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a b/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://a b/\").getQuery()) ? url(\"http://a b/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://a%20b/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%20b/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://a%20b/\").getQuery()) ? url(\"http://a%20b/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://a%2Fb/\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a%2Fb/\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://a%2Fb/\").getQuery()) ? url(\"http://a%2Fb/\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://%C3%A9.com/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getHost()",
+      "type": "string",
+      "value": "é.com"
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getHostname()",
+      "type": "string",
+      "value": "é.com"
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://%C3%A9.com/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://%C3%A9.com/\").getQuery()) ? url(\"http://%C3%A9.com/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://é.com/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://é.com/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://é.com/\").getHost()",
+      "type": "string",
+      "value": "é.com"
+    },
+    {
+      "expression": "url(\"http://é.com/\").getHostname()",
+      "type": "string",
+      "value": "é.com"
+    },
+    {
+      "expression": "url(\"http://é.com/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://é.com/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://é.com/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://é.com/\").getQuery()) ? url(\"http://é.com/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://user:pass@host/path\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getHost()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getHostname()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getEscapedPath()",
+      "type": "string",
+      "value": "/path"
+    },
+    {
+      "expression": "url(\"http://user:pass@host/path\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://user:pass@host/path\").getQuery()) ? url(\"http://user:pass@host/path\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://a@b@host/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getHost()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getHostname()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://a@b@host/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://a@b@host/\").getQuery()) ? url(\"http://a@b@host/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://user%40x@host/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getHost()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getHostname()",
+      "type": "string",
+      "value": "host"
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://user%40x@host/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://user%40x@host/\").getQuery()) ? url(\"http://user%40x@host/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://a#frag\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://a#frag\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://a#frag\").getQuery()) ? url(\"http://a#frag\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://a/#frag\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getHost()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getHostname()",
+      "type": "string",
+      "value": "a"
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://a/#frag\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://a/#frag\").getQuery()) ? url(\"http://a/#frag\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a b\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a b\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a b\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a b\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a b\").getEscapedPath()",
+      "type": "string",
+      "value": "/a%20b"
+    },
+    {
+      "expression": "url(\"/a b\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a b\").getQuery()) ? url(\"/a b\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a%2fb\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a%2fb\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb\").getEscapedPath()",
+      "type": "string",
+      "value": "/a%2fb"
+    },
+    {
+      "expression": "url(\"/a%2fb\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a%2fb\").getQuery()) ? url(\"/a%2fb\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a%20b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a%20b\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%20b\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%20b\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%20b\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%20b\").getEscapedPath()",
+      "type": "string",
+      "value": "/a%20b"
+    },
+    {
+      "expression": "url(\"/a%20b\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a%20b\").getQuery()) ? url(\"/a%20b\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a%2fb é\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getEscapedPath()",
+      "type": "string",
+      "value": "/a/b%20%C3%A9"
+    },
+    {
+      "expression": "url(\"/a%2fb é\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a%2fb é\").getQuery()) ? url(\"/a%2fb é\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a[foo]\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a[foo]\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a[foo]\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a[foo]\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a[foo]\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a[foo]\").getEscapedPath()",
+      "type": "string",
+      "value": "/a[foo]"
+    },
+    {
+      "expression": "url(\"/a[foo]\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a[foo]\").getQuery()) ? url(\"/a[foo]\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a!$&'()*+,;=:@\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getEscapedPath()",
+      "type": "string",
+      "value": "/a!$&'()*+,;=:@"
+    },
+    {
+      "expression": "url(\"/a!$&'()*+,;=:@\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a!$&'()*+,;=:@\").getQuery()) ? url(\"/a!$&'()*+,;=:@\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a%\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"/a%\").getQuery()) ? url(\"/a%\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"/a%2\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%2\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"/a%2\").getQuery()) ? url(\"/a%2\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"/a%zz\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a%zz\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"/a%zz\").getQuery()) ? url(\"/a%zz\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"/a?q=%zz\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getEscapedPath()",
+      "type": "string",
+      "value": "/a"
+    },
+    {
+      "expression": "url(\"/a?q=%zz\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a?q=%zz\").getQuery()) ? url(\"/a?q=%zz\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a?q=one+two&q=three%20four&empty&x=1;2\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getEscapedPath()",
+      "type": "string",
+      "value": "/a"
+    },
+    {
+      "expression": "url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getQuery().size()",
+      "type": "int",
+      "value": "2"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getQuery()) ? url(\"/a?q=one+two&q=three%20four&empty&x=1;2\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": "one two|three four"
+    },
+    {
+      "expression": "isURL(\"/a#frag%zz\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a#frag%zz\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"/a#frag%zz\").getQuery()) ? url(\"/a#frag%zz\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"/a#frag\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"/a#frag\").getScheme()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a#frag\").getHost()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a#frag\").getHostname()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a#frag\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"/a#frag\").getEscapedPath()",
+      "type": "string",
+      "value": "/a"
+    },
+    {
+      "expression": "url(\"/a#frag\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"/a#frag\").getQuery()) ? url(\"/a#frag\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"/a\\n\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"/a\\n\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"/a\\n\").getQuery()) ? url(\"/a\\n\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"https://example.com/path?x=1#fragment\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getHost()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getEscapedPath()",
+      "type": "string",
+      "value": "/path"
+    },
+    {
+      "expression": "url(\"https://example.com/path?x=1#fragment\").getQuery().size()",
+      "type": "int",
+      "value": "1"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://example.com/path?x=1#fragment\").getQuery()) ? url(\"https://example.com/path?x=1#fragment\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"https://example.com/path#frag?x=1\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getHost()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getHostname()",
+      "type": "string",
+      "value": "example.com"
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getEscapedPath()",
+      "type": "string",
+      "value": "/path"
+    },
+    {
+      "expression": "url(\"https://example.com/path#frag?x=1\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://example.com/path#frag?x=1\").getQuery()) ? url(\"https://example.com/path#frag?x=1\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://host:abc\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:abc\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://host:abc\").getQuery()) ? url(\"http://host:abc\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://host:1:2\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://host:1:2\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://host:1:2\").getQuery()) ? url(\"http://host:1:2\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://host]\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://host]\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://host]\").getHost()",
+      "type": "string",
+      "value": "host]"
+    },
+    {
+      "expression": "url(\"http://host]\").getHostname()",
+      "type": "string",
+      "value": "host]"
+    },
+    {
+      "expression": "url(\"http://host]\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://host]\").getEscapedPath()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"http://host]\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://host]\").getQuery()) ? url(\"http://host]\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"http://[::1]extra\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getScheme()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getHost()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getHostname()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getPort()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getEscapedPath()"
+    },
+    {
+      "error": "eval",
+      "expression": "url(\"http://[::1]extra\").getQuery().size()"
+    },
+    {
+      "error": "eval",
+      "expression": "(\"q\" in url(\"http://[::1]extra\").getQuery()) ? url(\"http://[::1]extra\").getQuery()[\"q\"].join(\"|\") : \"\""
+    },
+    {
+      "expression": "isURL(\"http://[::1%25eth%20x]:123/\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getScheme()",
+      "type": "string",
+      "value": "http"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getHost()",
+      "type": "string",
+      "value": "[::1%eth x]:123"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getHostname()",
+      "type": "string",
+      "value": "::1%eth x"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getPort()",
+      "type": "string",
+      "value": "123"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"http://[::1%25eth%20x]:123/\").getQuery().size()",
+      "type": "int",
+      "value": "0"
+    },
+    {
+      "expression": "(\"q\" in url(\"http://[::1%25eth%20x]:123/\").getQuery()) ? url(\"http://[::1%25eth%20x]:123/\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "isURL(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getScheme()",
+      "type": "string",
+      "value": "https"
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getHost()",
+      "type": "string",
+      "value": "x"
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getHostname()",
+      "type": "string",
+      "value": "x"
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getPort()",
+      "type": "string",
+      "value": ""
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getEscapedPath()",
+      "type": "string",
+      "value": "/"
+    },
+    {
+      "expression": "url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getQuery().size()",
+      "type": "int",
+      "value": "3"
+    },
+    {
+      "expression": "(\"q\" in url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getQuery()) ? url(\"https://x/?=x&&a=1&a=2&bad=%zz&ok=3\").getQuery()[\"q\"].join(\"|\") : \"\"",
+      "type": "string",
+      "value": ""
+    }
+  ]
+}

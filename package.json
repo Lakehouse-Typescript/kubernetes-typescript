@@ -1,0 +1,82 @@
+{
+  "name": "kubernetes-typescript",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "A Kubernetes-compatible cluster implementation in TypeScript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/kubernetes-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/kubernetes-typescript#readme",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "kubernetes-typescript": "./bin/kubernetes-typescript.js",
+    "kubernetes-typescript-node": "./bin/kubernetes-typescript-node.js",
+    "kubernetes-typescript-proxy": "./bin/kubernetes-typescript-proxy.js",
+    "kubernetes-typescript-backup": "./bin/kubernetes-typescript-backup.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "docs",
+    "upstream/gnostic",
+    "upstream/v1.36",
+    "upstream/v1.37",
+    "README.md",
+    "ROADMAP.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "start": "node dist/main.js",
+    "start:node": "node dist/node/main.js",
+    "start:proxy": "node dist/node/service-proxy-main.js",
+    "backup": "node dist/backup-main.js",
+    "dev": "tsx watch src/main.ts",
+    "dev:node": "tsx watch src/node/main.ts",
+    "dev:proxy": "tsx watch src/node/service-proxy-main.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "coverage": "c8 --check-coverage tsx --test --test-concurrency=4 tests/*.test.ts",
+    "test:conformance": "tsx --test tests/cluster-conformance.test.ts",
+    "test:live": "tsx --test tests/live-cluster-conformance.test.ts",
+    "test:cri": "tsx --test tests/real-cri-conformance.test.ts",
+    "test:cri:isolated": "bash scripts/real-cri-smoke.sh",
+    "test:cluster:isolated": "KUBERNETES_SMOKE_CLUSTER=true bash scripts/real-cri-smoke.sh",
+    "test:cluster:multinode": "KUBERNETES_SMOKE_CLUSTER=true KUBERNETES_SMOKE_MULTINODE=true bash scripts/real-cri-smoke.sh",
+    "conformance:report": "python3 scripts/conformance-report.py",
+    "lint": "eslint .",
+    "generate:cri-types": "proto-loader-gen-types --keepCase --longs=String --enums=String --defaults --arrays --objects --oneofs --grpcLib=@grpc/grpc-js --importFileExtension=.js --outDir=src/runtime/generated upstream/v1.37/cri-api/runtime/v1/api.proto",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@eslint/js": ">=10.0.1",
+    "@types/cross-spawn": ">=6.0.6",
+    "@types/node": ">=24.0.0",
+    "@types/ws": ">=8.18.2",
+    "c8": ">=12.0.0",
+    "eslint": ">=10.17.0",
+    "globals": ">=17.15.0",
+    "tsx": ">=4.20.0",
+    "typescript": ">=5.9.0",
+    "typescript-eslint": ">=8.76.0"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": ">=1.14.7",
+    "@grpc/proto-loader": ">=0.8.1",
+    "@marcbachmann/cel-js": ">=8.0.0",
+    "@peculiar/x509": ">=3.1.0",
+    "cross-spawn": ">=7.1.2",
+    "parse5-sax-parser": ">=8.0.1",
+    "protobufjs": ">=7.6.6",
+    "re2-wasm": ">=1.0.2",
+    "reflect-metadata": ">=0.2.2",
+    "spdy-transport": ">=3.0.0",
+    "undici": ">=7.30.5",
+    "ws": ">=8.23.2",
+    "yaml": ">=2.9.1"
+  }
+}

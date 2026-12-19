@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
+import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
+
+const registry = new ResourceRegistry();
+const pods = registry.getByPlural("pods")!, volumes = registry.getByPlural("persistentvolumes")!;
+
+function invalid(field: string, reason?: string) {
+  return (error: unknown) => error instanceof ApiError && error.details.causes?.some((cause) =>
+    cause.field === field && (reason === undefined || cause.reason === reason)) === true;
+}
+
+function pod(volumes: unknown[]) {
+  return { metadata: { name: "app" }, spec: { containers: [{ name: "app", image: "app" }], volumes } };
+}
+
+function pv(spec: Record<string, unknown>) {
+  return { metadata: { name: "disk" }, spec };
+}
+
+test("Volume sources require one source and unique DNS label names", () => {
+  const defaulted = normalizeObject(pod([{ name: "data" }]), pods, "ns");
+  assert.deepEqual(defaulted.spec?.volumes, [{ name: "data", emptyDir: {} }]);
+  assert.throws(() => normalizeObject(pod([{ name: "data", emptyDir: {}, csi: { driver: "example.com" } }]), pods, "ns"),
+    invalid("spec.volumes[0].csi", "FieldValueForbidden"));
+  assert.throws(() => normalizeObject(pod([{ name: "Bad", emptyDir: {} }]), pods, "ns"), invalid("spec.volumes[0].name"));
+  assert.throws(() => normalizeObject(pod([{ name: "data", emptyDir: {} }, { name: "data", emptyDir: {} }]), pods, "ns"),
+    invalid("spec.volumes[1].name", "FieldValueDuplicate"));
+  assert.throws(() => normalizeObject(pv({}), volumes), invalid("spec", "FieldValueRequired"));
+  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/data" }, csi: { driver: "example.com", volumeHandle: "id" } }), volumes),
+    invalid("spec.csi", "FieldValueForbidden"));
+});
+
+test("CSI volume sources validate driver, handles and secret references", () => {
+  const inline = (csi: object) => normalizeObject(pod([{ name: "data", csi }]), pods, "ns");
+  assert.doesNotThrow(() => inline({ driver: "Example.COM", nodePublishSecretRef: { name: "secret" } }));
+  assert.throws(() => inline({}), invalid("spec.volumes[0].csi.driver", "FieldValueRequired"));
+  assert.throws(() => inline({ driver: "bad_driver" }), invalid("spec.volumes[0].csi.driver"));
+  assert.throws(() => inline({ driver: "x".repeat(64) }), invalid("spec.volumes[0].csi.driver", "FieldValueTooLong"));
+  assert.throws(() => inline({ driver: "example.com", nodePublishSecretRef: { name: "Bad" } }),
+    invalid("spec.volumes[0].csi.nodePublishSecretRef.name"));
+  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com" } }), volumes), invalid("spec.csi.volumeHandle"));
+  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com", volumeHandle: "id", nodeExpandSecretRef: { name: "secret" } } }), volumes),
+    invalid("spec.csi.nodeExpandSecretRef.namespace"));
+  assert.doesNotThrow(() => normalizeObject(pv({ csi: { driver: "example.com", volumeHandle: "id",
+    controllerPublishSecretRef: { name: "secret", namespace: "ns" } } }), volumes));
+});
+
+test("Local, host, object and iSCSI volume fields follow their source rules", () => {
+  const inline = (source: object) => normalizeObject(pod([{ name: "data", ...source }]), pods, "ns");
+  assert.throws(() => inline({ hostPath: { path: "/data/../other" } }), invalid("spec.volumes[0].hostPath.path"));
+  assert.throws(() => inline({ hostPath: { path: "/data", type: "Unknown" } }), invalid("spec.volumes[0].hostPath.type"));
+  assert.throws(() => inline({ persistentVolumeClaim: {} }), invalid("spec.volumes[0].persistentVolumeClaim.claimName"));
+  assert.throws(() => inline({ secret: { secretName: "s", items: [{ key: "a", path: "../file" }] } }),
+    invalid("spec.volumes[0].secret.items[0].path"));
+  assert.throws(() => inline({ configMap: { name: "c", defaultMode: 0o1000 } }), invalid("spec.volumes[0].configMap.defaultMode"));
+  assert.throws(() => inline({ emptyDir: { sizeLimit: "-1Gi" } }), invalid("spec.volumes[0].emptyDir.sizeLimit"));
+  assert.throws(() => inline({ iscsi: { targetPortal: "server", iqn: "bad", lun: 256, chapAuthDiscovery: true } }),
+    invalid("spec.volumes[0].iscsi.iqn"));
+  assert.throws(() => inline({ iscsi: { targetPortal: "server", iqn: "iqn.2016-04.example.com:disk", lun: 0, chapAuthSession: true } }),
+    invalid("spec.volumes[0].iscsi.secretRef"));
+  assert.doesNotThrow(() => inline({ iscsi: { targetPortal: "server", iqn: "iqn.2016-04.example.com:disk", lun: 1,
+    chapAuthSession: true, secretRef: { name: "secret" } } }));
+  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/../disk" } }), volumes), invalid("spec.local.path"));
+});

@@ -1,0 +1,270 @@
+import { isRecord } from "../api/types.js";
+import type { KubernetesObject } from "../api/types.js";
+
+export class KubernetesApiError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly reason: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "KubernetesApiError";
+  }
+}
+
+export interface KubernetesList<T = KubernetesObject> {
+  apiVersion?: string;
+  kind?: string;
+  metadata?: { resourceVersion?: string; [key: string]: unknown };
+  items: T[];
+}
+
+export interface KubernetesWatchEvent {
+  type: "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK" | "ERROR" | string;
+  object: unknown;
+}
+
+interface KubernetesStatusBody {
+  kind?: unknown;
+  code?: unknown;
+  reason?: unknown;
+  message?: unknown;
+  details?: unknown;
+}
+
+function statusError(statusCode: number, value: unknown): KubernetesApiError {
+  const status = isRecord(value) ? value as KubernetesStatusBody : {};
+  const reason = typeof status.reason === "string" ? status.reason : "Unknown";
+  const message = typeof status.message === "string" ? status.message : `API request failed with HTTP ${statusCode}`;
+  const causes = isRecord(status.details) && Array.isArray(status.details.causes)
+    ? status.details.causes.filter(isRecord).flatMap((cause) => {
+        const field = typeof cause.field === "string" ? cause.field : "";
+        const detail = typeof cause.message === "string" ? cause.message : "";
+        return field || detail ? [`${field}${field && detail ? ": " : ""}${detail}`] : [];
+      }) : [];
+  return new KubernetesApiError(statusCode, reason, causes.length ? `${message}: ${causes.join("; ")}` : message);
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  const body = await response.text();
+  if (body === "") return {};
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    throw new Error(`Kubernetes API returned invalid JSON with HTTP ${response.status}`);
+  }
+}
+
+function watchResourceVersion(value: unknown): string | undefined {
+  if (!isRecord(value) || !isRecord(value.metadata)) return undefined;
+  return typeof value.metadata.resourceVersion === "string" ? value.metadata.resourceVersion : undefined;
+}
+
+function watchStatusError(value: unknown): KubernetesApiError {
+  const status = isRecord(value) ? value as KubernetesStatusBody : {};
+  const code = typeof status.code === "number" ? status.code : 500;
+  return statusError(code, value);
+}
+
+function isRetryable(error: unknown): boolean {
+  if (error instanceof KubernetesApiError) return error.statusCode === 429 || error.statusCode >= 500;
+  return error instanceof TypeError || error instanceof DOMException;
+}
+
+function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolvePromise) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolvePromise();
+    };
+    const timer = setTimeout(finish, delayMs);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+export class KubernetesApiClient {
+  private readonly baseUrl: URL;
+
+  constructor(
+    endpoint: string,
+    private readonly bearerToken: string,
+    private readonly requestTimeoutMs = 15_000,
+  ) {
+    const baseUrl = new URL(endpoint);
+    if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") {
+      throw new Error("Kubernetes API endpoint must use HTTP or HTTPS");
+    }
+    if (baseUrl.username !== "" || baseUrl.password !== "" || baseUrl.search !== "" || baseUrl.hash !== "") {
+      throw new Error("Kubernetes API endpoint must not include credentials, a query, or a fragment");
+    }
+    baseUrl.pathname = "/";
+    this.baseUrl = baseUrl;
+    if (bearerToken.trim() === "") throw new Error("Kubernetes node API bearer token must not be empty");
+    if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0) {
+      throw new Error("Kubernetes API request timeout must be a positive integer number of milliseconds");
+    }
+  }
+
+  async get<T = KubernetesObject>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(path, { method: "GET" }, signal);
+  }
+
+  async list<T = KubernetesObject>(path: string, signal?: AbortSignal): Promise<KubernetesList<T>> {
+    return this.get<KubernetesList<T>>(path, signal);
+  }
+
+  async create<T = KubernetesObject>(path: string, value: unknown, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(path, { method: "POST", body: JSON.stringify(value) }, signal);
+  }
+
+  async delete<T = KubernetesObject>(path: string, options: unknown = {}, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(path, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(options),
+    }, signal);
+  }
+
+  async patch<T = KubernetesObject>(path: string, value: unknown, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(path, {
+      method: "PATCH",
+      headers: { "content-type": "application/merge-patch+json" },
+      body: JSON.stringify(value),
+    }, signal);
+  }
+
+  async patchStatus<T = KubernetesObject>(
+    path: string,
+    resourceVersion: string | undefined,
+    status: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.patch<T>(path + "/status", {
+      metadata: resourceVersion === undefined ? {} : { resourceVersion },
+      status,
+    }, signal);
+  }
+
+  async *watch(
+    path: string,
+    query: Record<string, string>,
+    signal: AbortSignal,
+    options: { restartOnExpired?: boolean } = {},
+  ): AsyncGenerator<KubernetesWatchEvent> {
+    let resourceVersion: string | undefined = query.resourceVersion;
+    let retryDelayMs = 250;
+
+    while (!signal.aborted) {
+      const parameters = new URLSearchParams(query);
+      parameters.set("watch", "true");
+      parameters.set("allowWatchBookmarks", "true");
+      parameters.set("timeoutSeconds", "300");
+      if (resourceVersion !== undefined) parameters.set("resourceVersion", resourceVersion);
+      else parameters.delete("resourceVersion");
+
+      try {
+        const response = await fetch(this.url(path, parameters), {
+          headers: this.headers({ accept: "application/json;stream=watch" }),
+          signal,
+          cache: "no-store",
+        });
+        if (response.status === 410) {
+          await response.body?.cancel();
+          if (options.restartOnExpired) throw new KubernetesApiError(410, "Expired", "Kubernetes watch resource version expired");
+          resourceVersion = undefined;
+          retryDelayMs = 250;
+          await waitForRetry(retryDelayMs, signal);
+          continue;
+        }
+        if (!response.ok) {
+          throw statusError(response.status, await readJson(response));
+        }
+        if (response.body === null) throw new Error("Kubernetes watch response has no body");
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for await (const chunk of response.body) {
+          buffer += decoder.decode(chunk, { stream: true });
+          let newline = buffer.indexOf("\n");
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            if (line !== "") {
+              const event = JSON.parse(line) as KubernetesWatchEvent;
+              const nextResourceVersion = watchResourceVersion(event.object);
+              if (nextResourceVersion !== undefined) resourceVersion = nextResourceVersion;
+              if (event.type === "ERROR") {
+                const error = watchStatusError(event.object);
+                if (error.statusCode === 410) {
+                  resourceVersion = undefined;
+                  throw error;
+                }
+                throw error;
+              }
+              yield event;
+            }
+            newline = buffer.indexOf("\n");
+          }
+          if (signal.aborted) return;
+        }
+        buffer += decoder.decode();
+        if (buffer.trim() !== "") {
+          const event = JSON.parse(buffer) as KubernetesWatchEvent;
+          const nextResourceVersion = watchResourceVersion(event.object);
+          if (nextResourceVersion !== undefined) resourceVersion = nextResourceVersion;
+          if (event.type === "ERROR") {
+            const error = watchStatusError(event.object);
+            throw error;
+          } else {
+            yield event;
+          }
+        }
+        retryDelayMs = 250;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof KubernetesApiError && error.statusCode === 410) {
+          if (options.restartOnExpired) throw error;
+          resourceVersion = undefined;
+          retryDelayMs = 250;
+        } else if (!isRetryable(error)) throw error;
+        await waitForRetry(retryDelayMs, signal);
+        retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
+        continue;
+      }
+
+      if (!signal.aborted) await waitForRetry(retryDelayMs, signal);
+      retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
+    }
+  }
+
+  private async request<T>(path: string, init: RequestInit, signal?: AbortSignal): Promise<T> {
+    const timeout = AbortSignal.timeout(this.requestTimeoutMs);
+    const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    const response = await fetch(this.url(path), {
+      ...init,
+      headers: this.headers(init.headers),
+      signal: requestSignal,
+      cache: "no-store",
+    });
+    const value = await readJson(response);
+    if (!response.ok) throw statusError(response.status, value);
+    return value as T;
+  }
+
+  private url(path: string, query?: URLSearchParams): URL {
+    const relativePath = path.replace(/^\/+/, "");
+    const url = new URL(relativePath, this.baseUrl);
+    if (query !== undefined) url.search = query.toString();
+    return url;
+  }
+
+  private headers(extra?: HeadersInit): Headers {
+    const headers = new Headers(extra);
+    headers.set("authorization", "Bearer " + this.bearerToken);
+    headers.set("accept", headers.get("accept") ?? "application/json");
+    if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    return headers;
+  }
+}

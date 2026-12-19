@@ -1,0 +1,170 @@
+{
+  "crd": {
+    "wire": "azhzAAozChdhcGlleHRlbnNpb25zLms4cy5pby92MRIYQ3VzdG9tUmVzb3VyY2VEZWZpbml0aW9uEvUBCiQKFGV4YW1wbGVzLmV4YW1wbGUub3JnEgAaACIAKgAyADgAQgASvgEKC2V4YW1wbGUub3JnGggKABIAIgAqACIAOqABCgJ2MRABGAEikwEKkAEKABIAIgAqBm9iamVjdDIAOgBQAGAAegCQAQDqAWkKBHNwZWMSYQoAEgAiACoGb2JqZWN0MgA6AFAAYAB6AJABAOoBOgoFdmFsdWUSMQoAEgAiACoGc3RyaW5nMgA6AEILCgkiZXhhbXBsZSJQAGAAegCQAQCoAgC4AgDAAgCoAgC4AgDAAgCoAgC4AgDAAgA4AFAAGgwSCAoAEgAiACoAIAAaACIA",
+    "object": {
+      "apiVersion": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "metadata": {
+        "name": "examples.example.org"
+      },
+      "spec": {
+        "group": "example.org",
+        "names": {
+          "kind": "",
+          "plural": ""
+        },
+        "scope": "",
+        "versions": [
+          {
+            "name": "v1",
+            "schema": {
+              "openAPIV3Schema": {
+                "properties": {
+                  "spec": {
+                    "properties": {
+                      "value": {
+                        "default": "example",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "served": true,
+            "storage": true
+          }
+        ]
+      },
+      "status": {
+        "acceptedNames": {
+          "kind": "",
+          "plural": ""
+        },
+        "conditions": null,
+        "storedVersions": null
+      }
+    }
+  },
+  "ephemeral": {
+    "wire": "azhzAAoJCgJ2MRIDUG9kEr4BCh4KB2V4YW1wbGUSABoHZGVmYXVsdCIAKgAyADgAQgAShgESKAoDd2ViEg1leGFtcGxlL2ltYWdlKgBCAGoAcgCAAQCIAQCQAQCiAQAaADIAQgBKAFIAWABgAGgAggEAigEAmgEAwgEAkgI9CjYKCGRlYnVnZ2VyEg1leGFtcGxlL2RlYnVnGgcvYmluL3NoKgBCAGoAcgCAAQGIAQCQAQGiAQASA3dlYhoTCgAaACIAKgAyAEoAWgByAIgBABoAIgA=",
+    "object": {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "example",
+        "namespace": "default"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "example/image",
+            "name": "web",
+            "resources": {}
+          }
+        ],
+        "ephemeralContainers": [
+          {
+            "command": [
+              "/bin/sh"
+            ],
+            "image": "example/debug",
+            "name": "debugger",
+            "resources": {},
+            "stdin": true,
+            "targetContainerName": "web",
+            "tty": true
+          }
+        ]
+      },
+      "status": {}
+    }
+  },
+  "namespace": {
+    "wire": "azhzAAoPCgJ2MRIJTmFtZXNwYWNlEjkKMQoHZXhhbXBsZRIAGgAiACoAMgA4AEIICKWE2LsGEABaEAoEdGVhbRIIcGxhdGZvcm0SABoCCgAaACIA",
+    "object": {
+      "apiVersion": "v1",
+      "kind": "Namespace",
+      "metadata": {
+        "creationTimestamp": "2025-01-02T03:04:05Z",
+        "labels": {
+          "team": "platform"
+        },
+        "name": "example"
+      },
+      "spec": {},
+      "status": {}
+    }
+  },
+  "pod": {
+    "wire": "azhzAAoJCgJ2MRIDUG9kEsEBCh4KB2V4YW1wbGUSABoHZGVmYXVsdCIAKgAyADgAQgASiQESawoDd2ViEg1leGFtcGxlL2ltYWdlKgBCIRINCgNjcHUSBgoEMjUwbRIQCgZtZW1vcnkSBgoENjRNaVIgChQSEgoAEgoIARAAGgRodHRwGgAiABAAGAAgACgAMABqAHIAgAEAiAEAkAEAogEAGgAyAEIASgBSAFgAYABoAIIBAIoBAJoBAMIBABoTCgAaACIAKgAyAEoAWgByAIgBABoAIgA=",
+    "object": {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "example",
+        "namespace": "default"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "example/image",
+            "livenessProbe": {
+              "httpGet": {
+                "port": "http"
+              }
+            },
+            "name": "web",
+            "resources": {
+              "requests": {
+                "cpu": "250m",
+                "memory": "64Mi"
+              }
+            }
+          }
+        ]
+      },
+      "status": {}
+    }
+  },
+  "secret": {
+    "wire": "azhzAAoMCgJ2MRIGU2VjcmV0EjEKHgoHZXhhbXBsZRIAGgdkZWZhdWx0IgAqADIAOABCABINCgV0b2tlbhIEAAH+/xoAGgAiAA==",
+    "object": {
+      "apiVersion": "v1",
+      "data": {
+        "token": "AAH+/w=="
+      },
+      "kind": "Secret",
+      "metadata": {
+        "name": "example",
+        "namespace": "default"
+      }
+    }
+  },
+  "tokenreview": {
+    "wire": "azhzAAonChhhdXRoZW50aWNhdGlvbi5rOHMuaW8vdjESC1Rva2VuUmV2aWV3Er4BChAKABIAGgAiACoAMgA4AEIAEgIKABqlAQgBEp4BCiFzeXN0ZW06c2VydmljZWFjY291bnQ6ZGVmYXVsdDphcHASC2FjY291bnQtdWlkIjwKKmF1dGhlbnRpY2F0aW9uLmt1YmVybmV0ZXMuaW8vY3JlZGVudGlhbC1pZBIOCgxKVEk9dG9rZW4taWQiLgolYXV0aGVudGljYXRpb24ua3ViZXJuZXRlcy5pby9wb2QtbmFtZRIFCgNwb2QaABoAIgA=",
+    "object": {
+      "apiVersion": "authentication.k8s.io/v1",
+      "kind": "TokenReview",
+      "metadata": {},
+      "spec": {},
+      "status": {
+        "authenticated": true,
+        "user": {
+          "extra": {
+            "authentication.kubernetes.io/credential-id": [
+              "JTI=token-id"
+            ],
+            "authentication.kubernetes.io/pod-name": [
+              "pod"
+            ]
+          },
+          "uid": "account-uid",
+          "username": "system:serviceaccount:default:app"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,3504 @@
+{
+  "source": "k8s.io/apiserver v0.37.0 library.Lists(ListsVersion(1)), github.com/google/cel-go v0.29.2",
+  "cases": [
+    {
+      "expression": "[-3,-3].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].min() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].max() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].indexOf(-3) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].lastIndexOf(-3) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].includes(-3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].min() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].max() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].indexOf(-3) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].lastIndexOf(0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].includes(-3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].min() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].indexOf(-3) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].includes(-3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].min() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].indexOf(-3) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].includes(-3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].min() == -3",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].max() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].indexOf(-3) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].lastIndexOf(9223372036854775807) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].includes(-3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,-3].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0,-3].min() == 0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0,-3].max() == -3",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0,-3].indexOf(0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,-3].lastIndexOf(-3) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,-3].includes(0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].min() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].max() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].indexOf(0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].lastIndexOf(0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].includes(0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].min() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].indexOf(0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].includes(0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].min() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].indexOf(0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].includes(0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].min() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].max() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].indexOf(0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].lastIndexOf(9223372036854775807) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].includes(0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].min() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].max() == -3",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].lastIndexOf(-3) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].min() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].max() == 0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].lastIndexOf(0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].max() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].lastIndexOf(9223372036854775807) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].min() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].max() == -3",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,-3].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].lastIndexOf(-3) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].min() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].max() == 0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2,0].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].lastIndexOf(0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].max() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].min() == 2",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].max() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].indexOf(2) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].lastIndexOf(9223372036854775807) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,9223372036854775807].includes(2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,-3].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,-3].min() == 9223372036854775807",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,-3].max() == -3",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,-3].indexOf(9223372036854775807) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,-3].lastIndexOf(-3) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,-3].includes(9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,0].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,0].min() == 9223372036854775807",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,0].max() == 0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,0].indexOf(9223372036854775807) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,0].lastIndexOf(0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,0].includes(9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].min() == 9223372036854775807",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].max() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].indexOf(9223372036854775807) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].includes(9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].min() == 9223372036854775807",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].max() == 2",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[9223372036854775807,2].indexOf(9223372036854775807) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].lastIndexOf(2) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,2].includes(9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].min() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].max() == 9223372036854775807",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].indexOf(9223372036854775807) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].lastIndexOf(9223372036854775807) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,9223372036854775807].includes(9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].min() == 0u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].max() == 0u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].indexOf(0u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].lastIndexOf(0u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,0u].includes(0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].min() == 0u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].max() == 1u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].indexOf(0u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].lastIndexOf(1u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].includes(0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].min() == 0u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].max() == 2u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].indexOf(0u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].lastIndexOf(2u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].includes(0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].min() == 0u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].max() == 18446744073709551615u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].indexOf(0u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].lastIndexOf(18446744073709551615u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].includes(0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,0u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[1u,0u].min() == 1u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[1u,0u].max() == 0u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[1u,0u].indexOf(1u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,0u].lastIndexOf(0u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,0u].includes(1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].min() == 1u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].max() == 1u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].indexOf(1u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].lastIndexOf(1u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].includes(1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].min() == 1u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].max() == 2u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].indexOf(1u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].lastIndexOf(2u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].includes(1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].min() == 1u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].max() == 18446744073709551615u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].indexOf(1u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].lastIndexOf(18446744073709551615u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,18446744073709551615u].includes(1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,0u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,0u].min() == 2u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,0u].max() == 0u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,0u].indexOf(2u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,0u].lastIndexOf(0u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,0u].includes(2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,1u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,1u].min() == 2u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,1u].max() == 1u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2u,1u].indexOf(2u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,1u].lastIndexOf(1u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,1u].includes(2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].min() == 2u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].max() == 2u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].indexOf(2u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].lastIndexOf(2u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].includes(2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].min() == 2u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].max() == 18446744073709551615u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].indexOf(2u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].lastIndexOf(18446744073709551615u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,18446744073709551615u].includes(2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].min() == 18446744073709551615u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].max() == 0u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].indexOf(18446744073709551615u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].lastIndexOf(0u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].includes(18446744073709551615u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].min() == 18446744073709551615u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].max() == 1u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].indexOf(18446744073709551615u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].lastIndexOf(1u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,1u].includes(18446744073709551615u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].min() == 18446744073709551615u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].max() == 2u",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].indexOf(18446744073709551615u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].lastIndexOf(2u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,2u].includes(18446744073709551615u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].min() == 18446744073709551615u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].max() == 18446744073709551615u",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].indexOf(18446744073709551615u) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].lastIndexOf(18446744073709551615u) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[18446744073709551615u,18446744073709551615u].includes(18446744073709551615u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].min() == -1.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].max() == -1.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].indexOf(-1.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].lastIndexOf(-1.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,-1.5].includes(-1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].min() == -1.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].max() == 0.0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].indexOf(-1.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].lastIndexOf(0.0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].includes(-1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].min() == -1.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].indexOf(-1.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].includes(-1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].min() == -1.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].indexOf(-1.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].includes(-1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,-1.5].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0.0,-1.5].min() == 0.0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0.0,-1.5].max() == -1.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[0.0,-1.5].indexOf(0.0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,-1.5].lastIndexOf(-1.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,-1.5].includes(0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].min() == 0.0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].max() == 0.0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].indexOf(0.0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].lastIndexOf(0.0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].includes(0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].min() == 0.0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].indexOf(0.0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].includes(0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].min() == 0.0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].indexOf(0.0) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].includes(0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].min() == 2.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].max() == -1.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].lastIndexOf(-1.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].min() == 2.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].max() == 0.0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].lastIndexOf(0.0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].min() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].min() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].min() == 2.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].max() == -1.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,-1.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].lastIndexOf(-1.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].min() == 2.5",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].max() == 0.0",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[2.5,0.0].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].lastIndexOf(0.0) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].min() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].min() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].max() == 2.5",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].indexOf(2.5) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].lastIndexOf(2.5) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].includes(2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].max() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].max() == true",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].lastIndexOf(true) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].max() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].min() == true",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].max() == false",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].indexOf(true) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].includes(true)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].min() == true",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].max() == true",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].indexOf(true) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].lastIndexOf(true) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,true].includes(true)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].min() == true",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].max() == false",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[true,false].indexOf(true) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[true,false].includes(true)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].max() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].max() == true",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].lastIndexOf(true) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,true].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].min() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].max() == false",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].indexOf(false) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].lastIndexOf(false) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[false,false].includes(false)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].min() == \"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].max() == \"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].indexOf(\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].lastIndexOf(\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"a\"].includes(\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].min() == \"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].max() == \"é\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].indexOf(\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].lastIndexOf(\"é\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"é\"].includes(\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].min() == \"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].max() == \"😀\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].indexOf(\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].lastIndexOf(\"😀\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"😀\"].includes(\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].min() == \"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].max() == \"z\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].indexOf(\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].lastIndexOf(\"z\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"a\",\"z\"].includes(\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"a\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"a\"].min() == \"é\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"a\"].max() == \"a\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"a\"].indexOf(\"é\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"a\"].lastIndexOf(\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"a\"].includes(\"é\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].min() == \"é\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].max() == \"é\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].indexOf(\"é\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].lastIndexOf(\"é\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"é\"].includes(\"é\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].min() == \"é\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].max() == \"😀\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].indexOf(\"é\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].lastIndexOf(\"😀\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"😀\"].includes(\"é\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"z\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"z\"].min() == \"é\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"z\"].max() == \"z\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"é\",\"z\"].indexOf(\"é\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"z\"].lastIndexOf(\"z\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"é\",\"z\"].includes(\"é\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].min() == \"😀\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].max() == \"a\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].indexOf(\"😀\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].lastIndexOf(\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"a\"].includes(\"😀\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].min() == \"😀\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].max() == \"é\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].indexOf(\"😀\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].lastIndexOf(\"é\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"é\"].includes(\"😀\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].min() == \"😀\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].max() == \"😀\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].indexOf(\"😀\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].lastIndexOf(\"😀\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"😀\"].includes(\"😀\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].min() == \"😀\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].max() == \"z\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].indexOf(\"😀\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].lastIndexOf(\"z\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"😀\",\"z\"].includes(\"😀\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"a\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"z\",\"a\"].min() == \"z\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"z\",\"a\"].max() == \"a\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[\"z\",\"a\"].indexOf(\"z\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"a\"].lastIndexOf(\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"a\"].includes(\"z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].min() == \"z\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].max() == \"é\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].indexOf(\"z\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].lastIndexOf(\"é\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"é\"].includes(\"z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].min() == \"z\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].max() == \"😀\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].indexOf(\"z\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].lastIndexOf(\"😀\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"😀\"].includes(\"z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].min() == \"z\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].max() == \"z\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].indexOf(\"z\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].lastIndexOf(\"z\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[\"z\",\"z\"].includes(\"z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].min() == b\"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].max() == b\"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].indexOf(b\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].lastIndexOf(b\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"a\"].includes(b\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].min() == b\"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].max() == b\"b\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].indexOf(b\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].lastIndexOf(b\"b\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"b\"].includes(b\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].min() == b\"a\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].max() == b\"aa\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].indexOf(b\"a\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].lastIndexOf(b\"aa\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"a\",b\"aa\"].includes(b\"a\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].min() == b\"b\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].max() == b\"a\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].indexOf(b\"b\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].lastIndexOf(b\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"a\"].includes(b\"b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].min() == b\"b\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].max() == b\"b\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].indexOf(b\"b\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].lastIndexOf(b\"b\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"b\"].includes(b\"b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].min() == b\"b\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].max() == b\"aa\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].indexOf(b\"b\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].lastIndexOf(b\"aa\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"b\",b\"aa\"].includes(b\"b\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].min() == b\"aa\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].max() == b\"a\"",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].indexOf(b\"aa\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].lastIndexOf(b\"a\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"a\"].includes(b\"aa\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].min() == b\"aa\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].max() == b\"b\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].indexOf(b\"aa\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].lastIndexOf(b\"b\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"b\"].includes(b\"aa\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].min() == b\"aa\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].max() == b\"aa\"",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].indexOf(b\"aa\") == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].lastIndexOf(b\"aa\") == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[b\"aa\",b\"aa\"].includes(b\"aa\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].min() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].max() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].indexOf(duration(\"-1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].lastIndexOf(duration(\"-1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"-1.5s\")].includes(duration(\"-1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].min() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].max() == duration(\"0s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].indexOf(duration(\"-1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].lastIndexOf(duration(\"0s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"0s\")].includes(duration(\"-1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].min() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].max() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].indexOf(duration(\"-1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].lastIndexOf(duration(\"1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1.5s\")].includes(duration(\"-1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].min() == duration(\"0s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].max() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].indexOf(duration(\"0s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].lastIndexOf(duration(\"-1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"-1.5s\")].includes(duration(\"0s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].min() == duration(\"0s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].max() == duration(\"0s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].indexOf(duration(\"0s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].lastIndexOf(duration(\"0s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"0s\")].includes(duration(\"0s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].min() == duration(\"0s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].max() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].indexOf(duration(\"0s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].lastIndexOf(duration(\"1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"0s\"),duration(\"1.5s\")].includes(duration(\"0s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].min() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].max() == duration(\"-1.5s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].indexOf(duration(\"1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].lastIndexOf(duration(\"-1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"-1.5s\")].includes(duration(\"1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].min() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].max() == duration(\"0s\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].indexOf(duration(\"1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].lastIndexOf(duration(\"0s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"0s\")].includes(duration(\"1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].min() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].max() == duration(\"1.5s\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].indexOf(duration(\"1.5s\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].lastIndexOf(duration(\"1.5s\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"1.5s\"),duration(\"1.5s\")].includes(duration(\"1.5s\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].min() == timestamp(\"2020-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].max() == timestamp(\"2020-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].indexOf(timestamp(\"2020-01-01T00:00:00Z\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].lastIndexOf(timestamp(\"2020-01-01T00:00:00Z\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].includes(timestamp(\"2020-01-01T00:00:00Z\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].min() == timestamp(\"2020-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].max() == timestamp(\"2021-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].indexOf(timestamp(\"2020-01-01T00:00:00Z\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].lastIndexOf(timestamp(\"2021-01-01T00:00:00Z\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2020-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].includes(timestamp(\"2020-01-01T00:00:00Z\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].isSorted()",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].min() == timestamp(\"2021-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].max() == timestamp(\"2020-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].indexOf(timestamp(\"2021-01-01T00:00:00Z\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].lastIndexOf(timestamp(\"2020-01-01T00:00:00Z\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2020-01-01T00:00:00Z\")].includes(timestamp(\"2021-01-01T00:00:00Z\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].min() == timestamp(\"2021-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].max() == timestamp(\"2021-01-01T00:00:00Z\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].indexOf(timestamp(\"2021-01-01T00:00:00Z\")) == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].lastIndexOf(timestamp(\"2021-01-01T00:00:00Z\")) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[timestamp(\"2021-01-01T00:00:00Z\"),timestamp(\"2021-01-01T00:00:00Z\")].includes(timestamp(\"2021-01-01T00:00:00Z\"))",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,-3].sum() == (-3 + -3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,0].sum() == (-3 + 0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].sum() == (-3 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,2].sum() == (-3 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-3,9223372036854775807].sum() == (-3 + 9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,-3].sum() == (0 + -3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,0].sum() == (0 + 0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].sum() == (0 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,2].sum() == (0 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0,9223372036854775807].sum() == (0 + 9223372036854775807)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,-3].sum() == (2 + -3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].sum() == (2 + 0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].sum() == (2 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].sum() == (2 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[2,9223372036854775807].sum() == (2 + 9223372036854775807)"
+    },
+    {
+      "expression": "[2,-3].sum() == (2 + -3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,0].sum() == (2 + 0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].sum() == (2 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2,2].sum() == (2 + 2)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[2,9223372036854775807].sum() == (2 + 9223372036854775807)"
+    },
+    {
+      "expression": "[9223372036854775807,-3].sum() == (9223372036854775807 + -3)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[9223372036854775807,0].sum() == (9223372036854775807 + 0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[9223372036854775807,2].sum() == (9223372036854775807 + 2)"
+    },
+    {
+      "error": "eval",
+      "expression": "[9223372036854775807,2].sum() == (9223372036854775807 + 2)"
+    },
+    {
+      "error": "eval",
+      "expression": "[9223372036854775807,9223372036854775807].sum() == (9223372036854775807 + 9223372036854775807)"
+    },
+    {
+      "expression": "[0u,0u].sum() == (0u + 0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,1u].sum() == (0u + 1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,2u].sum() == (0u + 2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0u,18446744073709551615u].sum() == (0u + 18446744073709551615u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,0u].sum() == (1u + 0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,1u].sum() == (1u + 1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1u,2u].sum() == (1u + 2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[1u,18446744073709551615u].sum() == (1u + 18446744073709551615u)"
+    },
+    {
+      "expression": "[2u,0u].sum() == (2u + 0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,1u].sum() == (2u + 1u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2u,2u].sum() == (2u + 2u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[2u,18446744073709551615u].sum() == (2u + 18446744073709551615u)"
+    },
+    {
+      "expression": "[18446744073709551615u,0u].sum() == (18446744073709551615u + 0u)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[18446744073709551615u,1u].sum() == (18446744073709551615u + 1u)"
+    },
+    {
+      "error": "eval",
+      "expression": "[18446744073709551615u,2u].sum() == (18446744073709551615u + 2u)"
+    },
+    {
+      "error": "eval",
+      "expression": "[18446744073709551615u,18446744073709551615u].sum() == (18446744073709551615u + 18446744073709551615u)"
+    },
+    {
+      "expression": "[-1.5,-1.5].sum() == (-1.5 + -1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,0.0].sum() == (-1.5 + 0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].sum() == (-1.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[-1.5,2.5].sum() == (-1.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,-1.5].sum() == (0.0 + -1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,0.0].sum() == (0.0 + 0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].sum() == (0.0 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[0.0,2.5].sum() == (0.0 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].sum() == (2.5 + -1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].sum() == (2.5 + 0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].sum() == (2.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].sum() == (2.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,-1.5].sum() == (2.5 + -1.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,0.0].sum() == (2.5 + 0.0)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].sum() == (2.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[2.5,2.5].sum() == (2.5 + 2.5)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,false].sum() == (false + false)"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,true].sum() == (false + true)"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,false].sum() == (false + false)"
+    },
+    {
+      "error": "compile",
+      "expression": "[true,false].sum() == (true + false)"
+    },
+    {
+      "error": "compile",
+      "expression": "[true,true].sum() == (true + true)"
+    },
+    {
+      "error": "compile",
+      "expression": "[true,false].sum() == (true + false)"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,false].sum() == (false + false)"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,true].sum() == (false + true)"
+    },
+    {
+      "error": "compile",
+      "expression": "[false,false].sum() == (false + false)"
+    },
+    {
+      "expression": "[].isSorted()",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[].sum() == 0",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "error": "eval",
+      "expression": "[].min() == 0"
+    },
+    {
+      "error": "eval",
+      "expression": "[].max() == 0"
+    },
+    {
+      "expression": "[].indexOf(\"x\") == -1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[{\"a\":1}].includes({\"a\":1})",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[[1],[2]].indexOf([2]) == 1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "\"abc\".includes(\"bc\")",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "\"abc\".includes(\"abc\")",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "1.includes(1)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "null.includes(null)",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[1,2].includes(3)",
+      "type": "bool",
+      "value": "false"
+    },
+    {
+      "expression": "[1,2].indexOf(3) == -1",
+      "type": "bool",
+      "value": "true"
+    },
+    {
+      "expression": "[duration(\"-1.5s\"),duration(\"1s\")].sum() == duration(\"-0.5s\")",
+      "type": "bool",
+      "value": "true"
+    }
+  ]
+}

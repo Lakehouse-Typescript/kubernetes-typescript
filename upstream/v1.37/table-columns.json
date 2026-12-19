@@ -1,0 +1,932 @@
+{
+  "name": {
+    "name": "Name",
+    "type": "string",
+    "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+    "priority": 0,
+    "format": "name"
+  },
+  "ageDescription": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+  "columns": {
+    "apiextensions.k8s.io/CustomResourceDefinition": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Scope",
+        "type": "string",
+        "description": "Cluster/Namespaced",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Versions",
+        "type": "string",
+        "description": "Served versions",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Created At",
+        "type": "date",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Group",
+        "type": "string",
+        "description": "API group",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Kind",
+        "type": "string",
+        "description": "CustomResource kind",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "ShortNames",
+        "type": "string",
+        "description": "Short names",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Established",
+        "type": "boolean",
+        "description": "Established status",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "batch/Job": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Status",
+        "type": "string",
+        "description": "Status of the job.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Completions",
+        "type": "string",
+        "description": "The number of pods which reached phase Succeeded. The value increases monotonically for a given spec. However, it may decrease in reaction to scale down of elastic indexed jobs.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Duration",
+        "type": "string",
+        "description": "Time required to complete the job.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "batch/CronJob": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Schedule",
+        "type": "string",
+        "description": "The schedule in Cron format, see https://en.wikipedia.org/wiki/Cron.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Timezone",
+        "type": "string",
+        "description": "The time zone name for the given schedule, see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones. If not specified, this will default to the time zone of the kube-controller-manager process. The set of valid time zone names and the time zone offset is loaded from the system-wide time zone database by the API server during CronJob validation and the controller manager during execution. If no system-wide time zone database can be found a bundled version of the database is used instead. If the time zone name becomes invalid during the lifetime of a CronJob or due to a change in host configuration, the controller will stop creating new new Jobs and will create a system event with the reason UnknownTimeZone. More information can be found in https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Suspend",
+        "type": "boolean",
+        "description": "This flag tells the controller to suspend subsequent executions, it does not apply to already started executions.  Defaults to false.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Active",
+        "type": "integer",
+        "description": "A list of pointers to currently running jobs.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Last Schedule",
+        "type": "string",
+        "description": "Information when was the last time the job was successfully scheduled.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "/PersistentVolumeClaim": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Status",
+        "type": "string",
+        "description": "phase represents the current phase of PersistentVolumeClaim.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Volume",
+        "type": "string",
+        "description": "volumeName is the binding reference to the PersistentVolume backing this claim.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Capacity",
+        "type": "string",
+        "description": "capacity represents the actual resources of the underlying volume.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Access Modes",
+        "type": "string",
+        "description": "accessModes contains the actual access modes the volume backing the PVC has. More info: https://kubernetes.io/docs/concepts/storage/persistent-volumes#access-modes-1",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "StorageClass",
+        "type": "string",
+        "description": "StorageClass of the pvc",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "VolumeAttributesClass",
+        "type": "string",
+        "description": "VolumeAttributesClass of the pvc",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "VolumeMode",
+        "type": "string",
+        "description": "volumeMode defines what type of volume is required by the claim. Value of Filesystem is implied when not included in claim spec.",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "storage.k8s.io/StorageClass": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Provisioner",
+        "type": "string",
+        "description": "provisioner indicates the type of the provisioner.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "ReclaimPolicy",
+        "type": "string",
+        "description": "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class. Defaults to Delete.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "VolumeBindingMode",
+        "type": "string",
+        "description": "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.  When unset, VolumeBindingImmediate is used. This field is only honored by servers that enable the VolumeScheduling feature.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "AllowVolumeExpansion",
+        "type": "string",
+        "description": "allowVolumeExpansion shows whether the storage class allow volume expand.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "networking.k8s.io/NetworkPolicy": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Pod-Selector",
+        "type": "string",
+        "description": "podSelector selects the pods to which this NetworkPolicy object applies. The array of rules is applied to any pods selected by this field. An empty selector matches all pods in the policy's namespace. Multiple network policies can select the same set of pods. In this case, the ingress rules for each are combined additively. This field is optional. If it is not specified, it defaults to an empty selector.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "rbac.authorization.k8s.io/RoleBinding": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Role",
+        "type": "string",
+        "description": "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error. This field is immutable.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Users",
+        "type": "string",
+        "description": "Users in the roleBinding",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Groups",
+        "type": "string",
+        "description": "Groups in the roleBinding",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "ServiceAccounts",
+        "type": "string",
+        "description": "ServiceAccounts in the roleBinding",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "rbac.authorization.k8s.io/ClusterRoleBinding": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Role",
+        "type": "string",
+        "description": "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error. This field is immutable.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Users",
+        "type": "string",
+        "description": "Users in the clusterRoleBinding",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Groups",
+        "type": "string",
+        "description": "Groups in the clusterRoleBinding",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "ServiceAccounts",
+        "type": "string",
+        "description": "ServiceAccounts in the clusterRoleBinding",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "/Pod": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Ready",
+        "type": "string",
+        "description": "The aggregate readiness state of this pod for accepting traffic.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Status",
+        "type": "string",
+        "description": "The aggregate status of the containers in this pod.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Restarts",
+        "type": "string",
+        "description": "The number of times the containers in this pod have been restarted and when the last container in this pod has restarted.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "IP",
+        "type": "string",
+        "description": "podIP address allocated to the pod. Routable at least within the cluster. Empty if not yet allocated.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Node",
+        "type": "string",
+        "description": "NodeName indicates in which node this pod is scheduled. If empty, this pod is a candidate for scheduling by the scheduler defined in schedulerName. Once this field is set, the kubelet for this node becomes responsible for the lifecycle of this pod. This field should not be used to express a desire for the pod to be scheduled on a specific node. https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Nominated Node",
+        "type": "string",
+        "description": "nominatedNodeName is set only when this pod preempts other pods on the node, but it cannot be scheduled right away as preemption victims receive their graceful termination periods. This field does not guarantee that the pod will be scheduled on this node. Scheduler may decide to place the pod elsewhere if other nodes become available sooner. Scheduler may also decide to give the resources on this node to a higher priority pod that is created after preemption. As a result, this field may be different than PodSpec.nodeName when the pod is scheduled.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Readiness Gates",
+        "type": "string",
+        "description": "If specified, all readiness gates will be evaluated for pod readiness. A pod is ready when all its containers are ready AND all conditions specified in the readiness gates have status equal to \"True\" More info: https://git.k8s.io/enhancements/keps/sig-network/580-pod-readiness-gates",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "/Node": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Status",
+        "type": "string",
+        "description": "The status of the node",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Roles",
+        "type": "string",
+        "description": "The roles of the node",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Version",
+        "type": "string",
+        "description": "Kubelet Version reported by the node.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Internal-IP",
+        "type": "string",
+        "description": "List of addresses reachable to the node. Queried from cloud provider, if available. More info: https://kubernetes.io/docs/reference/node/node-status/#addresses Note: This field is declared as mergeable, but the merge key is not sufficiently unique, which can cause data corruption when it is merged. Callers should instead use a full-replacement patch. See https://pr.k8s.io/79391 for an example. Consumers should assume that addresses can change during the lifetime of a Node. However, there are some exceptions where this may not be possible, such as Pods that inherit a Node's address in its own status or consumers of the downward API (status.hostIP).",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "External-IP",
+        "type": "string",
+        "description": "List of addresses reachable to the node. Queried from cloud provider, if available. More info: https://kubernetes.io/docs/reference/node/node-status/#addresses Note: This field is declared as mergeable, but the merge key is not sufficiently unique, which can cause data corruption when it is merged. Callers should instead use a full-replacement patch. See https://pr.k8s.io/79391 for an example. Consumers should assume that addresses can change during the lifetime of a Node. However, there are some exceptions where this may not be possible, such as Pods that inherit a Node's address in its own status or consumers of the downward API (status.hostIP).",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "OS-Image",
+        "type": "string",
+        "description": "OS Image reported by the node from /etc/os-release (e.g. Debian GNU/Linux 7 (wheezy)).",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Kernel-Version",
+        "type": "string",
+        "description": "Kernel Version reported by the node from 'uname -r' (e.g. 3.16.0-0.bpo.4-amd64).",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Container-Runtime",
+        "type": "string",
+        "description": "ContainerRuntime Version reported by the node through runtime remote API (e.g. containerd://1.4.2).",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "/Namespace": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Status",
+        "type": "string",
+        "description": "The status of the namespace",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "/ConfigMap": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Data",
+        "type": "string",
+        "description": "Data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "/Secret": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Type",
+        "type": "string",
+        "description": "Used to facilitate programmatic handling of secret data. More info: https://kubernetes.io/docs/concepts/configuration/secret/#secret-types",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Data",
+        "type": "string",
+        "description": "Data contains the secret data. Each key must consist of alphanumeric characters, '-', '_' or '.'. The serialized form of the secret data is a base64 encoded string, representing the arbitrary (possibly non-string) data value here. Described in https://tools.ietf.org/html/rfc4648#section-4",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "/ServiceAccount": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      }
+    ],
+    "/Service": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Type",
+        "type": "string",
+        "description": "type determines how the Service is exposed. Defaults to ClusterIP. Valid options are ExternalName, ClusterIP, NodePort, and LoadBalancer. \"ClusterIP\" allocates a cluster-internal IP address for load-balancing to endpoints. Endpoints are determined by the selector or if that is not specified, by manual construction of an Endpoints object or EndpointSlice objects. If clusterIP is \"None\", no virtual IP is allocated and the endpoints are published as a set of endpoints rather than a virtual IP. \"NodePort\" builds on ClusterIP and allocates a port on every node which routes to the same endpoints as the clusterIP. \"LoadBalancer\" builds on NodePort and creates an external load-balancer (if supported in the current cloud) which routes to the same endpoints as the clusterIP. \"ExternalName\" aliases this service to the specified externalName. Several other fields do not apply to ExternalName services. More info: https://kubernetes.io/docs/concepts/services-networking/service/#publishing-services-service-types",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Cluster-IP",
+        "type": "string",
+        "description": "clusterIP is the IP address of the service and is usually assigned randomly. If an address is specified manually, is in-range (as per system configuration), and is not in use, it will be allocated to the service; otherwise creation of the service will fail. This field may not be changed through updates unless the type field is also being changed to ExternalName (which requires this field to be blank) or the type field is being changed from ExternalName (in which case this field may optionally be specified, as describe above).  Valid values are \"None\", empty string (\"\"), or a valid IP address. Setting this to \"None\" makes a \"headless service\" (no virtual IP), which is useful when direct endpoint connections are preferred and proxying is not required.  Only applies to types ClusterIP, NodePort, and LoadBalancer. If this field is specified when creating a Service of type ExternalName, creation will fail. This field will be wiped when updating a Service to type ExternalName. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "External-IP",
+        "type": "string",
+        "description": "externalIPs is a list of IP addresses for which nodes in the cluster will also accept traffic for this service.  These IPs are not managed by Kubernetes.  The user is responsible for ensuring that traffic arrives at a node with this IP.  A common example is external load-balancers that are not part of the Kubernetes system.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Port(s)",
+        "type": "string",
+        "description": "The list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "Route service traffic to pods with label keys and values matching this selector. If empty or not present, the service is assumed to have an external process managing its endpoints, which Kubernetes will not modify. Only applies to types ClusterIP, NodePort, and LoadBalancer. Ignored if type is ExternalName. More info: https://kubernetes.io/docs/concepts/services-networking/service/",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "apps/Deployment": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Ready",
+        "type": "string",
+        "description": "Number of the pod with ready state",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Up-to-date",
+        "type": "string",
+        "description": "Total number of non-terminating pods targeted by this deployment that have the desired template spec.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Available",
+        "type": "string",
+        "description": "Total number of available non-terminating pods (ready for at least minReadySeconds) targeted by this deployment.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "Label selector for pods. Existing ReplicaSets whose pods are selected by this will be the ones affected by this deployment. It must match the pod template's labels.",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "apps/ReplicaSet": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Desired",
+        "type": "integer",
+        "description": "Replicas is the number of desired pods. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Current",
+        "type": "integer",
+        "description": "Replicas is the most recently observed number of non-terminating pods. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Ready",
+        "type": "integer",
+        "description": "The number of non-terminating pods targeted by this ReplicaSet with a Ready Condition.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "Selector is a label query over pods that should match the replica count. Label keys and values that must match in order to be controlled by this replica set. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "apps/StatefulSet": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Ready",
+        "type": "string",
+        "description": "Number of the pod with ready state",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      }
+    ],
+    "apps/DaemonSet": [
+      {
+        "name": "Name",
+        "type": "string",
+        "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+        "priority": 0,
+        "format": "name"
+      },
+      {
+        "name": "Desired",
+        "type": "integer",
+        "description": "The total number of nodes that should be running the daemon pod (including nodes correctly running the daemon pod). More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Current",
+        "type": "integer",
+        "description": "The number of nodes that are running at least 1 daemon pod and are supposed to run the daemon pod. More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Ready",
+        "type": "integer",
+        "description": "numberReady is the number of nodes that should be running the daemon pod and have one or more of the daemon pod running with a Ready Condition.",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Up-to-date",
+        "type": "integer",
+        "description": "The total number of nodes that are running updated daemon pod",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Available",
+        "type": "integer",
+        "description": "The number of nodes that should be running the daemon pod and have one or more of the daemon pod running and available (ready for at least spec.minReadySeconds)",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Node Selector",
+        "type": "string",
+        "description": "NodeSelector is a selector which must be true for the pod to fit on a node. Selector which must match a node's labels for the pod to be scheduled on that node. More info: https://kubernetes.io/docs/concepts/configuration/assign-pod-node/",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Age",
+        "type": "string",
+        "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+        "priority": 0,
+        "format": ""
+      },
+      {
+        "name": "Containers",
+        "type": "string",
+        "description": "Names of each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Images",
+        "type": "string",
+        "description": "Images referenced by each container in the template.",
+        "priority": 1,
+        "format": ""
+      },
+      {
+        "name": "Selector",
+        "type": "string",
+        "description": "A label query over pods that are managed by the daemon set. Must match in order to be controlled. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+        "priority": 1,
+        "format": ""
+      }
+    ]
+  }
+}

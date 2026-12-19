@@ -1,0 +1,98 @@
+{
+  "kubernetesVersion": "v1.37.0",
+  "platform": "linux/amd64",
+  "images": [
+    {
+      "image": "registry.k8s.io/build-image/distroless-iptables:v0.9.6",
+      "manifestDigest": "sha256:cd8aed6c44dfc2fce4ee1758bcae141f04cf9460cba96ffc1add902cb6d270bf"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/agnhost:2.55",
+      "manifestDigest": "sha256:730dbc53b245646dc5411eae307b757cd9a313584967469556bb6b0956c13e91"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/agnhost:2.66.1",
+      "manifestDigest": "sha256:e499d0fd1c6a7b29c7c4421ae4a475fcfda60603e5343bad047d2c46b6caefab"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/apparmor-loader:1.4",
+      "manifestDigest": "sha256:b3e8ad2056364842d24a7536237804c9b0e8f02790f7a3277e8dce292522779e"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/busybox:1.37.0-2",
+      "manifestDigest": "sha256:eab3ee62c603bc019c50dd892319ef0dac8b70febcb78a314218be48a1ca9e61"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/glibc-dns-testing:2.1.1",
+      "manifestDigest": "sha256:1f8c3c0db029812ce0aae5a4281a27b1a2197a7906d6b9e115c4914691950497"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/ipc-utils:1.4",
+      "manifestDigest": "sha256:863338c28a7e046d8300d725e0820f2d9de30c590e171b8762884f9a154ccc2d"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/kitten:1.8",
+      "manifestDigest": "sha256:2befe82facf620b03b5ad6a744caedebfbf1b885c2134f56e050cae86f1c1713"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/nautilus:1.8",
+      "manifestDigest": "sha256:2b2f06b17871cae99013c0e61ffcb616d7dedea85b5e9a340472da8aeadaf701"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/nginx:1.27.0-2",
+      "manifestDigest": "sha256:0a9a21ca941d38beeb5caf434537032864830845839c44dd50e240ebfaf53bfa"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/nginx:1.28.0-2",
+      "manifestDigest": "sha256:81fb4a9bb2b3f3b024d45fbab91b45056767de6f46ef9b1aee181505611bab83"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/nonewprivs:1.4",
+      "manifestDigest": "sha256:302ed35d55de3bfbbe85bf25638059c94ef13af0b045198542210beba1989706"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/nonroot:1.5",
+      "manifestDigest": "sha256:a9e3148582c505449abc382bf77b600596211f23c1cf3533e10f537c960a8c06"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/perl:5.26",
+      "manifestDigest": "sha256:dd475f8a8c579cb78a13f54342e8569e7f925c8b0ba3a5599dbc55c97a4a76f1"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/regression-issue-74839:1.5",
+      "manifestDigest": "sha256:9cbf258c74d9f8415f3e4263e607d061b9313eb69cb461b3b8738b32d24f0d64"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/resource-consumer:1.14",
+      "manifestDigest": "sha256:0b1374683aa6b0b6d7a354bc4193895c2906c8f6ceda33209ccdca6531036fa4"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/sample-apiserver:1.29.2",
+      "manifestDigest": "sha256:86e176c6b4d9b5eba5a6984efe10de23f0a6562f60b45be708ad6b9e33e78c30"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/sample-device-plugin:1.7",
+      "manifestDigest": "sha256:f6a1ad20056eebf3a00d762827a6652ad58c6d538c524042141c807813231d7b"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/volume/iscsi:2.7",
+      "manifestDigest": "sha256:22e25030a78ba4add73bc84b42fa3ec547b172f3e5ef1b038a0ecb9a728cb9b7"
+    },
+    {
+      "image": "registry.k8s.io/e2e-test-images/volume/nfs:1.6.0",
+      "manifestDigest": "sha256:ef6f5bd4c4e212fe609f01ebf7ce65be0341ea00ed0889d8c81aaac71e1f1042"
+    },
+    {
+      "image": "registry.k8s.io/etcd:3.7.0-0",
+      "manifestDigest": "sha256:1f445fa5dd06b08f3c0cf9f46e2891e9bc66cbf7e0b9c66627c40658edf4bc98"
+    },
+    {
+      "image": "registry.k8s.io/pause:3.10.2",
+      "manifestDigest": "sha256:412c4a7219cb8a299a37337f3d87810c5340095322e15594a1637785adad0f17"
+    },
+    {
+      "image": "registry.k8s.io/sig-storage/nfs-provisioner:v4.0.8",
+      "manifestDigest": "sha256:c0e4aa001f52913055c3f3f47a14167428d88a5b7e75e121994ea48a1a5d0423"
+    }
+  ]
+}

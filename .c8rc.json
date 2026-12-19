@@ -1,0 +1,14 @@
+{
+  "all": true,
+  "src": ["src"],
+  "extension": [".ts"],
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/runtime/generated/**"],
+  "exclude-after-remap": true,
+  "merge-async": true,
+  "reporter": ["text-summary", "json", "json-summary"],
+  "lines": 99,
+  "statements": 99,
+  "functions": 99,
+  "branches": 99
+}

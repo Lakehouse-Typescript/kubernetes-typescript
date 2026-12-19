@@ -1,0 +1,29 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { matchesFields, parseFieldSelector } from "../src/api/selectors.js";
+import { ResourceRegistry } from "../src/api/resources.js";
+import type { KubernetesObject } from "../src/api/types.js";
+
+test("node and Pod field selectors use Kubernetes zero values", () => {
+  const node: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "worker" }, spec: {} };
+  const matches = (object: KubernetesObject, selector: string) => matchesFields(object, parseFieldSelector(selector));
+  assert.equal(matches(node, "spec.unschedulable=false"), true);
+  assert.equal(matches(node, "spec.unschedulable=true"), false);
+  node.spec = { unschedulable: true };
+  assert.equal(matches(node, "spec.unschedulable=true"), true);
+
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web" }, spec: {}, status: {} };
+  assert.equal(matches(pod, "spec.nodeName=,spec.hostNetwork=false,status.nominatedNodeName="), true);
+  pod.spec = { nodeName: "worker", schedulerName: "default-scheduler", hostNetwork: true };
+  assert.equal(matches(pod, "spec.nodeName=worker,spec.schedulerName=default-scheduler,spec.hostNetwork=true"), true);
+  assert.throws(() => parseFieldSelector("spec.unknown=value", new ResourceRegistry().getByPlural("pods")), /field label not supported/);
+});
+
+test("event selectors match involved objects and source component", () => {
+  const event: KubernetesObject = { apiVersion: "v1", kind: "Event", metadata: { name: "event" },
+    involvedObject: { kind: "Pod", namespace: "default", name: "web" },
+    source: { component: "kubelet" }, reason: "Started", type: "Normal" };
+  assert.equal(matchesFields(event, parseFieldSelector("involvedObject.kind=Pod,involvedObject.namespace=default,source=kubelet")), true);
+  assert.equal(matchesFields(event, parseFieldSelector("involvedObject.uid=")), true);
+  assert.equal(matchesFields(event, parseFieldSelector("reason=Failed")), false);
+});

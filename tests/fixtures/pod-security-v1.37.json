@@ -1,0 +1,1863 @@
+{
+  "source": "k8s.io/pod-security-admission v0.37.0",
+  "versions": [
+    "v1.0",
+    "v1.7",
+    "v1.8",
+    "v1.18",
+    "v1.19",
+    "v1.21",
+    "v1.22",
+    "v1.23",
+    "v1.24",
+    "v1.25",
+    "v1.30",
+    "v1.31",
+    "v1.33",
+    "v1.34",
+    "v1.35",
+    "v1.36",
+    "v1.37",
+    "latest"
+  ],
+  "cases": [
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": []
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "hostNetwork": true
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "hostPID": true
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "windowsOptions": {
+              "hostProcess": true
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "privileged": true
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              },
+              "ports": [
+                {
+                  "hostPort": 8080,
+                  "containerPort": 80
+                }
+              ]
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "volumes": [
+            {
+              "name": "host",
+              "hostPath": {
+                "path": "/"
+              }
+            }
+          ]
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "volumes": [
+            {
+              "name": "empty",
+              "emptyDir": {}
+            }
+          ]
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": []
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "add": [
+                    "SYS_ADMIN"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ],
+                  "add": [
+                    "NET_BIND_SERVICE"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": []
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": true,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "procMount": "Unmasked"
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "procMount": "Unmasked"
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "hostUsers": false
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": false,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "runAsUser": 0
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "runAsUser": 0
+          },
+          "hostUsers": false
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "seLinuxOptions": {
+              "type": "container_engine_t"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "seLinuxOptions": {
+                  "user": "user"
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "appArmorProfile": {
+              "type": "Unconfined"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod",
+          "annotations": {
+            "container.apparmor.security.beta.kubernetes.io/app": "unconfined"
+          }
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "Unconfined"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true
+          }
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod",
+          "annotations": {
+            "seccomp.security.alpha.kubernetes.io/pod": "unconfined"
+          }
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "add": [
+                    "SYS_ADMIN"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "Unconfined"
+            }
+          },
+          "os": {
+            "name": "windows"
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            },
+            "sysctls": [
+              {
+                "name": "net.ipv4.tcp_notsent_lowat",
+                "value": "1"
+              }
+            ]
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              },
+              "livenessProbe": {
+                "httpGet": {
+                  "host": "example.org",
+                  "port": 80
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "ephemeralContainers": [
+            {
+              "name": "debug",
+              "image": "debug",
+              "securityContext": {
+                "privileged": true
+              }
+            }
+          ]
+        }
+      },
+      "denied": {
+        "baseline": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    },
+    {
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "name": "pod"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "app",
+              "image": "app",
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          },
+          "initContainers": [
+            {
+              "name": "init",
+              "image": "init",
+              "securityContext": {
+                "runAsNonRoot": false
+              }
+            }
+          ]
+        }
+      },
+      "denied": {
+        "baseline": [],
+        "restricted": [
+          "v1.0",
+          "v1.7",
+          "v1.8",
+          "v1.18",
+          "v1.19",
+          "v1.21",
+          "v1.22",
+          "v1.23",
+          "v1.24",
+          "v1.25",
+          "v1.30",
+          "v1.31",
+          "v1.33",
+          "v1.34",
+          "v1.35",
+          "v1.36",
+          "v1.37",
+          "latest"
+        ]
+      }
+    }
+  ]
+}

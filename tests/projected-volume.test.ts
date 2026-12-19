@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import test from "node:test";
+import type { KubernetesObject } from "../src/api/types.js";
+import { parseFeatureGates, resolveFeatureGates } from "../src/config/feature-gates.js";
+import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
+import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
+import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
+import { withoutMemoryMounts } from "./helpers/volume-mounts.js";
+import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+function pod(sources: Record<string, unknown>[], options: Record<string, unknown> = {}): KubernetesObject {
+  return { apiVersion: "v1", kind: "Pod", metadata: { name: "pod", namespace: "ns", uid: "pod-uid" },
+    spec: { containers: [{ name: "app", image: "app" }], volumes: [{ name: "data", projected: { sources, ...options } }] } };
+}
+
+test("standalone Secret volumes use secretName and project decoded data", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "secret-volume-"));
+  const requests: string[] = [];
+  const api = { get: async (path: string) => {
+    requests.push(path);
+    return { data: { key: Buffer.from("secret value").toString("base64") } };
+  } } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  const value = pod([]);
+  value.spec!.volumes = [{ name: "data", secret: { secretName: "credentials" } }];
+  try {
+    await manager.prepare(value);
+    assert.deepEqual(requests, ["/api/v1/namespaces/ns/secrets/credentials"]);
+    assert.equal(await readFile(join(directory, "pod-uid", "volumes", "data", "key"), "utf8"), "secret value");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("projected volumes use top-level links, source order and atomic rollback", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "projected-volume-"));
+  let value = "first";
+  const api = {
+    get: async (path: string) => path.includes("/configmaps/")
+      ? { data: { same: "config", other: value } }
+      : { data: { same: Buffer.from("secret").toString("base64") } },
+    create: async () => ({ status: { token: "token" } }),
+  } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  const root = join(directory, "pod-uid", "volumes", "data");
+  const valuePod = pod([
+    { configMap: { name: "config" } }, { secret: { name: "secret" } },
+    { configMap: { name: "config", items: [{ key: "other", path: "nested/file" }] } },
+  ]);
+  try {
+    await manager.prepare(valuePod);
+    assert.equal(await readFile(join(root, "same"), "utf8"), "secret");
+    assert.equal(await readlink(join(root, "nested")), "..data/nested");
+    assert.equal(await readFile(join(root, "nested/file"), "utf8"), "first");
+    const firstGeneration = await readlink(join(root, "..data"));
+    value = "second";
+    await manager.prepare(valuePod);
+    assert.notEqual(await readlink(join(root, "..data")), firstGeneration);
+    assert.equal(await readFile(join(root, "nested/file"), "utf8"), "second");
+
+    await rm(join(root, "nested"));
+    await manager.prepare(valuePod);
+    assert.equal(await readlink(join(root, "nested")), "..data/nested");
+    await rm(join(root, "nested"));
+    await mkdir(join(root, "nested"));
+    await symlink(relative(dirname(join(root, "nested/file")), join(root, "..data/nested/file")), join(root, "nested/file"));
+    const restarted = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+    await restarted.prepare(valuePod);
+    assert.equal(await readlink(join(root, "nested")), "..data/nested");
+
+    const stableGeneration = await readlink(join(root, "..data"));
+    await writeFile(join(root, "occupied"), "keep");
+    const broken = pod([{ configMap: { name: "config", items: [{ key: "other", path: "occupied" }] } }]);
+    await assert.rejects(restarted.prepare(broken), /non-managed file/);
+    assert.equal(await readlink(join(root, "..data")), stableGeneration);
+    assert.equal(await readFile(join(root, "nested/file"), "utf8"), "second");
+    assert.equal(await readFile(join(root, "occupied"), "utf8"), "keep");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("projected token permissions honor fsGroup and gated file owners", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "projected-permissions-"));
+  const api = {
+    get: async () => ({ data: { key: "value" } }),
+    create: async () => ({ status: { token: "token" } }),
+  } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node", true));
+  const uid = process.getuid!(), gid = process.getgid!();
+  const value = pod([{ configMap: { name: "config", items: [{ key: "key", path: "item", user: uid }] } },
+    { serviceAccountToken: { path: "token", user: uid } }], { defaultUser: uid, defaultMode: 0o644 });
+  value.spec!.securityContext = { fsGroup: gid };
+  const root = join(directory, "pod-uid", "volumes", "data");
+  try {
+    await manager.prepare(value);
+    const token = await stat(join(root, "token"));
+    assert.equal(token.uid, uid);
+    assert.equal(token.gid, gid);
+    assert.equal(token.mode & 0o777, 0o640);
+    assert.equal((await stat(join(root, "item"))).mode & 0o777, 0o644);
+    const standalone = structuredClone(value);
+    delete standalone.spec!.securityContext;
+    await manager.prepare(standalone);
+    assert.equal((await stat(join(root, "token"))).mode & 0o777, 0o600);
+    assert.equal(resolveFeatureGates().AtomicWriteVolumeUserFields, false);
+    assert.equal(resolveFeatureGates(parseFeatureGates("AtomicWriteVolumeUserFields=true")).AtomicWriteVolumeUserFields, true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("API drops disabled volume user fields and validates enabled fields", { timeout: 15_000 }, async () => {
+  for (const enabled of [false, true]) {
+    const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test", atomicWriteVolumeUserFields: enabled });
+    await server.listen();
+    const port = (server as unknown as { server: { address(): { port: number } } }).server.address().port;
+    const base = "http://127.0.0.1:" + port;
+    const headers = { authorization: "Bearer test", "content-type": "application/json" };
+    try {
+      await fetch(base + "/api/v1/namespaces", { method: "POST", headers,
+        body: JSON.stringify({ apiVersion: "v1", kind: "Namespace", metadata: { name: "ns" } }) });
+      const value = pod([{ configMap: { name: "config", items: [{ key: "key", path: "item", user: 123 }] } },
+        { serviceAccountToken: { path: "token", user: 456 } }], { defaultUser: 789 });
+      const response = await fetch(base + "/api/v1/namespaces/ns/pods", { method: "POST", headers, body: JSON.stringify(value) });
+      const result = await response.json() as KubernetesObject;
+      assert.equal(response.status, 201, JSON.stringify(result));
+      const projected = ((result.spec!.volumes as { projected: Record<string, unknown> }[])[0]!).projected;
+      assert.equal(projected.defaultUser, enabled ? 789 : undefined);
+      const bad = pod([{ serviceAccountToken: { path: "token", user: -1 } }]);
+      bad.metadata.name = "invalid";
+      const invalid = await fetch(base + "/api/v1/namespaces/ns/pods", { method: "POST", headers, body: JSON.stringify(bad) });
+      assert.equal(invalid.status, enabled ? 422 : 201);
+      const duplicate = pod([{ configMap: { name: "config", items: [{ key: "key", path: "same" }] } },
+        { secret: { name: "secret", items: [{ key: "key", path: "same" }] } }]);
+      duplicate.metadata.name = "duplicate";
+      const rejected = await fetch(base + "/api/v1/namespaces/ns/pods", { method: "POST", headers, body: JSON.stringify(duplicate) });
+      assert.equal(rejected.status, 422);
+    } finally {
+      await server.close();
+    }
+  }
+});

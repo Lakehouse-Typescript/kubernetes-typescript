@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  decodeKubernetesProtobuf, encodeKubernetesProtobuf, encodeKubernetesProtobufWatchEvent, normalizeKubernetesJsonTimes, prefersKubernetesProtobuf,
+} from "../src/api/kubernetes-protobuf.js";
+import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+const fixtures = JSON.parse(readFileSync(new URL("./fixtures/kubernetes-protobuf.json", import.meta.url), "utf8")) as
+  Record<string, { wire: string; object: Record<string, unknown> }>;
+
+for (const [name, fixture] of Object.entries(fixtures)) {
+  test("decodes the upstream Go " + name + " Protobuf fixture as Kubernetes JSON", () => {
+    assert.deepEqual(decodeKubernetesProtobuf(Buffer.from(fixture.wire, "base64")), fixture.object);
+    const encoded = encodeKubernetesProtobuf(fixture.object);
+    assert.ok(encoded);
+    assert.deepEqual(decodeKubernetesProtobuf(encoded), fixture.object);
+  });
+}
+
+test("rejects invalid Kubernetes Protobuf envelopes", () => {
+  assert.throws(() => decodeKubernetesProtobuf(Buffer.from("{}")));
+  assert.throws(() => decodeKubernetesProtobuf(Buffer.from([0x6b, 0x38, 0x73, 0, 0xff])));
+  assert.throws(() => decodeKubernetesProtobuf(Buffer.from([0x6b, 0x38, 0x73, 0])));
+});
+
+test("negotiates Protobuf responses and frames watch events", () => {
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf,application/json"), true);
+  assert.equal(prefersKubernetesProtobuf("application/json;q=1,application/vnd.kubernetes.protobuf;q=0.5"), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;stream=watch", true), true);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;as=Table"), false);
+  const frame = encodeKubernetesProtobufWatchEvent("ADDED", fixtures.namespace!.object);
+  assert.ok(frame);
+  assert.equal(frame.readUInt32BE(0), frame.length - 4);
+  assert.equal(encodeKubernetesProtobuf({ apiVersion: "example.com/v1", kind: "Widget" }), undefined);
+});
+
+test("serializes Kubernetes timestamps consistently across JSON and Protobuf", () => {
+  const pod = {
+    apiVersion: "v1", kind: "Pod",
+    metadata: { name: "p", creationTimestamp: "2026-12-17T03:27:55.467Z", annotations: { recorded: "2026-12-17T03:27:55.467Z" } },
+    status: { startTime: "2026-12-17T04:27:56.123456+01:00", conditions: [
+      { type: "Ready", status: "True", lastTransitionTime: "2026-12-17T03:27:57.999Z" },
+    ] },
+  };
+  assert.deepEqual(normalizeKubernetesJsonTimes(pod), {
+    ...pod,
+    metadata: { ...pod.metadata, creationTimestamp: "2026-12-17T03:27:55Z" },
+    status: { startTime: "2026-12-17T03:27:56Z", conditions: [
+      { type: "Ready", status: "True", lastTransitionTime: "2026-12-17T03:27:57Z" },
+    ] },
+  });
+  const wire = encodeKubernetesProtobuf(pod);
+  assert.ok(wire);
+  assert.equal((decodeKubernetesProtobuf(wire).metadata as { creationTimestamp: string }).creationTimestamp, "2026-12-17T03:27:55Z");
+  const managed = encodeKubernetesProtobuf({
+    apiVersion: "v1", kind: "Pod", metadata: { name: "p", managedFields: [
+      { manager: "test", fieldsType: "FieldsV1", fieldsV1: { "f:z": {}, "f:a": {} } },
+    ] },
+  });
+  assert.ok(managed?.includes(Buffer.from('{"f:a":{},"f:z":{}}')));
+  const event = { apiVersion: "v1", kind: "Event", metadata: { name: "e" }, eventTime: "2026-12-17T03:27:55.123456789Z" };
+  assert.equal((normalizeKubernetesJsonTimes(event) as { eventTime: string }).eventTime, "2026-12-17T03:27:55.123456Z");
+  const custom = { apiVersion: "example.com/v1", kind: "Widget", metadata: { creationTimestamp: "2026-12-17T03:27:55.467Z" } };
+  assert.equal(normalizeKubernetesJsonTimes(custom), custom);
+});
+
+test("accepts Kubernetes Protobuf creates through the API", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test-token" });
+  await server.listen();
+  const native = (server as unknown as { server: { address(): { port: number } } }).server;
+  const url = "http://127.0.0.1:" + native.address().port + "/api/v1/namespaces";
+  const headers = { authorization: "Bearer test-token", "content-type": "application/vnd.kubernetes.protobuf" };
+  try {
+    const response = await fetch(url, { method: "POST", headers, body: Buffer.from(fixtures.namespace!.wire, "base64") });
+    const object = await response.json() as { metadata: { name: string; labels: Record<string, string> } };
+    assert.equal(response.status, 201);
+    assert.equal(object.metadata.name, "example");
+    assert.equal(object.metadata.labels.team, "platform");
+    const read = await fetch(url + "/example", { headers: { ...headers, accept: "application/vnd.kubernetes.protobuf" } });
+    assert.equal(read.headers.get("content-type"), "application/vnd.kubernetes.protobuf");
+    assert.equal((decodeKubernetesProtobuf(Buffer.from(await read.arrayBuffer())).metadata as { name: string }).name, "example");
+    const invalid = await fetch(url, { method: "POST", headers, body: Buffer.from("invalid") });
+    assert.equal(invalid.status, 400);
+  } finally {
+    await server.close();
+  }
+});

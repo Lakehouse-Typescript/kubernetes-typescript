@@ -1,0 +1,287 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ASTNode, ParseResult } from "@marcbachmann/cel-js";
+import { invalid } from "../api/errors.js";
+import type { ResourceDefinition } from "../api/resources.js";
+import { isRecord, type KubernetesObject, type StatusCause } from "../api/types.js";
+import { customResourceCELEnvironment, parseAdmissionCondition, parseCustomResourceCondition } from "./admission-cel.js";
+import { useKubernetesRegex } from "./kubernetes-regex-cel.js";
+import { useKubernetesStrings } from "./kubernetes-strings-cel.js";
+import { validateKubernetesLiterals } from "./kubernetes-cel-validation.js";
+
+type Schema = Record<string, unknown>;
+const reasons = new Set(["FieldValueInvalid", "FieldValueForbidden", "FieldValueRequired", "FieldValueDuplicate"]);
+const reserved = new Set(["true", "false", "null", "in", "as", "break", "const", "continue", "else", "for", "function", "if", "import", "let", "loop", "package", "namespace", "return"]);
+
+function escapeProperty(name: string): string | undefined {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_./-]*$/.test(name)) return undefined;
+  if (reserved.has(name)) return `__${name}__`;
+  return name.replace(/__|[./-]/g, (part) => ({ "__": "__underscores__", ".": "__dot__", "-": "__dash__", "/": "__slash__" })[part] ?? part);
+}
+
+function celType(schema: Schema): string {
+  if (schema["x-kubernetes-int-or-string"] === true) return "dyn";
+  switch (schema.type) {
+    case "integer": return "int";
+    case "number": return "double";
+    case "boolean": return "bool";
+    case "string":
+      if (schema.format === "byte") return "bytes";
+      if (schema.format === "duration") return "google.protobuf.Duration";
+      if (schema.format === "date" || schema.format === "date-time") return "google.protobuf.Timestamp";
+      return "string";
+    case "array": return "list<dyn>";
+    case "object": return "map<string, dyn>";
+    default: return "dyn";
+  }
+}
+
+const schemaCheckers = new WeakMap<Schema, Map<boolean, ReturnType<typeof customResourceCELEnvironment>>>();
+
+function schemaExpression(schema: Schema, expression: string, optional: boolean, root: boolean): ParseResult {
+  let variants = schemaCheckers.get(schema);
+  if (variants === undefined) { variants = new Map(); schemaCheckers.set(schema, variants); }
+  let environment = variants.get(optional);
+  if (environment === undefined) {
+    environment = customResourceCELEnvironment();
+    let next = 0;
+    const typeOf = (node: Schema, depth: number): string => {
+      if (depth > 64 || next > 2000) return "dyn";
+      if (node.type === "array" && isRecord(node.items)) return `list<${typeOf(node.items, depth + 1)}>`;
+      if (node.type !== "object" && !isRecord(node.properties)) return celType(node);
+      const properties = { ...(isRecord(node.properties) ? node.properties : {}), ...(root && depth === 0 ? {
+        apiVersion: { type: "string" }, kind: { type: "string" }, metadata: { type: "object", properties: {
+          name: { type: "string" }, generateName: { type: "string" },
+        } },
+      } : {}) };
+      if (Object.keys(properties).length === 0) {
+        return isRecord(node.additionalProperties) ? `map<string, ${typeOf(node.additionalProperties, depth + 1)}>` : "map<string, dyn>";
+      }
+      const fields: Record<string, string> = {};
+      for (const [name, child] of Object.entries(properties)) {
+        const escaped = escapeProperty(name);
+        if (escaped !== undefined && isRecord(child)) fields[escaped] = typeOf(child, depth + 1);
+      }
+      const name = `CRDSchemaType${++next}`;
+      environment!.registerType(name, { fields });
+      return name;
+    };
+    const type = typeOf(schema, 0);
+    environment.registerVariable("self", type).registerVariable("oldSelf", optional ? `optional<${type}>` : type);
+    variants.set(optional, environment);
+  }
+  if (expression.length > 8192) throw new Error("CEL expression exceeds the size limit");
+  const parsed = environment.parse(expression);
+  useKubernetesRegex(parsed.ast);
+  useKubernetesStrings(parsed.ast);
+  return validateKubernetesLiterals(parsed, environment);
+}
+
+function usesOldSelf(node: ASTNode): boolean {
+  if (node.op === "id" && node.args === "oldSelf") return true;
+  const visit = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(visit);
+    return typeof value === "object" && value !== null && "op" in value && "args" in value && usesOldSelf(value as ASTNode);
+  };
+  return visit(node.args);
+}
+
+function fieldPath(schema: Schema, path: string): string | undefined {
+  let current = schema;
+  let remaining = path;
+  let result = "";
+  while (remaining !== "") {
+    const match = /^(?:\.([^.[\]]+)|\['((?:[^'\\]|\\.)*)'\])/.exec(remaining);
+    if (match === null) return undefined;
+    const name = (match[1] ?? match[2] ?? "").replace(/\\(['\\])/g, "$1");
+    if (isRecord(current.properties) && isRecord(current.properties[name])) {
+      current = current.properties[name];
+      result += (result === "" ? "" : ".") + name;
+    } else if (isRecord(current.additionalProperties)) {
+      current = current.additionalProperties;
+      result += `[${JSON.stringify(name)}]`;
+    } else return undefined;
+    remaining = remaining.slice(match[0].length);
+  }
+  return result === "" ? undefined : result;
+}
+
+function children(schema: Schema): Array<[string, Schema, boolean]> {
+  const result: Array<[string, Schema, boolean]> = [];
+  if (isRecord(schema.properties)) {
+    for (const [name, child] of Object.entries(schema.properties)) if (isRecord(child)) result.push([`.properties.${name}`, child, true]);
+  }
+  if (isRecord(schema.items)) result.push([".items", schema.items, schema["x-kubernetes-list-type"] === "map"]);
+  if (isRecord(schema.additionalProperties)) result.push([".additionalProperties", schema.additionalProperties, true]);
+  if (Array.isArray(schema.allOf)) schema.allOf.forEach((child: unknown, index: number) => {
+    if (isRecord(child)) result.push([`.allOf[${index}]`, child, true]);
+  });
+  return result;
+}
+
+const schemasWithRules = new WeakMap<Schema, boolean>();
+
+function hasRules(schema: Schema): boolean {
+  let result = schemasWithRules.get(schema);
+  if (result === undefined) {
+    result = (Array.isArray(schema["x-kubernetes-validations"]) && schema["x-kubernetes-validations"].length > 0) ||
+      children(schema).some(([, child]) => hasRules(child));
+    schemasWithRules.set(schema, result);
+  }
+  return result;
+}
+
+export function validateCustomResourceCELSchema(definition: KubernetesObject): void {
+  if (!Array.isArray(definition.spec?.versions)) return;
+  const causes: StatusCause[] = [];
+  const visit = (schema: Schema, path: string, correlatable: boolean, root = false): void => {
+    const rules = schema["x-kubernetes-validations"];
+    const add = (field: string, message: string): void => { causes.push({ reason: "FieldValueInvalid", field, message }); };
+    if (rules !== undefined && !Array.isArray(rules)) add(path + ".x-kubernetes-validations", "must be an array");
+    if (Array.isArray(rules)) rules.forEach((rule: unknown, index: number) => {
+      const prefix = `${path}.x-kubernetes-validations[${index}]`;
+      if (!isRecord(rule)) { add(prefix, "must be an object"); return; }
+      if (typeof rule.rule !== "string" || rule.rule.trim() === "") { add(prefix + ".rule", "rule is required"); return; }
+      if (rule.message !== undefined && (typeof rule.message !== "string" || rule.message.trim() === "" || /[\r\n]/.test(rule.message))) {
+        add(prefix + ".message", "must be a non-empty single line");
+      } else if (/[\r\n]/.test(rule.rule.trim()) && rule.message === undefined) add(prefix + ".message", "message is required for multiline rules");
+      if (rule.reason !== undefined && (typeof rule.reason !== "string" || !reasons.has(rule.reason))) add(prefix + ".reason", "unsupported reason");
+      if (rule.fieldPath !== undefined && (typeof rule.fieldPath !== "string" || fieldPath(schema, rule.fieldPath) === undefined)) {
+        add(prefix + ".fieldPath", "must be a valid path within the schema");
+      }
+      if (rule.optionalOldSelf !== undefined && typeof rule.optionalOldSelf !== "boolean") add(prefix + ".optionalOldSelf", "must be a boolean");
+      const optional = rule.optionalOldSelf === true;
+      try {
+        const expression = parseCustomResourceCondition(rule.rule, celType(schema), optional);
+        const checked = schemaExpression(schema, rule.rule, optional, root).check();
+        if (!checked.valid || checked.type !== "bool") add(prefix + ".rule", checked.error?.message ?? "rule must evaluate to a boolean");
+        const transition = usesOldSelf(expression.ast);
+        if (transition && !correlatable) add(prefix + ".rule", "oldSelf cannot be used in an uncorrelatable portion of the schema");
+        if (!transition && rule.optionalOldSelf !== undefined) add(prefix + ".optionalOldSelf", "may only be set when oldSelf is used");
+        if (rule.messageExpression !== undefined) {
+          if (typeof rule.messageExpression !== "string" || rule.messageExpression.trim() === "") add(prefix + ".messageExpression", "must be a non-empty expression");
+          else {
+            const message = schemaExpression(schema, rule.messageExpression, optional, root).check();
+            if (!message.valid || message.type !== "string") add(prefix + ".messageExpression", message.error?.message ?? "messageExpression must evaluate to a string");
+          }
+        }
+      } catch (error) { add(prefix + ".rule", error instanceof Error ? error.message : "invalid expression"); }
+    });
+    for (const [suffix, child, correlated] of children(schema)) visit(child, path + suffix, correlatable && correlated);
+  };
+  definition.spec.versions.forEach((version: unknown, index: number) => {
+    if (!isRecord(version) || !isRecord(version.schema) || !isRecord(version.schema.openAPIV3Schema)) return;
+    visit(version.schema.openAPIV3Schema, `spec.versions[${index}].schema.openAPIV3Schema`, true, true);
+  });
+  if (causes.length > 0) throw invalid(definition.kind, definition.metadata.name, causes);
+}
+
+function project(value: unknown, schema: Schema, root = false): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "number" && (schema.type === "integer" || schema["x-kubernetes-int-or-string"] === true)) return BigInt(value);
+  if (typeof value === "string" && schema.type === "string") {
+    if (schema.format === "byte") return Buffer.from(value, "base64");
+    if (schema.format === "date" || schema.format === "date-time" || schema.format === "duration") {
+      const converter = schema.format === "duration" ? "duration(value)" : "timestamp(value)";
+      return parseAdmissionCondition(converter)({ value });
+    }
+  }
+  if (Array.isArray(value) && isRecord(schema.items)) return value.map((item: unknown) => project(item, schema.items as Schema));
+  if (isRecord(value)) {
+    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    if (isRecord(schema.properties)) {
+      for (const [name, child] of Object.entries(schema.properties)) {
+        const key = escapeProperty(name);
+        if (key !== undefined && isRecord(child) && value[name] !== undefined && value[name] !== null) result[key] = project(value[name], child);
+      }
+    }
+    if (root && isRecord(value.metadata)) {
+      result.metadata = Object.fromEntries(["name", "generateName"].filter((key) => value.metadata && isRecord(value.metadata) && value.metadata[key] !== undefined)
+        .map((key) => [key, (value.metadata as Schema)[key]]));
+    }
+    if (isRecord(schema.additionalProperties)) {
+      for (const [key, entry] of Object.entries(value)) result[key] = project(entry, schema.additionalProperties);
+    }
+    return result;
+  }
+  return value;
+}
+
+function evaluate(expression: ParseResult, self: unknown, old: unknown, type: string, optional: boolean): unknown {
+  const context: Record<string, unknown> = { self };
+  if (optional) {
+    context.oldSelf = old === undefined || old === null
+      ? parseCustomResourceCondition("optional.none()", type, true)({})
+      : parseCustomResourceCondition("optional.of(self)", type, true)({ self: old });
+  } else if (old !== undefined && old !== null) context.oldSelf = old;
+  const result: unknown = expression(context);
+  if (result instanceof Promise) throw new Error("asynchronous functions are unavailable in custom resource validation");
+  return result;
+}
+
+export function validateCustomResourceCEL(resource: ResourceDefinition, value: KubernetesObject, old?: KubernetesObject): void {
+  if (resource.customResourceDefinition === undefined || resource.openApiSchema === undefined || !hasRules(resource.openApiSchema)) return;
+  const causes: StatusCause[] = [];
+  let visited = 0;
+  const visit = (schema: Schema, current: unknown, previous: unknown, path: string, root = false): void => {
+    if (current === undefined || current === null) return;
+    if (++visited > 100_000) throw invalid(resource.kind, value.metadata.name, [{ reason: "FieldValueInvalid", field: path, message: "validation cost limit exceeded" }]);
+    const rules = schema["x-kubernetes-validations"];
+    if (Array.isArray(rules)) for (const rule of rules) {
+      if (!isRecord(rule) || typeof rule.rule !== "string") continue;
+      const type = celType(schema);
+      const optional = rule.optionalOldSelf === true;
+      try {
+        const expression = parseCustomResourceCondition(rule.rule, type, optional);
+        const transition = usesOldSelf(expression.ast);
+        if (transition && (previous === undefined || previous === null) && !optional) continue;
+        const self = project(current, schema, root);
+        const oldSelf = project(previous, schema, root);
+        const result = evaluate(expression, self, oldSelf, type, optional);
+        if (result === true) continue;
+        if (result !== false) throw new Error("rule did not evaluate to a boolean");
+        if (!transition && previous !== undefined && isDeepStrictEqual(current, previous)) continue;
+        let message = typeof rule.message === "string" && rule.message.trim() !== "" ? rule.message.trim() : `failed rule: ${rule.rule}`;
+        if (typeof rule.messageExpression === "string") {
+          try {
+            const expression = parseCustomResourceCondition(rule.messageExpression, type, optional);
+            const dynamic = evaluate(expression, self, oldSelf, type, optional);
+            if (typeof dynamic === "string" && dynamic.trim() !== "" && !/[\r\n]/.test(dynamic)) message = dynamic.trim();
+          } catch { /* Use the configured message when the expression cannot produce one. */ }
+        }
+        const relative = typeof rule.fieldPath === "string" ? fieldPath(schema, rule.fieldPath) : undefined;
+        const field = relative === undefined ? path : path === "" ? relative : path + "." + relative;
+        causes.push({ reason: typeof rule.reason === "string" && reasons.has(rule.reason) ? rule.reason : "FieldValueInvalid", field, message });
+      } catch (error) {
+        causes.push({ reason: "FieldValueInvalid", field: path, message: (error instanceof Error ? error.message : String(error)) + ` evaluating rule: ${rule.rule}` });
+      }
+    }
+    if (isRecord(current)) {
+      const prior = isRecord(previous) ? previous : {};
+      if (isRecord(schema.properties)) for (const [key, child] of Object.entries(schema.properties)) {
+        if (isRecord(child) && hasRules(child)) visit(child, current[key], prior[key], path === "" ? key : path + "." + key);
+      }
+      if (isRecord(schema.additionalProperties) && hasRules(schema.additionalProperties)) for (const [key, entry] of Object.entries(current)) {
+        visit(schema.additionalProperties, entry, prior[key], `${path}[${JSON.stringify(key)}]`);
+      }
+    } else if (Array.isArray(current) && isRecord(schema.items) && hasRules(schema.items)) {
+      const keys = schema["x-kubernetes-list-type"] === "map" && Array.isArray(schema["x-kubernetes-list-map-keys"])
+        ? schema["x-kubernetes-list-map-keys"].filter((key): key is string => typeof key === "string") : [];
+      const prior = Array.isArray(previous) ? previous : [];
+      const identity = (entry: unknown): string | undefined => isRecord(entry) && keys.length > 0
+        ? JSON.stringify(keys.map((key) => entry[key])) : undefined;
+      const indexed = new Map<string, unknown>();
+      for (const entry of prior) {
+        const key = identity(entry);
+        if (key !== undefined) indexed.set(key, entry);
+      }
+      current.forEach((entry: unknown, index: number) => {
+        const key = identity(entry);
+        const oldEntry = key === undefined ? undefined : indexed.get(key);
+        visit(schema.items as Schema, entry, oldEntry, `${path}[${index}]`);
+      });
+    }
+    if (Array.isArray(schema.allOf)) for (const child of schema.allOf) if (isRecord(child)) visit(child, current, previous, path, root);
+  };
+  visit(resource.openApiSchema, value, old, "", true);
+  if (causes.length > 0) throw invalid(resource.kind, value.metadata.name, causes);
+}
