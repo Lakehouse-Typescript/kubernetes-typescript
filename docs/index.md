@@ -1,10 +1,21 @@
 # Guides
 
-Explore the cluster architecture, API behavior, and operational workflows.
+Use these guides to start the cluster, configure its services, and understand its
+Kubernetes API behavior.
+
+## Start here
+
+- [Quick start](../README.md#quick-start) — run a local API server with memory
+  storage.
+- [Cluster operations](operations.md) — configure the control plane, nodes, and
+  storage.
+- [Cluster configuration](cluster-configuration.md) — choose API versions,
+  feature gates, and node settings.
+- [Local development](development.md) — run checks and integration workflows.
+- [Current implementation](implementation.md) — review implemented behavior.
 
 ## Architecture and APIs
 
-- [Cluster configuration](cluster-configuration.md) — Configure API behavior, etcd, and node storage.
 - [Current implementation](implementation.md) — Review controllers and scheduling behavior.
 - [Architecture](architecture.md) — Review component boundaries and storage behavior.
 - [API lists and watches](api-list-watch.md) — Configure pagination and watch streams.
@@ -27,8 +38,6 @@ Explore the cluster architecture, API behavior, and operational workflows.
 
 ## Nodes, storage, and recovery
 
-- [Cluster operations](operations.md) — Start the cluster and configure its services.
-- [Local development](development.md) — Run checks and integration workflows.
 - [Node lifecycle](node-lifecycle.md) — Configure node services and workload lifecycle.
 - [Cloud provider integration](cloud-provider.md) — Configure the cloud provider adapter.
 - [Resource quotas](resource-quotas.md) — Review quota accounting.

@@ -1,27 +1,35 @@
 # Local development
 
-On this page
+Use Node.js 22.13.0 or newer and npm. The standard checks run without a cluster
+or an etcd service.
 
-- [Local checks](#local-checks)
+## Standard checks
 
-## Local checks
+Install the locked dependencies and run the checks:
 
-Configure node reservations with the [node lifecycle
-settings](node-lifecycle.md#node-reservations).
+```sh
+npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
 
-Requirements: Node.js 22 or newer, npm, and etcd v3 with its HTTP gateway available.
+These are the checks used by the GitHub Actions workflow. `npm test` includes
+the isolated control-plane tests.
 
-Run the project checks with `npm run typecheck`, `npm run lint`, `npm test`, and
-`npm run build`.
+## Coverage
 
-Run `npm run coverage` to measure the handwritten production TypeScript and check the
-99% line, statement, function, and branch targets. Reports are saved under `coverage/`.
-Type checking and protocol fixtures validate the generated CRI bindings.
+Run `npm run coverage` to measure handwritten production TypeScript. The command
+checks 99% targets for lines, statements, functions, and branches, and saves its
+report under `coverage/`. Coverage is a separate local check.
 
-Run `npm run test:conformance` for the isolated control-plane integration checks. The
-[compatibility verification guide](conformance.md) covers live cluster checks and the
-upstream conformance suite.
+## Integration checks
 
-To include the etcd integration checks, set `KUBERNETES_TEST_ETCD_ENDPOINT` to a test
-etcd v3 HTTP gateway and run `npm test`. The checks use unique key prefixes and remove
+Run `npm run test:conformance` for control-plane integration checks with a
+temporary in-memory cluster. The [compatibility guide](conformance.md) describes
+the live-cluster, CRI, and upstream conformance workflows.
+
+To run tests against etcd, set `KUBERNETES_TEST_ETCD_ENDPOINT` to a test etcd v3
+HTTP gateway, then run `npm test`. The checks use unique key prefixes and remove
 their test objects afterward.
