@@ -70,3 +70,187 @@ test("resource metrics aggregate node samples, cache requests and filter Pod con
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });
+
+test("resource metrics handle selectors, malformed summaries, cache pruning and unassigned Pods", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  let mode: "valid" | "status" | "invalid-json" | "scalar" | "large" | "no-node-sample" = "valid";
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests += 1;
+    if (mode === "status") { response.writeHead(503).end(); return; }
+    if (mode === "invalid-json") { response.end("{invalid"); return; }
+    if (mode === "scalar") { response.end("[]"); return; }
+    if (mode === "large") { response.end(Buffer.alloc(16 * 1024 * 1024 + 1)); return; }
+    const sample = { time: "2024-01-01T00:00:00Z", usageCoreNanoSeconds: "1000000000", usageNanoCores: "25" };
+    response.end(JSON.stringify({
+      node: mode === "no-node-sample" ? {} : { startTime: "2023-01-01T00:00:00Z", cpu: sample, memory: { ...sample, workingSetBytes: "128" } },
+      pods: [
+        { podRef: { uid: "pod-uid", namespace: "default", name: "web" }, containers: [
+          { name: "app", startTime: "2023-01-01T00:00:00Z", cpu: sample, memory: { ...sample, workingSetBytes: "64" } },
+          { name: "waiting", cpu: sample, memory: { ...sample, workingSetBytes: "32" } },
+          { name: "finished", cpu: sample, memory: { ...sample, workingSetBytes: "16" } },
+          { name: "untracked", cpu: sample, memory: { ...sample, workingSetBytes: "8" } },
+        ] },
+        { podRef: { namespace: "default", name: "legacy" }, containers: [
+          { name: "legacy-app", cpu: sample, memory: { ...sample, workingSetBytes: "4" } },
+        ] },
+        { podRef: { uid: "nameless-uid" }, containers: [
+          { name: "nameless-app", cpu: sample, memory: { ...sample, workingSetBytes: "2" } },
+        ] },
+        { podRef: { uid: "skipped-uid" }, containers: [
+          { name: "pending", cpu: sample, memory: { ...sample, workingSetBytes: "1" } },
+        ] },
+      ],
+    }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const nodes = registry.getByPlural("nodes")!;
+  const podsResource = registry.getByPlural("pods")!;
+  const nodeMetrics = registry.getByPlural("nodes", "metrics.k8s.io", "v1beta1")!;
+  const podMetrics = registry.getByPlural("pods", "metrics.k8s.io", "v1beta1")!;
+  const node = (name: string, uid?: string, withAddress = true): KubernetesObject => ({
+    apiVersion: "v1", kind: "Node", metadata: { name, ...(uid === undefined ? {} : { uid }), labels: { zone: name } },
+    status: withAddress ? { addresses: [{ type: "Hostname", address: "" }, { type: "InternalIP", address: "127.0.0.1" }] } : {},
+  });
+  const node1 = node("node-1", "node-uid");
+  const pod = (metadata: KubernetesObject["metadata"], nodeName?: string, status?: unknown): KubernetesObject => ({
+    apiVersion: "v1", kind: "Pod", metadata,
+    spec: nodeName === undefined ? {} : { nodeName },
+    ...(status === undefined ? {} : { status }),
+  });
+  const web = pod({ name: "web", namespace: "default", uid: "pod-uid", creationTimestamp: "2024-01-01T00:00:00Z", labels: { app: "web" } }, "node-1", {
+    initContainerStatuses: [{ name: "ignored-init", state: { waiting: {} } }],
+    containerStatuses: [{ name: "app", state: { running: {} } }, { name: "waiting", state: { waiting: {} } },
+      { name: "finished", state: { terminated: { exitCode: 0 } } }, { name: 4 }],
+    ephemeralContainerStatuses: "invalid",
+  });
+  const legacy = pod({ name: "legacy", namespace: "default" }, "node-1", { containerStatuses: [], ephemeralContainerStatuses: [] });
+  const nameless = pod({ uid: "nameless-uid" }, "node-1");
+  const skipped = pod({ name: "skipped", namespace: "default", uid: "skipped-uid" }, "node-1", {
+    containerStatuses: [{ name: "pending", state: { waiting: {} } }],
+  });
+  const sent: unknown[] = [];
+  const metricsHandler = new ResourceMetricsHandler({
+    store, registry, nodeStreamScheme: "http", nodeStreamPort: address.port,
+    nodeStreamPreferredAddressTypes: ["Hostname", "InternalIP"],
+    sendJson: (_response, _status, value) => { sent.push(value); },
+  });
+  try {
+    await store.create(nodes, node1);
+    await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "missing-sample", namespace: "default" }, spec: { nodeName: "node-1" } });
+    await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "invalid-spec", namespace: "default" }, spec: "invalid" });
+    await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "empty-node", namespace: "default" }, spec: { nodeName: "" } });
+    const metrics = await metricsHandler.podMetricsFor([web, legacy, nameless, skipped,
+      { apiVersion: "v1", kind: "Pod", metadata: { name: "malformed-spec", namespace: "default" }, spec: "invalid" },
+      { apiVersion: "v1", kind: "Pod", metadata: {}, spec: { nodeName: "node-1" } },
+      pod({ name: "unassigned", namespace: "default" }), pod({ name: "unknown-node", namespace: "default" }, "missing")]);
+    assert.deepEqual(metrics.get("default/web")?.containers, [
+      { name: "app", usage: { cpu: "25n", memory: "64" } },
+      { name: "untracked", usage: { cpu: "25n", memory: "8" } },
+    ]);
+    assert.ok(metrics.has("default/legacy"));
+    assert.equal(metrics.has("default/skipped"), false);
+    assert.equal(metrics.has("undefined/undefined"), false);
+
+    await metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), { name: "node-1" }, nodeMetrics, "HEAD");
+    await metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), {}, { ...podMetrics, listKind: undefined }, "HEAD");
+    assert.equal((sent.at(-1) as { kind?: string } | undefined)?.kind, "PodMetricsList");
+    await metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), {}, podMetrics, "GET");
+    await assert.rejects(metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), { name: "absent" }, nodeMetrics, "GET"), /not found/);
+    await assert.rejects(metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/?watch=1"), {}, podMetrics, "GET"), /watch requests/);
+    await assert.rejects(metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), { subresource: "status" }, podMetrics, "GET"), /subresources or watch/);
+
+    const noMetricsRegistry = {
+      getByPlural(plural: string, group?: string) {
+        return group === "metrics.k8s.io" ? undefined : registry.getByPlural(plural);
+      },
+    };
+    await assert.rejects(new ResourceMetricsHandler({
+      store, registry: noMetricsRegistry as unknown as ResourceRegistry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: [], sendJson: () => undefined,
+    }).podMetricsFor([]), /resource metrics are not configured/);
+    const noNodeDiscoveryRegistry = {
+      getByPlural(plural: string, group?: string) {
+        if (plural === "pods" && group === "metrics.k8s.io") return podMetrics;
+        if (plural === "pods" && group === undefined) return podsResource;
+        return undefined;
+      },
+    };
+    await assert.rejects(new ResourceMetricsHandler({
+      store, registry: noNodeDiscoveryRegistry as unknown as ResourceRegistry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: [], sendJson: () => undefined,
+    }).handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), {}, podMetrics, "GET"), /Node discovery is unavailable/);
+    const noBaseResourceRegistry = {
+      getByPlural(_plural: string, group?: string) { return group === "metrics.k8s.io" ? podMetrics : undefined; },
+    };
+    await assert.rejects(new ResourceMetricsHandler({
+      store, registry: noBaseResourceRegistry as unknown as ResourceRegistry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: [], sendJson: () => undefined,
+    }).handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), {}, podMetrics, "GET"), /metrics source resource is unavailable/);
+
+    mode = "no-node-sample";
+    now += 6000;
+    await assert.rejects(metricsHandler.handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), { name: "node-1" }, nodeMetrics, "GET"), /not found/);
+    mode = "valid";
+    now += 6000;
+
+    now += 100_000;
+    const node2 = node("node-2");
+    await store.create(nodes, node2);
+    await metricsHandler.podMetricsFor([pod({ name: "second", namespace: "default" }, "node-2")]);
+    now += 201_000;
+    const requestsBeforePrune = requests;
+    await metricsHandler.podMetricsFor([web, pod({ name: "second", namespace: "default" }, "node-2")]);
+    assert.equal(requests, requestsBeforePrune + 2);
+
+    const badAddressNode = node("node-no-address", undefined, false);
+    await store.create(nodes, badAddressNode);
+    assert.equal((await metricsHandler.podMetricsFor([pod({ name: "no-address", namespace: "default" }, "node-no-address")])).size, 0);
+    const malformedStore = {
+      async get() { return { apiVersion: "v1", kind: "Node", metadata: {}, status: {} }; },
+    };
+    assert.equal((await new ResourceMetricsHandler({
+      store: malformedStore as unknown as MemoryObjectStore, registry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: ["InternalIP"], sendJson: () => undefined,
+    }).podMetricsFor([pod({ name: "missing-node-name", namespace: "default" }, "nameless-node")])).size, 0);
+    const malformedStatusStore = {
+      async get() { return { apiVersion: "v1", kind: "Node", metadata: { name: "bad-status" }, status: "invalid" }; },
+    };
+    assert.equal((await new ResourceMetricsHandler({
+      store: malformedStatusStore as unknown as MemoryObjectStore, registry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: ["InternalIP"], sendJson: () => undefined,
+    }).podMetricsFor([pod({ name: "bad-status", namespace: "default" }, "bad-status")])).size, 0);
+    const invalidPortStore = {
+      async get() {
+        return { apiVersion: "v1", kind: "Node", metadata: { name: "bad-port" },
+          status: { addresses: [{ type: "InternalIP", address: "127.0.0.1" }], daemonEndpoints: { kubeletEndpoint: { port: "invalid" } } } };
+      },
+    };
+    assert.equal((await new ResourceMetricsHandler({
+      store: invalidPortStore as unknown as MemoryObjectStore, registry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: ["InternalIP"], sendJson: () => undefined,
+    }).podMetricsFor([pod({ name: "bad-port", namespace: "default" }, "bad-port")])).size, 0);
+
+    for (const badMode of ["invalid-json", "scalar", "status", "large"] as const) {
+      mode = badMode;
+      now += 6000;
+      assert.equal((await metricsHandler.podMetricsFor([web])).size, 0);
+    }
+    const missingResourceStore = {
+      async list() { return { revision: "1", items: [{ apiVersion: "v1", kind: "Node", metadata: {} }] }; },
+      async currentRevision() { return "1"; },
+    };
+    await new ResourceMetricsHandler({
+      store: missingResourceStore as unknown as MemoryObjectStore, registry, nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: [], sendJson: () => undefined,
+    }).handleMetricsResource({} as ServerResponse, new URL("http://localhost/"), {}, nodeMetrics, "GET");
+  } finally {
+    await store.close();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});

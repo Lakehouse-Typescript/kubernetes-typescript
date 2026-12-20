@@ -66,7 +66,7 @@ async function fixture() {
     return { source: { targetPortal: "192.0.2.10", iqn }, secret: {}, podVolumeDirectory,
       targetPath: join(podVolumeDirectory, "mount"), block: false, readOnly };
   };
-  return { root, pods, global, mounts, calls, mounter, input };
+  return { root, pods, global, mounts, calls, operations, mounter, input };
 }
 
 test("iSCSI volumes share their global mount and release it after the last Pod", { skip: process.platform !== "linux" }, async () => {
@@ -120,5 +120,219 @@ test("iSCSI configures and releases an owned interface with CHAP", { skip: proce
     assert.ok(f.calls.some((call) => call.args.includes("node.session.auth.authmethod")));
     await f.mounter.cleanupPod(join(f.pods, "pod"));
     assert.ok(f.calls.some((call) => call.args[1] === "iface" && call.args[3] === created?.args[3] && call.args[5] === "delete"));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI rejects invalid settings before recording state or running commands", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  try {
+    const input = f.input("pod");
+    for (const source of [
+      { targetPortal: "[not-ip]:3260" }, { targetPortal: "192.0.2.10:bad" },
+      { targetPortal: "192.0.2.10:65536" }, { portals: "192.0.2.11" }, { portals: [42] },
+      { iqn: "bad name" }, { iqn: "naa.123" }, { lun: 2_147_483_648 }, { lun: 0.5 },
+      { iscsiInterface: "bad/interface" }, { initiatorName: "invalid" }, { fsType: "bad,type" },
+      { chapAuthDiscovery: true },
+    ]) await assert.rejects(f.mounter.prepare({ ...input, source: { ...input.source, ...source } }));
+    await assert.rejects(f.mounter.prepare({ ...input, mountOptions: ["bad,option"] }));
+    await assert.rejects(f.mounter.prepare({ ...input, podVolumeDirectory: "relative" }));
+    assert.deepEqual(f.calls, []);
+    await assert.rejects(readFile(join(input.podVolumeDirectory, ".iscsi.json")), { code: "ENOENT" });
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI reuses compatible mounts and refuses incompatible ones", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  try {
+    const input = f.input("pod");
+    await f.mounter.prepare(input);
+    const globalPath = [...f.mounts.keys()].find((path) => path.startsWith(f.global))!;
+    const original = f.mounts.get(globalPath)!;
+    const mountsBefore = f.calls.filter((call) => call.command === "mount").length;
+    await f.mounter.prepare(input);
+    assert.equal(f.calls.filter((call) => call.command === "mount").length, mountsBefore);
+    f.mounts.set(globalPath, { ...original, type: "xfs" });
+    await assert.rejects(f.mounter.prepare(input), /incompatible filesystem/);
+    f.mounts.set(globalPath, { ...original, source: "/dev/other" });
+    await assert.rejects(f.mounter.prepare(input), /different device/);
+    f.mounts.set(globalPath, original);
+    const target = f.mounts.get(input.targetPath)!;
+    f.mounts.set(input.targetPath, { ...target, options: "ro" });
+    await assert.rejects(f.mounter.prepare(input), /incompatible device or access mode/);
+    f.mounts.set(input.targetPath, target);
+    assert.equal((await f.mounter.mountedTargetsWithin(f.pods)).length, 1);
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI rolls back a failed read-only bind and can retry cleanup", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const run = f.operations.run.bind(f.operations);
+  let failRemount = true, failUnmount = false;
+  f.operations.run = async (command, args, signal) => {
+    if (failRemount && command === "mount" && args[0] === "-o") throw new Error("remount failed");
+    if (failUnmount && command === "umount") throw new Error("unmount failed");
+    return run(command, args, signal);
+  };
+  try {
+    const input = f.input("pod", true);
+    await assert.rejects(f.mounter.prepare(input), /Pod mount failed/);
+    assert.equal(f.mounts.has(input.targetPath), false);
+    assert.ok(f.calls.some((call) => call.command === "umount" && call.args[0] === input.targetPath));
+    failRemount = false;
+    await f.mounter.prepare(input);
+    failUnmount = true;
+    await assert.rejects(f.mounter.cleanupPod(join(f.pods, "pod")), /Pod volume could not be unmounted/);
+    assert.equal(f.mounts.has(input.targetPath), true);
+    failUnmount = false;
+    assert.equal((await f.mounter.cleanupPod(join(f.pods, "pod"))).length, 1);
+    assert.equal(f.mounts.size, 0);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI resolves multipath devices and preserves state when cleanup cannot trust it", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const run = f.operations.run.bind(f.operations), isBlockDevice = f.operations.isBlockDevice.bind(f.operations);
+  f.operations.run = async (command, args, signal) => command === "multipath"
+    ? "mpatha (example-id) dm-3 disk\n  1:0:0:0 sda 8:0 active ready running" : run(command, args, signal);
+  f.operations.isBlockDevice = async (path) => path === "/dev/mapper/mpatha" || isBlockDevice(path);
+  try {
+    const input = { ...f.input("pod"), block: true };
+    assert.deepEqual(await f.mounter.prepare(input), { path: "/dev/mapper/mpatha", block: true, readOnly: false });
+    const statePath = join(input.podVolumeDirectory, ".iscsi.json");
+    const state = await readFile(statePath, "utf8");
+    await writeFile(statePath, "{invalid");
+    await assert.rejects(f.mounter.cleanupPod(join(f.pods, "pod")), /state .* is invalid/);
+    await writeFile(statePath, JSON.stringify({ ...JSON.parse(state), targetPath: join(f.root, "outside") }));
+    await assert.rejects(f.mounter.cleanupPod(join(f.pods, "pod")), /state .* is invalid/);
+    assert.equal(f.calls.some((call) => call.args.includes("--logout")), false);
+    await writeFile(statePath, state);
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
+    assert.ok(f.calls.some((call) => call.args.includes("--logout")));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI retries filesystem mounts and preserves cleanup state until logout succeeds", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const run = f.operations.run.bind(f.operations);
+  let mountFails = true, logoutFails = false;
+  f.operations.run = async (command, args, signal) => {
+    if (mountFails && command === "mount" && args[0] === "-t") throw new Error("mount unavailable");
+    if (logoutFails && args.includes("--logout")) throw new Error("session unavailable");
+    return run(command, args, signal);
+  };
+  try {
+    const input = f.input("pod"), root = join(f.pods, "pod"), statePath = join(input.podVolumeDirectory, ".iscsi.json");
+    await assert.rejects(f.mounter.prepare(input), /filesystem mount failed/);
+    assert.equal(f.mounts.size, 0);
+    assert.ok(await readFile(statePath, "utf8"));
+    mountFails = false;
+    await f.mounter.prepare(input);
+    logoutFails = true;
+    await assert.rejects(f.mounter.cleanupPod(root), /session could not be logged out/);
+    assert.equal(f.mounts.size, 0);
+    assert.ok(await readFile(statePath, "utf8"));
+    logoutFails = false;
+    await f.mounter.cleanupPod(root);
+    await assert.rejects(readFile(statePath, "utf8"), { code: "ENOENT" });
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI removes an incomplete interface and can retry its configuration", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const run = f.operations.run.bind(f.operations);
+  let updateFails = true;
+  f.operations.run = async (command, args, signal) => {
+    if (updateFails && args[1] === "iface" && args[5] === "update") throw new Error("interface unavailable");
+    return run(command, args, signal);
+  };
+  try {
+    const input = f.input("pod");
+    input.source.initiatorName = "iqn.2024-01.example:initiator";
+    await assert.rejects(f.mounter.prepare(input), /interface settings could not be applied/);
+    assert.ok(f.calls.some((call) => call.args[1] === "iface" && call.args[5] === "delete"));
+    updateFails = false;
+    await f.mounter.prepare(input);
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
+    assert.equal(f.mounts.size, 0);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI discovers udev device names after an exact path is unavailable", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const readDirectory = f.operations.readLinkDirectory.bind(f.operations);
+  const isBlockDevice = f.operations.isBlockDevice.bind(f.operations);
+  const device = "pci-example-ip-192.0.2.10:3260-iscsi-iqn.2024-01.example:disk-lun-0";
+  f.operations.readLinkDirectory = async (path) => path === "/dev/disk/by-path" ? [device] : readDirectory(path);
+  f.operations.isBlockDevice = async (path) => path === `/dev/disk/by-path/${device}` ||
+    (!path.startsWith("/dev/disk/by-path/") && await isBlockDevice(path));
+  try {
+    const input = { ...f.input("pod"), block: true };
+    assert.deepEqual(await f.mounter.prepare(input), { path: "/dev/sda", block: true, readOnly: false });
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI scans IPv4 and IPv6 portals before selecting their multipath device", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const readFileOperation = f.operations.readFile.bind(f.operations);
+  const readDirectory = f.operations.readLinkDirectory.bind(f.operations);
+  const realpath = f.operations.realpath.bind(f.operations);
+  const isBlockDevice = f.operations.isBlockDevice.bind(f.operations);
+  const writeFileOperation = f.operations.writeFile.bind(f.operations);
+  const run = f.operations.run.bind(f.operations);
+  const scans: Array<[string, string]> = [];
+  f.operations.readFile = async (path) => {
+    if (path.includes("/session2/")) {
+      if (path.endsWith("/persistent_address")) return "2001:db8::10";
+      if (path.endsWith("/persistent_port")) return "3261";
+    }
+    return readFileOperation(path.replace("/session2/", "/session1/"));
+  };
+  f.operations.readLinkDirectory = async (path) => {
+    if (path === "/sys/class/iscsi_session") return ["session1", "session2"];
+    if (path.endsWith("/session2/device")) return ["target4:0:0"];
+    return readDirectory(path);
+  };
+  f.operations.realpath = async (path) => path.includes("ip-2001:db8::10:3261-") ? "/dev/sdb" : realpath(path);
+  f.operations.isBlockDevice = async (path) => path === "/dev/mapper/mpath2" || await isBlockDevice(path);
+  f.operations.writeFile = async (path, value, mode) => {
+    if (path.startsWith("/sys/")) scans.push([path, value]);
+    await writeFileOperation(path, value, mode);
+  };
+  f.operations.run = async (command, args, signal) => command === "multipath"
+    ? "mpath2 (example-id) dm-4 disk\n  4:0:0:3 sdb 8:16 active ready running" : run(command, args, signal);
+  try {
+    const input = { ...f.input("pod"), block: true };
+    input.source = { ...input.source, lun: 3, portals: ["[2001:db8::10]:3261", "192.0.2.10:3260"] };
+    assert.deepEqual(await f.mounter.prepare(input), { path: "/dev/mapper/mpath2", block: true, readOnly: false });
+    assert.deepEqual(scans, [["/sys/class/scsi_host/host3/scan", "0 0 3"], ["/sys/class/scsi_host/host4/scan", "0 0 3"]]);
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
+    assert.equal(f.calls.filter((call) => call.args.includes("--logout")).length, 2);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("iSCSI retries unavailable portals and retains the working path", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture();
+  const run = f.operations.run.bind(f.operations);
+  let failures = 0, retries = 0;
+  f.operations.pause = async () => { retries++; };
+  f.operations.run = async (command, args, signal) => {
+    if (command === "iscsiadm" && args.includes("discovery") && args.includes("192.0.2.11:3260")) {
+      failures++;
+      throw new Error("portal unavailable");
+    }
+    if (command === "multipath") return "mpath1 (example-id) dm-3 disk\n  3:0:0:0 sda 8:0 active ready running";
+    return run(command, args, signal);
+  };
+  const isBlockDevice = f.operations.isBlockDevice.bind(f.operations);
+  f.operations.isBlockDevice = async (path) => path === "/dev/mapper/mpath1" || await isBlockDevice(path);
+  try {
+    const input = { ...f.input("pod"), block: true };
+    input.source.portals = ["192.0.2.11"];
+    assert.deepEqual(await f.mounter.prepare(input), { path: "/dev/mapper/mpath1", block: true, readOnly: false });
+    assert.equal(failures, 5);
+    assert.equal(retries, 4);
+    await f.mounter.cleanupPod(join(f.pods, "pod"));
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });

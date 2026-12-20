@@ -5,6 +5,8 @@ import { NamespaceController } from "../src/cluster/namespace-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import { ApiError } from "../src/api/errors.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
+import type { KubernetesObject } from "../src/api/types.js";
+import type { NamespaceRemoteResource, NamespaceResourceClient } from "../src/api/namespace-resources.js";
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 1_500;
@@ -106,4 +108,49 @@ test("namespace finalization resumes at its grace deadline without periodic full
     abortController.abort();
     await running;
   }
+});
+
+test("namespace finalization waits for remote discovery and retries individual deletions", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const namespaces = registry.getByPlural("namespaces")!;
+  const remote: NamespaceRemoteResource = { group: "example.com", version: "v1", plural: "widgets", verbs: ["list", "delete"] };
+  const widget: KubernetesObject = { apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "one", namespace: "retiring" } };
+  let phase: "discovery-failed" | "delete-failed" | "ready" = "discovery-failed";
+  let remaining = true, finalized = 0;
+  const client: NamespaceResourceClient = {
+    async discoverNamespacedResources() {
+      if (phase === "discovery-failed") throw new Error("discovery unavailable");
+      return { resources: [remote], discoveryErrors: [], parsingErrors: [] };
+    },
+    async listNamespacedResource() { return remaining ? [widget] : []; },
+    async deleteNamespacedCollection() { return false; },
+    async deleteNamespacedResource() {
+      if (phase === "delete-failed") throw new Error("deletion unavailable");
+      remaining = false;
+    },
+  };
+  try {
+    await store.create(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "retiring", uid: "namespace-uid",
+      deletionTimestamp: new Date().toISOString() }, spec: { finalizers: ["kubernetes"] } });
+    const controller = new NamespaceController(store, registry, async () => {}, async () => { finalized += 1; }, { resourceClient: client });
+    const reconcile = () => (controller as unknown as {
+      reconcile(resource: typeof namespaces, signal: AbortSignal): Promise<void>;
+    }).reconcile(namespaces, new AbortController().signal);
+    const condition = async (type: string) => {
+      const conditions = (await store.get(namespaces, undefined, "retiring"))?.status?.conditions;
+      return Array.isArray(conditions) ? conditions.find((entry: { type: string }) => entry.type === type) as { status: string; message: string } : undefined;
+    };
+    await reconcile();
+    assert.equal((await condition("NamespaceDeletionDiscoveryFailure"))?.status, "True");
+    assert.equal(finalized, 0);
+    phase = "delete-failed";
+    await reconcile();
+    assert.equal((await condition("NamespaceDeletionContentFailure"))?.status, "True");
+    assert.match((await condition("NamespaceDeletionContentFailure"))?.message ?? "", /deletion unavailable/);
+    assert.equal(finalized, 0);
+    phase = "ready";
+    await reconcile();
+    assert.equal(remaining, false);
+    assert.equal(finalized, 1);
+  } finally { await store.close(); }
 });

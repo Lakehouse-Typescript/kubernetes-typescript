@@ -3,7 +3,7 @@ import { ApiError } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, StatusCause } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
-import { parseQuantityRatio, parseResourceQuantity } from "../scheduler/quantities.js";
+import { formatExactResourceQuantity, parseQuantityRatio, parseResourceQuantity, resourceQuantityScale } from "../scheduler/quantities.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -12,7 +12,11 @@ function limitRangesResource(registry: ResourceRegistry): ResourceDefinition | u
   return registry.getByPlural("limitranges");
 }
 
-function quantityText(value: unknown): string {
+function quantityText(value: unknown, resource?: string): string {
+  if (typeof value === "bigint" && resource !== undefined) {
+    const scale = resource === "cpu" ? resourceQuantityScale / 1_000n : resourceQuantityScale;
+    return formatExactResourceQuantity(value * scale);
+  }
   return typeof value === "string" || typeof value === "number" ? String(value) : "<invalid>";
 }
 
@@ -106,10 +110,10 @@ function validateConstraintSet(
     if (requests[resource] === undefined) {
       causes.push({ reason: "FieldValueForbidden", message: `minimum ${resource} usage per ${limitType} is ${quantityText(minimum)}. No request is specified`, field: pathForResourceList(requestPath, resource) });
     } else if (min !== undefined && requestValue !== undefined && requestValue < min) {
-      causes.push({ reason: "FieldValueForbidden", message: `minimum ${resource} usage per ${limitType} is ${quantityText(minimum)}, but request is ${quantityText(requests[resource])}`, field: pathForResourceList(requestPath, resource) });
+      causes.push({ reason: "FieldValueForbidden", message: `minimum ${resource} usage per ${limitType} is ${quantityText(minimum)}, but request is ${quantityText(requests[resource], resource)}`, field: pathForResourceList(requestPath, resource) });
     }
     if (limits[resource] !== undefined && min !== undefined && limitValue !== undefined && limitValue < min) {
-      causes.push({ reason: "FieldValueForbidden", message: `minimum ${resource} usage per ${limitType} is ${quantityText(minimum)}, but limit is ${quantityText(limits[resource])}`, field: pathForResourceList(limitPath, resource) });
+      causes.push({ reason: "FieldValueForbidden", message: `minimum ${resource} usage per ${limitType} is ${quantityText(minimum)}, but limit is ${quantityText(limits[resource], resource)}`, field: pathForResourceList(limitPath, resource) });
     }
   }
   if (maximum !== undefined) {
@@ -119,10 +123,10 @@ function validateConstraintSet(
     if (limits[resource] === undefined) {
       causes.push({ reason: "FieldValueForbidden", message: `maximum ${resource} usage per ${limitType} is ${quantityText(maximum)}. No limit is specified`, field: pathForResourceList(limitPath, resource) });
     } else if (max !== undefined && limitValue !== undefined && limitValue > max) {
-      causes.push({ reason: "FieldValueForbidden", message: `maximum ${resource} usage per ${limitType} is ${quantityText(maximum)}, but limit is ${quantityText(limits[resource])}`, field: pathForResourceList(limitPath, resource) });
+      causes.push({ reason: "FieldValueForbidden", message: `maximum ${resource} usage per ${limitType} is ${quantityText(maximum)}, but limit is ${quantityText(limits[resource], resource)}`, field: pathForResourceList(limitPath, resource) });
     }
     if (requests[resource] !== undefined && max !== undefined && requestValue !== undefined && requestValue > max) {
-      causes.push({ reason: "FieldValueForbidden", message: `maximum ${resource} usage per ${limitType} is ${quantityText(maximum)}, but request is ${quantityText(requests[resource])}`, field: pathForResourceList(requestPath, resource) });
+      causes.push({ reason: "FieldValueForbidden", message: `maximum ${resource} usage per ${limitType} is ${quantityText(maximum)}, but request is ${quantityText(requests[resource], resource)}`, field: pathForResourceList(requestPath, resource) });
     }
   }
   if (ratio !== undefined) {

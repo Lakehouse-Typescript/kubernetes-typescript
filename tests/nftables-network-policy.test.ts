@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
-import { buildNetworkPolicyPlan, type NetworkPolicyPolicyState } from "../src/node/network-policy-agent.js";
-import { createLinuxNetworkPolicyBackend, renderNftNetworkPolicy } from "../src/node/nftables-network-policy.js";
+import {
+  buildNetworkPolicyPlan, LinuxIptablesNetworkPolicyBackend, type NetworkPolicyPolicyState,
+} from "../src/node/network-policy-agent.js";
+import { createLinuxNetworkPolicyBackend, LinuxNftablesNetworkPolicyBackend, renderNftNetworkPolicy } from "../src/node/nftables-network-policy.js";
 
 const namespace: KubernetesObject = { apiVersion: "v1", kind: "Namespace", metadata: { name: "default" } };
 const namespaces = new Map([["default", namespace]]);
@@ -73,5 +75,28 @@ else if (process.argv.includes('--table')) console.log(':KNP-IN - [0:0]\\n-A INP
     await backend.sync(policies, namespaces, pods, [], "n1");
     const later = (await readFile(log, "utf8")).trim().split("\n").slice(calls.length);
     assert.equal(later.length, 2);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("named egress ports target all non-host-network Pods and cleanup tolerates missing binaries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "network-policy-missing-binary-"));
+  const missing = join(directory, "missing-command");
+  try {
+    const hostNetworkPod = { ...pod("host", "10.0.0.3"), spec: { hostNetwork: true, containers: [] } };
+    const egressPolicy: NetworkPolicyPolicyState = {
+      object: { ...policy, spec: { podSelector: { matchLabels: { app: "web" } }, policyTypes: ["Egress"],
+        egress: [{ ports: [{ port: "web" }] }] } },
+      namespace: "default",
+      spec: { podSelector: { matchLabels: { app: "web" } }, policyTypes: ["Egress"], egress: [{ ports: [{ port: "web" }] }] },
+      policyTypes: new Set(["Egress"]),
+    };
+    const plan = buildNetworkPolicyPlan(4, [egressPolicy], namespaces, [...pods, hostNetworkPod], [], "n1");
+    const rules = [...plan.chains.values()].flat();
+    assert.ok(rules.some((rule) => rule.includes("-d 10.0.0.2 -p tcp --dport 8080")));
+    assert.ok(rules.every((rule) => !rule.includes("10.0.0.3")));
+
+    await new LinuxNftablesNetworkPolicyBackend(missing).clearIfAvailable();
+    await new LinuxIptablesNetworkPolicyBackend({ iptablesSaveBinary: missing, ip6tablesSaveBinary: missing })
+      .sync([], namespaces, [], [], "n1");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

@@ -100,7 +100,7 @@ test("bootstrap replaces only the old default network bindings", async () => {
 test("node admission restricts writes and Pod-bound token audiences", async () => {
   const { auth, registry } = await fixture();
   const restriction = auth.nodeRestriction;
-  const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!;
+  const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!, claims = registry.getByPlural("persistentvolumeclaims")!;
   const original: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "worker", labels: { "kubernetes.io/hostname": "worker" } }, spec: {} };
   await restriction.write(node, nodes, original, undefined);
   await assert.rejects(restriction.write(node, nodes, { ...original, metadata: { name: "other" } }, undefined), ApiError);
@@ -113,6 +113,21 @@ test("node admission restricts writes and Pod-bound token audiences", async () =
     spec: { nodeName: "worker" }, status: { resourceClaimStatuses: [] } };
   await restriction.write(node, pods, { ...pod, status: { ...pod.status, phase: "Running" } }, pod, "status");
   await assert.rejects(restriction.write(node, pods, { ...pod, status: { resourceClaimStatuses: [{ name: "device" }] } }, pod, "status"), ApiError);
+  const pvc: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name: "data", namespace: "ns", resourceVersion: "1", managedFields: [{ manager: "test" }] },
+    spec: { storageClassName: "fast" },
+    status: { phase: "Bound", capacity: { storage: "1Gi" }, conditions: [{ type: "Resizing", status: "True" }],
+      allocatedResourceStatuses: { storage: "ControllerResizeInProgress" }, allocatedResources: { storage: "2Gi" } },
+  };
+  const pvcStatus = structuredClone(pvc);
+  pvcStatus.metadata.resourceVersion = "2";
+  pvcStatus.metadata.managedFields = [{ manager: "other" }];
+  pvcStatus.status = { ...pvc.status, capacity: { storage: "2Gi" }, conditions: [],
+    allocatedResourceStatuses: { storage: "NodeResizePending" }, allocatedResources: { storage: "3Gi" } };
+  await restriction.write(node, claims, pvcStatus, pvc, "status");
+  await assert.rejects(restriction.write(node, claims, {
+    ...pvcStatus, status: { ...pvcStatus.status, phase: "Lost" },
+  }, pvc, "status"), ApiError);
   const otherPod = { ...pod, spec: { nodeName: "other" } };
   await assert.rejects(restriction.write(node, pods, otherPod, otherPod, "status"), ApiError);
   await assert.rejects(restriction.write(node, pods, pod, undefined), ApiError);

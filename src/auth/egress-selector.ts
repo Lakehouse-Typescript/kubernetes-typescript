@@ -172,6 +172,8 @@ function parseEgressConfig(source: Buffer, configFile: string): Map<string, Egre
   }
   if (!Array.isArray(config.egressSelections)) throw new Error(configFile + ".egressSelections must be an array");
   const selections = new Map<string, EgressConnection>();
+  let hasControlplaneSelection = false;
+  let hasMasterSelection = false;
   for (const [index, item] of config.egressSelections.entries()) {
     const field = configFile + ".egressSelections[" + index + "]";
     const selection = record(item, field);
@@ -179,10 +181,11 @@ function parseEgressConfig(source: Buffer, configFile: string): Map<string, Egre
     const name = requiredString(selection.name, field + ".name").toLowerCase();
     if (!egressSelectionNames.has(name)) throw new Error(field + ".name must be controlplane, master, etcd, or cluster");
     if (selections.has(name)) throw new Error(configFile + ".egressSelections contains duplicate name " + name);
+    if (name === "controlplane") hasControlplaneSelection = true;
+    if (name === "master") hasMasterSelection = true;
     selections.set(name === "master" ? "controlplane" : name, parseConnection(selection.connection, field + ".connection"));
   }
-  if (selections.has("controlplane") && config.egressSelections.some((item) =>
-    isRecord(item) && typeof item.name === "string" && item.name.toLowerCase() === "master")) {
+  if (hasControlplaneSelection && hasMasterSelection) {
     throw new Error(configFile + ".egressSelections cannot configure both controlplane and master");
   }
   return selections;
@@ -461,7 +464,7 @@ async function openGrpcTunnel(client: ProxyServiceClient, hostname: string, port
       if (settled) return;
       settled = true;
       cleanup();
-      socket.destroy(error);
+      socket.destroy();
       rejectPromise(error);
     };
     const onStreamError = (error: Error): void => finishError(error);

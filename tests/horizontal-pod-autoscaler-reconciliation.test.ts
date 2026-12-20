@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { HorizontalPodAutoscalerController } from "../src/cluster/horizontal-pod-autoscaler-controller.js";
@@ -24,6 +25,7 @@ async function fixture(options: ConstructorParameters<typeof HorizontalPodAutosc
   const internal = controller as unknown as {
     reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void>;
     recordFailure(resource: ResourceDefinition, object: KubernetesObject, error: unknown): Promise<void>;
+    refreshSelectors(objects: KubernetesObject[]): Promise<void>;
   };
   await store.create(deployments, { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "web", namespace: "test" },
     spec: { replicas: 2, selector: { matchLabels: { app: "web" } } }, status: { replicas: 2 } });
@@ -158,7 +160,9 @@ test("external metrics can scale to zero and back when enabled", async () => {
   } finally { await f.store.close(); }
 });
 
-test("missing Pod metrics dampen scaling and missing requests are reported", async () => {
+test("missing Pod metrics dampen scaling and missing requests are reported", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
   const f = await fixture();
   try {
     await f.createAutoscaler();
@@ -166,10 +170,418 @@ test("missing Pod metrics dampen scaling and missing requests are reported", asy
     await f.reconcile();
     assert.equal((await f.getDeployment()).spec?.replicas, 3);
     f.usage.set("web-0", "10m");
+    now += 1;
     await f.reconcile();
     assert.equal((await f.getDeployment()).spec?.replicas, 2);
     const pod = (await f.store.get(f.pods, "test", "web-1"))!;
     await f.store.update(f.pods, { ...pod, spec: { containers: [{ name: "app" }] } });
     await assert.rejects(f.reconcile(), /missing cpu request/);
+  } finally { await f.store.close(); }
+});
+
+test("utilization targets above 100 percent account for missing Pod samples", async () => {
+  const f = await fixture();
+  try {
+    f.usage.set("web-0", "20m");
+    f.usage.delete("web-1");
+    await f.createAutoscaler({ metrics: [{ type: "Resource", resource: {
+      name: "cpu", target: { type: "Utilization", averageUtilization: 200 },
+    } }] });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 2);
+    assert.deepEqual((await f.getAutoscaler()).status?.currentMetrics, [{ type: "Resource", resource: {
+      name: "cpu", current: { averageValue: "20m", averageUtilization: 20 },
+    } }]);
+    f.usage.set("web-1", "20m");
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 1);
+  } finally { await f.store.close(); }
+});
+
+test("pod-level requests and overhead are included in utilization", async () => {
+  const f = await fixture();
+  try {
+    await f.createAutoscaler({ metrics: [{ type: "Resource", resource: { name: "cpu",
+      target: { type: "Utilization", averageUtilization: 50 } } }] });
+    for (const name of ["web-0", "web-1"]) {
+      const pod = (await f.store.get(f.pods, "test", name))!;
+      await f.store.update(f.pods, { ...pod, spec: { ...pod.spec, resources: { requests: { cpu: "400m" } },
+        overhead: { cpu: "50m" }, initContainers: [{ name: "sidecar", restartPolicy: "Always", resources: { requests: { cpu: "50m" } } },
+          { name: "init", resources: { requests: { cpu: "500m" } } }] } });
+      f.usage.set(name, "300m");
+    }
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 3);
+    const metrics = (await f.getAutoscaler()).status?.currentMetrics as Array<{ resource: { current: { averageUtilization: number } } }>;
+    assert.equal(metrics[0]?.resource.current.averageUtilization, 66);
+  } finally { await f.store.close(); }
+});
+
+test("CPU initialization excludes samples from recently ready Pods", async (context) => {
+  const now = Date.parse("2025-06-01T12:00:00Z");
+  context.mock.method(Date, "now", () => now);
+  const f = await fixture({ cpuInitializationPeriodMs: 300_000, onPodMetrics: async (pods) => new Map(pods.map((pod) => [
+    "test/" + pod.metadata.name, { apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: pod.metadata,
+      timestamp: new Date(now - 5_000).toISOString(), window: "30s", containers: [{ name: "app", usage: { cpu: "200m" } }] },
+  ])) });
+  try {
+    for (const [name, readyAgo] of [["web-0", 60_000], ["web-1", 10_000]] as const) {
+      const pod = (await f.store.get(f.pods, "test", name))!;
+      await f.store.update(f.pods, { ...pod, status: { phase: "Running", startTime: new Date(now - 120_000).toISOString(),
+        conditions: [{ type: "Ready", status: "True", lastTransitionTime: new Date(now - readyAgo).toISOString() }] } });
+    }
+    await f.createAutoscaler({ metrics: [{ type: "Resource", resource: { name: "cpu",
+      target: { type: "Utilization", averageUtilization: 80 } } }] });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 3);
+  } finally { await f.store.close(); }
+});
+
+test("downscale policies account for earlier changes within each period", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  const f = await fixture();
+  try {
+    const target = await f.getDeployment();
+    await f.store.update(f.deployments, { ...target, spec: { ...target.spec, replicas: 8 }, status: { replicas: 8 } });
+    for (let index = 0; index < 8; index++) {
+      const name = "web-" + index;
+      if (index >= 2) await f.store.create(f.pods, { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "test", labels: { app: "web" } },
+        spec: { containers: [{ name: "app", resources: { requests: { cpu: "100m" } } }] },
+        status: { phase: "Running", startTime: "2020-01-01T00:00:00Z", conditions: [{ type: "Ready", status: "True" }] } });
+      f.usage.set(name, "10m");
+    }
+    await f.createAutoscaler({ behavior: { scaleDown: { stabilizationWindowSeconds: 0, selectPolicy: "Min", policies: [
+      { type: "Pods", value: 1, periodSeconds: 60 }, { type: "Percent", value: 50, periodSeconds: 60 },
+    ] } } });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 7);
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 7);
+    now += 60_001;
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 6);
+  } finally { await f.store.close(); }
+});
+
+test("container resource metrics use the named container and report missing requests", async () => {
+  const f = await fixture();
+  try {
+    for (const name of ["web-0", "web-1"]) {
+      const pod = (await f.store.get(f.pods, "test", name))!;
+      await f.store.update(f.pods, { ...pod, spec: { ...pod.spec, containers: [
+        { name: "app", resources: { requests: { cpu: "100m" } } },
+        { name: "sidecar", resources: { requests: { cpu: "900m" } } },
+      ] } });
+    }
+    await f.createAutoscaler({ metrics: [{ type: "ContainerResource", containerResource: {
+      name: "cpu", container: "app", target: { type: "Utilization", averageUtilization: 80 },
+    } }] });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 4);
+    assert.deepEqual((await f.getAutoscaler()).status?.currentMetrics, [{ type: "ContainerResource", containerResource: {
+      name: "cpu", container: "app", current: { averageValue: "200m", averageUtilization: 200 },
+    } }]);
+    const pod = (await f.store.get(f.pods, "test", "web-1"))!;
+    await f.store.update(f.pods, { ...pod, spec: { ...pod.spec, containers: [{ name: "sidecar" }] } });
+    await assert.rejects(f.reconcile(), /missing cpu request in Pod web-1/);
+  } finally { await f.store.close(); }
+});
+
+test("resource average values scale without requests and account for pending Pods", async () => {
+  const f = await fixture();
+  try {
+    for (const name of ["web-0", "web-1"]) {
+      const pod = (await f.store.get(f.pods, "test", name))!;
+      await f.store.update(f.pods, { ...pod, spec: { containers: [{ name: "app" }] } });
+    }
+    const pending = (await f.store.get(f.pods, "test", "web-1"))!;
+    await f.store.update(f.pods, { ...pending, status: { phase: "Pending" } });
+    f.usage.set("web-0", "300m");
+    await f.createAutoscaler({ metrics: [{ type: "Resource", resource: { name: "cpu", target: { type: "AverageValue", averageValue: "100m" } } }] });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 3);
+    assert.deepEqual((await f.getAutoscaler()).status?.currentMetrics, [{ type: "Resource", resource: {
+      name: "cpu", current: { averageValue: "300m" },
+    } }]);
+    const autoscaler = await f.getAutoscaler();
+    await f.store.update(f.autoscalers, { ...autoscaler, spec: { ...autoscaler.spec, metrics: [
+      { type: "Resource", resource: { name: "cpu", target: { type: "AverageValue", averageValue: "0" } } },
+    ] } });
+    await assert.rejects(f.reconcile(), /invalid metrics/);
+  } finally { await f.store.close(); }
+});
+
+test("custom Pod metrics handle missing and pending samples conservatively", async (context) => {
+  const now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  let samples: unknown[] = [{ describedObject: { name: "web-0" }, value: "30" }];
+  const f = await fixture({ onMetricApiRequest: async () => ({ items: samples }) });
+  try {
+    await f.createAutoscaler({ metrics: [{ type: "Pods", pods: { metric: { name: "requests" },
+      target: { type: "AverageValue", averageValue: "10" } } }] });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 3);
+    const pending = (await f.store.get(f.pods, "test", "web-1"))!;
+    await f.store.update(f.pods, { ...pending, status: { phase: "Pending" } });
+    samples = [{ describedObject: { name: "web-0" }, value: "5" }];
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 1);
+    samples = [{ describedObject: { name: "web-0" }, value: "invalid" }];
+    await assert.rejects(f.reconcile(), /invalid metrics/);
+  } finally { await f.store.close(); }
+});
+
+test("overlapping and invalid target selectors update autoscaler conditions", async () => {
+  const f = await fixture();
+  try {
+    const first = await f.createAutoscaler();
+    const second = await f.store.create(f.autoscalers, {
+      apiVersion: "autoscaling/v2", kind: "HorizontalPodAutoscaler",
+      metadata: { name: "other", namespace: "test" }, spec: first.spec,
+    });
+    await f.internal.refreshSelectors([first, second]);
+    const error = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(error), /controlled by more than one HPA/);
+    await f.internal.recordFailure(f.autoscalers, first, error);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.reason, "AmbiguousSelector");
+
+    const deployment = await f.getDeployment();
+    await f.store.update(f.deployments, { ...deployment, spec: { ...deployment.spec, selector: { matchLabels: { "bad key": "web" } } } });
+    const invalid = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(invalid), /invalid label selector/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), invalid);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.reason, "InvalidSelector");
+
+    const latest = await f.getDeployment();
+    await f.store.update(f.deployments, { ...latest, spec: { ...latest.spec, selector: {} } });
+    const missing = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(missing), /missing a selector/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), missing);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.reason, "InvalidSelector");
+  } finally { await f.store.close(); }
+});
+
+test("scale update failures preserve the previous replica recommendation", async (context) => {
+  const f = await fixture();
+  try {
+    const autoscaler = await f.createAutoscaler({ minReplicas: 3 });
+    const update = f.store.update.bind(f.store);
+    context.mock.method(f.store, "update", async (...args: Parameters<typeof f.store.update>) => {
+      if (args[0] === f.deployments && args[3]?.subresource === "scale") throw new Error("scale update unavailable");
+      return update(...args);
+    });
+    const error = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(error), /scale update unavailable/);
+    await f.internal.recordFailure(f.autoscalers, autoscaler, error);
+    assert.equal((await f.getDeployment()).spec?.replicas, 2);
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.reason, "FailedUpdateScale");
+    assert.equal((await f.getAutoscaler()).status?.currentReplicas, 2);
+  } finally { await f.store.close(); }
+});
+
+test("scale updates retry conflicts against the latest target", async (context) => {
+  const f = await fixture();
+  try {
+    await f.createAutoscaler({ minReplicas: 3 });
+    const update = f.store.update.bind(f.store);
+    let attempts = 0;
+    context.mock.method(f.store, "update", async (...args: Parameters<typeof f.store.update>) => {
+      if (args[0] === f.deployments && args[3]?.subresource === "scale" && ++attempts === 1) {
+        const latest = await f.getDeployment();
+        await update(f.deployments, { ...latest, metadata: { ...latest.metadata, labels: { revision: "new" } } });
+        throw new ApiError("Conflict", "target changed");
+      }
+      return update(...args);
+    });
+    await f.reconcile();
+    const target = await f.getDeployment();
+    assert.equal(attempts, 2);
+    assert.equal(target.spec?.replicas, 3);
+    assert.deepEqual(target.metadata.labels, { revision: "new" });
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.reason, "SucceededRescale");
+  } finally { await f.store.close(); }
+});
+
+test("invalid metric sources and missing scale targets produce useful conditions", async () => {
+  const f = await fixture();
+  try {
+    const autoscaler = await f.createAutoscaler({ metrics: [{ type: "Unknown" }] });
+    let failure: unknown = await f.reconcile().catch((error: unknown) => error);
+    assert.match(String(failure), /invalid metrics/);
+    await f.internal.recordFailure(f.autoscalers, autoscaler, failure);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.status, "False");
+    const latest = await f.getAutoscaler();
+    await f.store.update(f.autoscalers, { ...latest, spec: { ...latest.spec,
+      scaleTargetRef: { apiVersion: "apps/v1", kind: "Deployment", name: "missing" } } });
+    failure = await f.reconcile().catch((error: unknown) => error);
+    assert.match(String(failure), /was not found/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), failure);
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.reason, "FailedGetScale");
+  } finally { await f.store.close(); }
+});
+
+test("object and external metric errors retain useful failure reasons", async () => {
+  let response: unknown = { items: [{ value: "not-a-quantity" }] };
+  const f = await fixture({ onMetricApiRequest: async () => response });
+  try {
+    await f.createAutoscaler({ metrics: [{ type: "External", external: {
+      metric: { name: "queue", selector: { matchExpressions: [{ key: "zone", operator: "In", values: ["a", "b"] }] } },
+      target: { type: "Value", value: "10" },
+    } }] });
+    let error = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(error), /invalid quantity/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), error);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.reason, "FailedGetExternalMetric");
+    response = { items: [] };
+    await assert.rejects(f.reconcile(), /returned no values/);
+
+    const autoscaler = await f.getAutoscaler();
+    await f.store.update(f.autoscalers, { ...autoscaler, spec: { ...autoscaler.spec,
+      behavior: { scaleUp: { policies: [{ type: "Pods", value: 10, periodSeconds: 60 }] } }, metrics: [{ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "apps/v1", kind: "Deployment", name: "web" },
+      target: { type: "Value", value: "10" },
+    } }] } });
+    response = { items: [{ value: "20" }, { value: "30" }] };
+    error = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(error), /exactly one Object metric/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), error);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.reason, "FailedGetObjectMetric");
+    response = { value: "30" };
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 6);
+  } finally { await f.store.close(); }
+});
+
+test("default metrics providers report missing APIs through reconciliation", async () => {
+  const f = await fixture({ onPodMetrics: undefined, onMetricApiRequest: undefined });
+  try {
+    const autoscaler = await f.createAutoscaler({ metrics: [
+      { type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 80 } } },
+      { type: "External", external: { metric: { name: "queue" }, target: { type: "Value", value: "10" } } },
+    ] });
+    await f.store.update(f.autoscalers, { ...autoscaler, metadata: { ...autoscaler.metadata, uid: "hpa-uid" } });
+    const error = await f.reconcile().catch((caught: unknown) => caught);
+    assert.match(String(error), /invalid metrics/);
+    await f.internal.recordFailure(f.autoscalers, await f.getAutoscaler(), error);
+
+    const latestAutoscaler = await f.getAutoscaler();
+    assert.equal(condition(latestAutoscaler, "ScalingActive")?.reason, "FailedGetResourceMetric");
+    const events = new ResourceRegistry().getByPlural("events", "", "v1")!;
+    const eventMessages = (await f.store.list(events, "test")).items.map((event) => String(event.message));
+    assert.ok(eventMessages.some((message) => message.includes("APIService external.metrics.k8s.io is not configured for this metric source")));
+  } finally { await f.store.close(); }
+});
+
+test("disabled scaling and stabilization hold recommendations until policy changes", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  const f = await fixture();
+  try {
+    await f.createAutoscaler({ behavior: { scaleUp: { selectPolicy: "Disabled", stabilizationWindowSeconds: 30 },
+      scaleDown: { selectPolicy: "Disabled", stabilizationWindowSeconds: 0 } } });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 2);
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.reason, "ScaleUpStabilized");
+    now += 30_001;
+    await f.reconcile();
+    assert.equal(condition(await f.getAutoscaler(), "ScalingLimited")?.reason, "ScaleUpLimit");
+    const autoscaler = await f.getAutoscaler();
+    await f.store.update(f.autoscalers, { ...autoscaler, spec: { ...autoscaler.spec,
+      behavior: { scaleUp: { stabilizationWindowSeconds: 0 }, scaleDown: { selectPolicy: "Disabled", stabilizationWindowSeconds: 0 } } } });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 5);
+    f.usage.set("web-0", "10m");
+    f.usage.set("web-1", "10m");
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 5);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingLimited")?.reason, "ScaleDownLimit");
+  } finally { await f.store.close(); }
+});
+
+test("rescale events identify the metric that drove the increase", async () => {
+  const cases: Array<{ metric: Record<string, unknown>; description: string }> = [
+    { metric: { type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 80 } } },
+      description: "cpu resource utilization (percentage of request)" },
+    { metric: { type: "ContainerResource", containerResource: { name: "cpu", container: "app",
+      target: { type: "Utilization", averageUtilization: 80 } } },
+      description: "cpu container resource utilization (percentage of request)" },
+    { metric: { type: "Pods", pods: { metric: { name: "requests" }, target: { type: "AverageValue", averageValue: "10" } } },
+      description: "pods metric requests" },
+    { metric: { type: "Object", object: { metric: { name: "requests" },
+      describedObject: { apiVersion: "apps/v1", kind: "Deployment", name: "web" }, target: { type: "Value", value: "10" } } },
+      description: "Deployment metric requests" },
+    { metric: { type: "External", external: { metric: { name: "queue", selector: { matchLabels: { zone: "east" },
+      matchExpressions: [{ key: "tier", operator: "In", values: ["gold"] }] } }, target: { type: "Value", value: "10" } } },
+      description: "external metric queue(&{MatchLabels:map[zone:east] MatchExpressions:[{Key:tier Operator:In Values:[gold]}]})" },
+  ];
+  for (const { metric, description } of cases) {
+    const f = await fixture({ onMetricApiRequest: async (group, path) => {
+      if (group === "external.metrics.k8s.io") return { items: [{ value: "30" }] };
+      const items = [{ describedObject: { name: "web-0" }, value: "20" }];
+      if (path.includes("pods/*")) items.push({ describedObject: { name: "web-1" }, value: "20" });
+      return { items };
+    } });
+    try {
+      const autoscaler = await f.createAutoscaler({ metrics: [metric] });
+      await f.store.update(f.autoscalers, { ...autoscaler, metadata: { ...autoscaler.metadata, uid: "hpa-uid" } });
+      await f.reconcile();
+      const events = new ResourceRegistry().getByPlural("events", "", "v1")!;
+      const event = (await f.store.list(events, "test")).items.find((item) => item.reason === "SuccessfulRescale");
+      assert.ok(String(event?.message).endsWith("reason: " + description + " above target"), String(event?.message));
+    } finally { await f.store.close(); }
+  }
+});
+
+test("the HPA controller reports reconciliation failures and stops cleanly after abort", async () => {
+  const stop = new AbortController();
+  const errors: unknown[] = [];
+  const f = await fixture({
+    resyncIntervalMs: 1,
+    onPodMetrics: async () => { throw new Error("Pod metrics are unavailable"); },
+    onError: (error) => { errors.push(error); stop.abort(); },
+  });
+  try {
+    await f.createAutoscaler();
+    await f.controller.run(stop.signal);
+    assert.equal(errors.length, 1);
+    assert.equal(condition(await f.getAutoscaler(), "ScalingActive")?.status, "False");
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.status, "True");
+  } finally {
+    stop.abort();
+    await f.store.close();
+  }
+});
+
+test("autoscaling supports aggregated scale and object-metric resources", async () => {
+  const paths: string[] = [];
+  const updates: KubernetesObject[] = [];
+  const resource = { group: "example.com", version: "v1", plural: "widgets", kind: "Widget" };
+  const f = await fixture({
+    scaleResourceClient: {
+      async resolveScaleResource(reference) { return reference.kind === "Widget" ? resource : undefined; },
+      async resolveMetricResource(reference) { return reference.kind === "Widget" ? resource : undefined; },
+      async getScale(_resource, namespace, name) {
+        return { apiVersion: "autoscaling/v1", kind: "Scale", metadata: { namespace, name },
+          spec: { replicas: 2 }, status: { replicas: 2, selector: "app=web" } };
+      },
+      async updateScale(_resource, _namespace, _name, scale) { updates.push(scale); },
+    },
+    onMetricApiRequest: async (_group, path) => { paths.push(path); return { items: [{ value: "10" }] }; },
+  });
+  try {
+    await f.createAutoscaler({
+      scaleTargetRef: { apiVersion: "example.com/v1", kind: "Widget", name: "sample" },
+      metrics: [{ type: "Object", object: {
+        metric: { name: "requests", selector: { matchExpressions: [{ key: "zone", operator: "In", values: ["west", "east"] }] } },
+        describedObject: { apiVersion: "example.com/v1", kind: "Widget", name: "observed" },
+        target: { type: "Value", value: "5" },
+      } }],
+    });
+    await f.reconcile();
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0]?.spec?.replicas, 4);
+    assert.ok(paths[0]?.includes("widgets.example.com/observed/requests"));
+    assert.ok(paths[0]?.includes("metricLabelSelector=zone+in+%28east%2Cwest%29"));
   } finally { await f.store.close(); }
 });

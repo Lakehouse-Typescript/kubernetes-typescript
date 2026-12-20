@@ -86,3 +86,47 @@ test("accepts Kubernetes Protobuf creates through the API", async () => {
     await server.close();
   }
 });
+
+test("round trips metrics durations in Kubernetes protobuf format", () => {
+  const metrics = (window: string) => ({ apiVersion: "metrics.k8s.io/v1beta1", kind: "NodeMetrics",
+    metadata: { name: "worker" }, timestamp: "2026-01-01T00:00:00Z", window, usage: { cpu: "1m", memory: "1Mi" } });
+  for (const window of ["0s", "1ns", "1.5µs", "1.25ms", "2.5s", "1m2s", "2h3m4s", "-1m2.5s"]) {
+    const wire = encodeKubernetesProtobuf(metrics(window));
+    assert.ok(wire);
+    assert.deepEqual(decodeKubernetesProtobuf(wire), metrics(window));
+  }
+  for (const window of ["1s garbage", "bad", "2m-1s"]) {
+    assert.throws(() => encodeKubernetesProtobuf(metrics(window)), /invalid Kubernetes duration/);
+  }
+  assert.throws(() => encodeKubernetesProtobuf({ ...metrics("1s"), timestamp: "invalid" }), /invalid Kubernetes timestamp/);
+});
+
+test("round trips OpenAPI schema unions and Kubernetes extensions", () => {
+  const schema = { type: "object", "$schema": "https://json-schema.org/schema", "$ref": "#/definitions/A",
+    additionalProperties: { type: "string" }, additionalItems: false,
+    items: [{ type: "integer" }, { type: "string" }], dependencies: { a: ["b"], c: { type: "object" } },
+    default: { key: "value" }, "x-kubernetes-preserve-unknown-fields": true, "x-kubernetes-list-type": "atomic" };
+  const crd = { apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition", metadata: { name: "widgets.example.com" },
+    spec: { group: "example.com", names: { plural: "widgets", kind: "Widget" }, scope: "Namespaced",
+      versions: [{ name: "v1", served: true, storage: true, schema: { openAPIV3Schema: schema } }] } };
+  const wire = encodeKubernetesProtobuf(crd);
+  assert.ok(wire);
+  assert.deepEqual(decodeKubernetesProtobuf(wire), crd);
+  const single = structuredClone(crd);
+  single.spec.versions[0]!.schema.openAPIV3Schema.items = [{ type: "string" }];
+  single.spec.versions[0]!.schema.openAPIV3Schema.additionalProperties = { type: "integer" };
+  const second = encodeKubernetesProtobuf(single);
+  assert.ok(second);
+  assert.deepEqual(decodeKubernetesProtobuf(second), single);
+});
+
+test("protobuf negotiation honors quality, streaming and unsupported representations", () => {
+  assert.equal(prefersKubernetesProtobuf(undefined), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;q=0,application/json"), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;q=bogus"), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;q=2"), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;stream=watch"), false);
+  assert.equal(prefersKubernetesProtobuf("application/vnd.kubernetes.protobuf;stream=other", true), false);
+  assert.equal(encodeKubernetesProtobuf(null), undefined);
+  assert.equal(encodeKubernetesProtobufWatchEvent("ADDED", { kind: "Widget" }), undefined);
+});

@@ -1,10 +1,40 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
-import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
+import { DefaultScheduler, podLimits } from "../src/scheduler/default-scheduler.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { StoreList, WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
+
+test("Pod limits aggregate restartable init containers and apply overhead", () => {
+  const gib = 1024n ** 3n, mib = 1024n ** 2n;
+  const pod = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "limits" },
+    spec: {
+      containers: [{ resources: { limits: { cpu: "1", memory: "1Gi", "example.com/device": "2", invalid: "bad" } } }],
+      initContainers: [
+        { restartPolicy: "Always", resources: { limits: { cpu: "500m", memory: "512Mi" } } },
+        { resources: { limits: { cpu: "2", memory: "2Gi" } } },
+        { restartPolicy: "Always", resources: { limits: { cpu: "250m" } } },
+      ],
+      resources: { limits: { cpu: "3", memory: "3Gi", "hugepages-2Mi": "2Mi", "example.com/device": "4" } },
+      overhead: { cpu: "100m", memory: "32Mi", "hugepages-2Mi": "1Mi", "example.com/device": "1", "missing.limit": "1" },
+    },
+  };
+  const limits = podLimits(pod);
+  assert.equal(limits.get("cpu"), 3_100n);
+  assert.equal(limits.get("memory"), 3n * gib + 32n * mib);
+  assert.equal(limits.get("hugepages-2Mi"), 3n * mib);
+  assert.equal(limits.get("example.com/device"), 3n);
+  assert.equal(limits.has("invalid"), false);
+  assert.equal(limits.has("missing.limit"), false);
+
+  const withoutOverhead = podLimits(pod, { excludeOverhead: true });
+  assert.equal(withoutOverhead.get("cpu"), 3_000n);
+  assert.equal(withoutOverhead.get("memory"), 3n * gib);
+  assert.equal(withoutOverhead.get("hugepages-2Mi"), 2n * mib);
+  assert.deepEqual(podLimits({ apiVersion: "v1", kind: "Pod", metadata: { name: "empty" } }), new Map());
+});
 
 test("scheduler retries storage and watch failures and binds a pending Pod", async () => {
   class UnstableStore extends MemoryObjectStore {

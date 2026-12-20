@@ -1312,7 +1312,7 @@ export class HorizontalPodAutoscalerController {
       const age = now - entry.time;
       if (age >= Math.max(configured ? upWindow : 0, downWindow)) expiredIndex = index;
       if (!configured) {
-        if (age <= downWindow) stabilizedRecommendation = Math.max(stabilizedRecommendation, entry.desiredReplicas);
+        if (age < downWindow) stabilizedRecommendation = Math.max(stabilizedRecommendation, entry.desiredReplicas);
       } else {
         if (age < upWindow) upRecommendation = Math.min(upRecommendation, entry.desiredReplicas);
         if (age < downWindow) downRecommendation = Math.max(downRecommendation, entry.desiredReplicas);

@@ -230,6 +230,15 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function compareCreatedAtNewestFirst(
+  left: { created_at?: string | number | bigint | null },
+  right: { created_at?: string | number | bigint | null },
+): number {
+  const leftCreatedAt = BigInt(left.created_at || "0");
+  const rightCreatedAt = BigInt(right.created_at || "0");
+  return rightCreatedAt > leftCreatedAt ? 1 : rightCreatedAt < leftCreatedAt ? -1 : 0;
+}
+
 function numberValue(value: unknown): number | undefined {
   const result = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isSafeInteger(result) ? result : undefined;
@@ -1018,7 +1027,7 @@ export class PodRuntimeReconciler {
     }, signalOptions);
     const sandbox = (listedSandboxes.items ?? [])
       .filter((item) => item.state === "SANDBOX_READY" && item.id !== "")
-      .sort((left, right) => BigInt(right.created_at || "0") > BigInt(left.created_at || "0") ? 1 : -1)[0];
+      .sort(compareCreatedAtNewestFirst)[0];
     if (sandbox === undefined) throw new PodStreamError(404, "Pod sandbox is not running");
 
     let response: { url?: string };
@@ -1045,7 +1054,7 @@ export class PodRuntimeReconciler {
         .filter((item) => item.state === "CONTAINER_RUNNING" &&
           item.labels[podUidLabel] === request.podUid &&
           item.labels[containerNameLabel] === request.containerName)
-        .sort((left, right) => BigInt(right.created_at || "0") > BigInt(left.created_at || "0") ? 1 : -1)[0];
+        .sort(compareCreatedAtNewestFirst)[0];
       if (container === undefined || container.id === "") {
         throw new PodStreamError(404, `running container ${request.containerName} was not found`);
       }
@@ -3697,7 +3706,7 @@ export class PodRuntimeReconciler {
         container.labels[containerTypeLabel] === expectedContainerType &&
         container.metadata?.name === name,
       )
-      .sort((left, right) => BigInt(right.created_at || "0") > BigInt(left.created_at || "0") ? 1 : -1);
+      .sort(compareCreatedAtNewestFirst);
     const latest = existing[0];
     const priorRestartCount = Math.max(
       numberValue(previousStatus?.restartCount) ?? 0,
@@ -3883,7 +3892,7 @@ export class PodRuntimeReconciler {
             stringValue(record(container.metadata)?.name) === targetContainerName &&
             (container.state === "CONTAINER_RUNNING" || container.state === "CONTAINER_CREATED");
         })
-        .sort((left, right) => BigInt(stringValue(right.created_at) ?? "0") > BigInt(stringValue(left.created_at) ?? "0") ? 1 : -1)[0];
+        .sort(compareCreatedAtNewestFirst)[0];
       targetContainerId = stringValue(target?.id);
       if (targetContainerId === undefined || targetContainerId === "") {
         return this.waitingOutcome(

@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import type { IncomingMessage } from "node:http";
+import { request as httpRequest } from "node:http";
+import { PassThrough } from "node:stream";
+import type { Duplex } from "node:stream";
+import test from "node:test";
+import type { KubernetesObject } from "../src/api/types.js";
+import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+test("node streaming target validates node data and selects a usable address and port", async () => {
+  let resourceAvailable = false;
+  const currentNode: { value: KubernetesObject | undefined } = { value: undefined };
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    registry: { getByPlural: () => resourceAvailable ? {} : undefined },
+    store: { async get() { return currentNode.value; } },
+    nodeStreamPreferredAddressTypes: ["InternalIP", "ExternalIP"],
+    nodeStreamScheme: "https",
+    nodeStreamPort: undefined,
+  }) as unknown as {
+    nodeStreamTarget(nodeName: string, targetSegments: string[], search: string): Promise<URL>;
+    nodeStreamPort?: number;
+  };
+
+  await assert.rejects(server.nodeStreamTarget("worker-a", ["exec"], ""), /Node discovery is unavailable/);
+  resourceAvailable = true;
+  await assert.rejects(server.nodeStreamTarget("worker-a", ["exec"], ""), /not found/);
+
+  currentNode.value = { apiVersion: "v1", kind: "Node", metadata: { name: "worker-a" }, status: { addresses: [] } };
+  await assert.rejects(server.nodeStreamTarget("worker-a", ["exec"], ""), /no usable address/);
+  currentNode.value.status = { addresses: [{ type: "InternalIP", address: "bad host name" }] };
+  await assert.rejects(server.nodeStreamTarget("worker-a", ["exec"], ""), /invalid streaming address/);
+
+  currentNode.value.status = {
+    addresses: [
+      { type: "ExternalIP", address: "192.0.2.18" },
+      { type: "InternalIP", address: "2001:db8::18" },
+    ],
+    daemonEndpoints: { kubeletEndpoint: { port: 10259 } },
+  };
+  const target = await server.nodeStreamTarget("worker-a", ["exec", "default", "pod name"], "?stdin=true");
+  assert.equal(target.href, "https://[2001:db8::18]:10259/exec/default/pod%20name?stdin=true");
+
+  currentNode.value.status = {
+    addresses: [{ type: "ExternalIP", address: "192.0.2.18" }],
+    daemonEndpoints: { kubeletEndpoint: { port: 70_000 } },
+  };
+  const fallbackPort = await server.nodeStreamTarget("worker-a", ["exec"], "");
+  assert.equal(fallbackPort.port, "10250");
+
+  server.nodeStreamPort = 7443;
+  const overridden = await server.nodeStreamTarget("worker-a", ["portForward", "default", "pod"], "");
+  assert.equal(overridden.port, "7443");
+});
+
+test("API streaming upgrades return shutdown and malformed-URL errors cleanly", async () => {
+  const api = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    rejectingNewRequests: true,
+  }) as unknown as {
+    handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
+    rejectingNewRequests: boolean;
+  };
+  const readResponse = async (requestUrl: string): Promise<string> => {
+    const socket = new PassThrough();
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const ended = new Promise<void>((resolve) => socket.once("end", resolve));
+    await api.handleUpgrade({ url: requestUrl, headers: {} } as IncomingMessage, socket, Buffer.alloc(0));
+    await ended;
+    return Buffer.concat(chunks).toString("utf8");
+  };
+
+  const shutdown = await readResponse("/api/v1/pods/default/pod/exec");
+  assert.match(shutdown, /^HTTP\/1\.1 429 Too Many Requests/m);
+  assert.match(shutdown, /retry-after: 1/i);
+  assert.match(shutdown, /the API server is shutting down/);
+
+  api.rejectingNewRequests = false;
+  const malformed = await readResponse("http://[");
+  assert.match(malformed, /^HTTP\/1\.1 400 Bad Request/m);
+  assert.match(malformed, /request URL is invalid/);
+});
+
+test("API streaming boundary returns InternalError when upgrade handling fails unexpectedly", async () => {
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const internal = api as unknown as {
+    handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
+    server: { address(): { port: number } | string | null };
+  };
+  internal.handleUpgrade = async () => { throw new Error("unexpected upgrade failure"); };
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await api.listen();
+    const address = internal.server.address();
+    assert.ok(address !== null && typeof address !== "string");
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const request = httpRequest({
+        host: "127.0.0.1",
+        port: address.port,
+        path: "/api/v1/namespaces/default/pods/web/exec",
+        method: "GET",
+        headers: { connection: "Upgrade", upgrade: "websocket", authorization: "Bearer admin-token" },
+      }, (incoming) => {
+        const chunks: Buffer[] = [];
+        incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+        incoming.once("end", () => resolve({
+          status: incoming.statusCode ?? 500,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }));
+      });
+      request.once("error", reject);
+      request.end();
+    });
+    assert.equal(response.status, 500);
+    assert.match(response.body, /InternalError/);
+  } finally {
+    console.error = originalError;
+    await api.close();
+  }
+});
+
+test("Pod log upgrade requests accept GET only", async () => {
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await api.listen();
+  const nativeServer = (api as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const request = httpRequest({
+        host: "127.0.0.1",
+        port: address.port,
+        path: "/api/v1/namespaces/default/pods/web/log",
+        method: "POST",
+        headers: {
+          authorization: "Bearer admin-token",
+          connection: "Upgrade",
+          upgrade: "websocket",
+        },
+      }, (incoming) => {
+        const chunks: Buffer[] = [];
+        incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+        incoming.once("end", () => resolve({
+          status: incoming.statusCode ?? 500,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }));
+      });
+      request.once("upgrade", (_incoming, socket) => {
+        socket.destroy();
+        reject(new Error("POST unexpectedly upgraded the Pod log stream"));
+      });
+      request.once("error", reject);
+      request.end();
+    });
+    assert.equal(response.status, 405);
+    assert.match(response.body, /Pod logs accept GET requests/);
+  } finally {
+    await api.close();
+  }
+});
+
+test("stream upgrades convert unexpected node failures to ServiceUnavailable", async () => {
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const access = api as unknown as { proxyPodStream: () => Promise<unknown> };
+  access.proxyPodStream = async () => { throw new Error("synthetic node transport failure"); };
+  await api.listen();
+  const nativeServer = (api as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const request = httpRequest({
+        host: "127.0.0.1",
+        port: address.port,
+        path: "/api/v1/namespaces/default/pods/web/exec",
+        method: "GET",
+        headers: {
+          authorization: "Bearer admin-token",
+          connection: "Upgrade",
+          upgrade: "websocket",
+        },
+      }, (incoming) => {
+        const chunks: Buffer[] = [];
+        incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+        incoming.once("end", () => resolve({
+          status: incoming.statusCode ?? 500,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }));
+      });
+      request.once("upgrade", (_incoming, socket) => {
+        socket.destroy();
+        reject(new Error("failed node request unexpectedly upgraded"));
+      });
+      request.once("error", reject);
+      request.end();
+    });
+    assert.equal(response.status, 503);
+    assert.match(response.body, /the node streaming endpoint could not be reached/);
+  } finally {
+    await api.close();
+  }
+});
+
+test("Pod streaming validates route and Pod state before selecting a container", async () => {
+  const resource = { group: "", plural: "pods" };
+  const currentPod: { value: KubernetesObject | undefined } = { value: undefined };
+  let selectedTarget: string[] | undefined;
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    store: { async get() { return currentPod.value; } },
+    async nodeStreamTarget(_nodeName: string, target: string[]) {
+      selectedTarget = target;
+      throw new Error("stop after target selection");
+    },
+  }) as unknown as {
+    proxyPodStream(request: { method?: string }, socket: Duplex, head: Buffer, url: URL, route: {
+      group: string;
+      resource?: typeof resource;
+      namespace?: string;
+      name?: string;
+      subresource?: string;
+    }): Promise<unknown>;
+  };
+  const invoke = (route: {
+    group: string;
+    resource?: typeof resource;
+    namespace?: string;
+    name?: string;
+    subresource?: string;
+  }, method = "GET", search = "") => server.proxyPodStream(
+    { method }, new PassThrough(), Buffer.alloc(0), new URL("http://kubernetes.default" + search), route,
+  );
+  const route = { group: "", resource, namespace: "default", name: "web", subresource: "exec" };
+
+  await assert.rejects(invoke({ group: "", subresource: "exec" }), /streaming endpoint not found/);
+  await assert.rejects(invoke({ ...route, group: "apps" }), /streaming endpoint not found/);
+  await assert.rejects(invoke({ ...route, subresource: "logs" }), /streaming endpoint not found/);
+  await assert.rejects(invoke({ ...route, namespace: undefined }), /namespaced Pod path/);
+  await assert.rejects(invoke(route, "PUT"), /accepts GET and POST/);
+  await assert.rejects(invoke(route), /not found/);
+
+  currentPod.value = { apiVersion: "v1", kind: "Pod", metadata: { name: "web" }, spec: { nodeName: "worker-a" } };
+  await assert.rejects(invoke(route), /identity is not available/);
+  currentPod.value.metadata.uid = "pod-uid";
+  currentPod.value.spec = {};
+  await assert.rejects(invoke(route), /not assigned to a node/);
+  currentPod.value.spec.nodeName = "worker-a";
+  await assert.rejects(invoke(route), /no container available/);
+  await assert.rejects(invoke(route, "GET", "?container="), /no container available/);
+
+  currentPod.value.metadata.annotations = { "kubectl.kubernetes.io/default-container": "sidecar" };
+  currentPod.value.spec.containers = [{ name: "app" }];
+  await assert.rejects(invoke(route), /stop after target selection/);
+  assert.deepEqual(selectedTarget, ["exec", "default", "web", "pod-uid", "sidecar"]);
+  await assert.rejects(invoke(route, "GET", "?container=explicit"), /stop after target selection/);
+  assert.deepEqual(selectedTarget, ["exec", "default", "web", "pod-uid", "explicit"]);
+
+  delete currentPod.value.metadata.annotations;
+  await assert.rejects(invoke(route), /stop after target selection/);
+  assert.deepEqual(selectedTarget, ["exec", "default", "web", "pod-uid", "app"]);
+
+  await assert.rejects(invoke({ ...route, subresource: "portforward" }), /stop after target selection/);
+  assert.deepEqual(selectedTarget, ["portForward", "default", "web", "pod-uid"]);
+});

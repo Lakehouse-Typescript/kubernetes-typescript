@@ -4,6 +4,11 @@ type LogLevel = "debug" | "info" | "warn" | "error";
 
 function safeValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (typeof value === "bigint") return value.toString();
+  if (typeof value !== "object" || value === null) {
+    return typeof value === "function" ? `[Function ${value.name || "anonymous"}]` : value;
+  }
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
   if (value instanceof Error) {
     return {
       name: value.name,
@@ -12,11 +17,6 @@ function safeValue(value: unknown, seen = new WeakSet<object>()): unknown {
       ...(value.cause === undefined ? {} : { cause: safeValue(value.cause, seen) }),
     };
   }
-  if (typeof value !== "object" || value === null) {
-    return typeof value === "function" ? `[Function ${value.name || "anonymous"}]` : value;
-  }
-  if (seen.has(value)) return "[Circular]";
-  seen.add(value);
   if (Array.isArray(value)) return value.map((entry) => safeValue(entry, seen));
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, safeValue(entry, seen)]));
 }

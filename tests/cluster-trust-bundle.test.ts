@@ -143,6 +143,13 @@ test("signer-linked bundles require signer or domain attest permission", async (
     const user = { username: "writer", groups: [] };
     await authorizer.authorizeObjectWrite(user, resources, bundle("example.com:signer:roots", "example.com/signer"), undefined);
     await authorizer.authorizeObjectWrite(user, resources, bundle("roots"), undefined);
+    const previous = bundle("example.com:signer:roots", "example.com/signer");
+    await authorizer.authorizeObjectWrite({ username: "gc-controller", groups: [] }, resources, {
+      ...previous, metadata: { ...previous.metadata, finalizers: ["foregroundDeletion"] },
+    }, undefined, previous);
+    await assert.rejects(authorizer.authorizeObjectWrite({ username: "gc-controller", groups: [] }, resources, {
+      ...previous, metadata: { ...previous.metadata, labels: { owner: "gc-controller" } },
+    }, undefined, previous), (error: unknown) => error instanceof ApiError && error.reason === "Forbidden");
     await assert.rejects(authorizer.authorizeObjectWrite(user, resources, bundle("other.com:signer:roots", "other.com/signer"), undefined),
       (error: unknown) => error instanceof ApiError && error.reason === "Forbidden");
   } finally {

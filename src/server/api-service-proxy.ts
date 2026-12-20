@@ -267,7 +267,8 @@ export class ApiServiceProxy implements NamespaceResourceClient, ScaleResourceCl
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           bodyBytes += bytes.byteLength;
           if (bodyBytes > maximumResponseBytes) {
-            client.destroy(new Error("APIService response exceeded " + maximumResponseBytes + " bytes"));
+            finish(new Error("APIService response exceeded " + maximumResponseBytes + " bytes"));
+            client.destroy();
             return;
           }
           chunks.push(bytes);

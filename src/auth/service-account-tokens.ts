@@ -317,7 +317,7 @@ export class ServiceAccountTokenService {
       : Array.isArray(spec.audiences)
         ? [...new Set(spec.audiences.filter((entry): entry is string => typeof entry === "string" && entry.length > 0))]
         : [];
-    if (audiences.length === 0 || (Array.isArray(spec.audiences) && audiences.length !== spec.audiences.length)) {
+    if (audiences.length === 0 || (Array.isArray(spec.audiences) && spec.audiences.length > 0 && audiences.length !== spec.audiences.length)) {
       throw validationFailure("spec.audiences", "must contain non-empty strings");
     }
 

@@ -70,6 +70,12 @@ test("environment files resolve from emptyDir and follow the feature gate", linu
     await assert.rejects(manager.containerSettings(container, prepared), /couldn't parse env file/);
     const missing = { name: "MISSING", valueFrom: { fileKeyRef: { volumeName: "missing", path: "vars", key: "VALUE" } } };
     await assert.rejects(manager.containerSettings({ env: [missing] }, prepared), /emptyDir/);
+    await assert.rejects(manager.containerSettings({ env: [{ name: "BAD", valueFrom: { fileKeyRef: { volumeName: "data" } } }] }, prepared),
+      /requires volumeName, path, and key/);
+    await writeFile(join(root, "uid", "volumes", "data", "vars"), "VALUE='hello'\n");
+    await assert.rejects(manager.containerSettings({ env: [{ name: "REQUIRED", valueFrom: {
+      fileKeyRef: { volumeName: "data", path: "vars", key: "MISSING" },
+    } }] }, prepared), /environment variable key .* not found in file/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

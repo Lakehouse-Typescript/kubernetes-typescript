@@ -54,7 +54,12 @@ Promise<{ status: number; fingerprint: string; reused: boolean }> {
     const outgoing = request({
       host: "127.0.0.1", port, path: "/api/v1/namespaces", ca: authorities,
       ...(credential ?? {}), agent: connection ?? false,
-      ...(header ? { headers: { "x-remote-user": "test-user", "x-remote-group": "system:masters" } } : {}),
+      ...(header ? { headers: {
+        "x-remote-user": "test-user",
+        "x-remote-group": "system:masters",
+        "x-remote-extra-scope%2Fname": "team-a",
+        "x-remote-extra-invalid%2": "raw-key",
+      } } : {}),
     }, (response) => {
       const fingerprint = (response.socket as TLSSocket).getPeerCertificate().fingerprint256;
       response.resume();

@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
+import { constants, createPrivateKey, createPublicKey, generateKeyPairSync, sign, X509Certificate } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { validatePodCertificateRequest, validatePodCertificateStatus } from "../src/api/pod-certificate.js";
+import { certificateChainBlocks, validPodCertificateSigner, validatePodCertificateProjections,
+  validatePodCertificateRequest, validatePodCertificateStatus } from "../src/api/pod-certificate.js";
 import { ApiError } from "../src/api/errors.js";
-import { ResourceRegistry } from "../src/api/resources.js";
-import type { KubernetesObject } from "../src/api/types.js";
+import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
+import type { KubernetesObject, StatusCause } from "../src/api/types.js";
 import { RbacAuthorizer } from "../src/auth/rbac-authorizer.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
 import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
@@ -33,6 +34,16 @@ function request(csr: Buffer): KubernetesObject {
   };
 }
 
+test("Pod certificate request normalization defaults the maximum expiration", async () => {
+  const registry = new ResourceRegistry();
+  const { request: csr } = await createPodCertificateCSR("ED25519");
+  const object = request(csr);
+  delete object.spec!.maxExpirationSeconds;
+  const resource = registry.getByPlural("podcertificaterequests", "certificates.k8s.io", "v1")!;
+  const normalized = normalizeObject(object, resource, "default");
+  assert.equal(normalized.spec?.maxExpirationSeconds, 86_400);
+});
+
 test("Pod certificate requests verify all supported key types and signatures", async () => {
   for (const type of podCertificateKeyTypes) {
     const { request: csr, privateKey } = await createPodCertificateCSR(type);
@@ -44,6 +55,59 @@ test("Pod certificate requests verify all supported key types and signatures", a
     damaged[damaged.length - 1] = (damaged[damaged.length - 1] ?? 0) ^ 1;
     assert.throws(() => validatePodCertificateRequest(request(damaged)), ApiError);
   }
+});
+
+test("Pod certificate requests accept supported legacy keys with matching proofs", () => {
+  const pairs = [generateKeyPairSync("ed25519"), generateKeyPairSync("ec", { namedCurve: "secp384r1" }),
+    generateKeyPairSync("rsa", { modulusLength: 3072 })];
+  for (const { publicKey, privateKey } of pairs) {
+    const object = request(Buffer.alloc(0));
+    delete object.spec!.stubPKCS10Request;
+    const algorithm = publicKey.asymmetricKeyType === "ed25519" ? null : "sha256";
+    const key = publicKey.asymmetricKeyType === "rsa" ? { key: privateKey, padding: constants.RSA_PKCS1_PSS_PADDING } : privateKey;
+    object.spec!.pkixPublicKey = publicKey.export({ format: "der", type: "spki" }).toString("base64");
+    object.spec!.proofOfPossession = sign(algorithm, Buffer.from("pod-uid"), key).toString("base64");
+    validatePodCertificateRequest(object);
+    object.spec!.podUID = "another-pod";
+    assert.throws(() => validatePodCertificateRequest(object), ApiError);
+  }
+});
+
+test("Pod certificate projections validate signer lifetimes and output paths", () => {
+  assert.equal(validPodCertificateSigner("example.com/signer"), true);
+  for (const value of [undefined, "signer", "example.com/", "example.com/a/b", "EXAMPLE.com/signer"]) {
+    assert.equal(validPodCertificateSigner(value), false);
+  }
+  const causes: StatusCause[] = [];
+  validatePodCertificateProjections({ volumes: [{ name: "credentials", projected: { sources: [
+    { podCertificate: { signerName: "example.com/signer", keyType: "ED25519", credentialBundlePath: "bundle.pem",
+      maxExpirationSeconds: 3600, userAnnotations: { "example.com/team": "web" } } },
+    { podCertificate: { signerName: "kubernetes.io/signer", keyType: "ED25519", keyPath: "../key.pem",
+      certificateChainPath: "/chain.pem", maxExpirationSeconds: 86_401, userAnnotations: { invalid: "value" } } },
+    { podCertificate: { signerName: "invalid", keyType: "unknown", maxExpirationSeconds: "long" } },
+  ] } }] }, "spec", causes);
+  const fields = causes.map((cause) => cause.field);
+  const base = "spec.volumes[0].projected.sources";
+  assert.deepEqual(fields, [
+    `${base}[1].podCertificate.maxExpirationSeconds`, `${base}[1].podCertificate.userAnnotations`,
+    `${base}[1].podCertificate.keyPath`, `${base}[1].podCertificate.certificateChainPath`,
+    `${base}[2].podCertificate.signerName`, `${base}[2].podCertificate.keyType`,
+    `${base}[2].podCertificate.maxExpirationSeconds`, `${base}[2].podCertificate`,
+  ]);
+});
+
+test("Pod certificate status accepts terminal outcomes and rejects incomplete issuance", () => {
+  const previous = request(Buffer.alloc(0));
+  for (const type of ["Denied", "Failed"]) {
+    const completed = { ...previous, status: { conditions: [{ type, status: "True" }] } };
+    validatePodCertificateStatus(completed, previous);
+    validatePodCertificateStatus(completed, completed);
+    assert.throws(() => validatePodCertificateStatus({ ...completed, status: {} }, completed), ApiError);
+    assert.throws(() => validatePodCertificateStatus({ ...completed, status: { ...completed.status, certificateChain: "unexpected" } }, previous), ApiError);
+  }
+  assert.throws(() => validatePodCertificateStatus({ ...previous, status: { conditions: [{ type: "Issued", status: "True" }] } }, previous), ApiError);
+  assert.throws(() => certificateChainBlocks(""), /empty/);
+  assert.throws(() => certificateChainBlocks("-----BEGIN PUBLIC KEY-----\nAA==\n-----END PUBLIC KEY-----"), /CERTIFICATE/);
 });
 
 test("node certificate requests are bound to the assigned Pod and signer", async () => {

@@ -74,6 +74,148 @@ test("node checks capacity and applies Pod-level sandbox changes", async () => {
   assert.equal((await node.admitPodResize(desired, desired.status)).admitted, false);
 });
 
+test("node defers resize for occupied or unknown capacity and retries API failures", async () => {
+  const old = pod(), desired = pod();
+  desired.metadata.uid = "pod-uid";
+  desired.status = { ...effectivePodResourceState(old), containerStatuses: [{ name: "app", state: { running: {} } }] };
+  (desired.spec!.resources as { requests: { cpu: string } }).requests.cpu = "1500m";
+  let capacity: Record<string, string> = { cpu: "4", memory: "8Gi" };
+  let failure = false;
+  const other: KubernetesObject = { ...pod(), metadata: { name: "other", uid: "other", namespace: "default" },
+    spec: { resources: { requests: { cpu: "3", memory: "1Gi" } }, containers: [{ name: "app" }] } };
+  const node = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker", podLevelResizeEnabled: true, podQosOptions: {},
+    api: {
+      async get() { if (failure) throw new Error("API unavailable"); return { status: { allocatable: capacity } }; },
+      async list() { return { items: [desired, other] }; },
+    },
+  }) as unknown as {
+    admitPodResize(pod: KubernetesObject, status: Record<string, unknown>, signal?: AbortSignal):
+      Promise<{ changed: boolean; admitted: boolean; reason?: string; message?: string }>;
+  };
+  assert.equal((await node.admitPodResize(desired, desired.status)).reason, "Deferred");
+  capacity = { cpu: "1", memory: "8Gi" };
+  assert.equal((await node.admitPodResize(desired, desired.status)).reason, "Infeasible");
+  capacity = { memory: "8Gi" };
+  assert.match((await node.admitPodResize(desired, desired.status)).message ?? "", /allocatable cpu is not available/);
+  failure = true;
+  assert.deepEqual(await node.admitPodResize(desired, desired.status), {
+    changed: true, admitted: false, reason: "Deferred", message: "API unavailable",
+  });
+  await assert.rejects(node.admitPodResize(desired, desired.status, AbortSignal.abort()), /API unavailable/);
+});
+
+test("sandbox resources roll back when applying node cgroups fails", async () => {
+  const old = pod(), desired = pod();
+  desired.metadata.uid = "pod-uid";
+  desired.status = { ...effectivePodResourceState(old), containerStatuses: [{ name: "app", state: { running: {} } }] };
+  (desired.spec!.resources as { requests: { cpu: string }; limits: { cpu: string } }).requests.cpu = "1500m";
+  (desired.spec!.resources as { limits: { cpu: string } }).limits.cpu = "3";
+  const updates: Array<{ resources: Record<string, unknown> }> = [];
+  const rollbackErrors: unknown[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...values: unknown[]) => rollbackErrors.push(values[1]);
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLevelResizeEnabled: true, podQosOptions: {},
+    cgroups: { async ensurePod() { throw new Error("cgroup unavailable"); } },
+    cri: { async updatePodSandboxResources(request: { resources: Record<string, unknown> }) {
+      updates.push(request);
+      if (updates.length > 1) throw new Error("runtime rollback unavailable");
+    } },
+  }) as unknown as {
+    updateSandboxResourcesForResize(pod: KubernetesObject, sandbox: string, status: Record<string, unknown>, phase: "before" | "after"): Promise<void>;
+  };
+  try {
+    await assert.rejects(instance.updateSandboxResourcesForResize(desired, "sandbox", desired.status, "before"), /cgroup unavailable/);
+    assert.equal(updates.length, 2);
+    assert.notEqual(updates[0]?.resources.cpu_quota, updates[1]?.resources.cpu_quota);
+    assert.equal(rollbackErrors.length, 1);
+    assert.match(String(rollbackErrors[0]), /runtime rollback unavailable/);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("sandbox resize stages resource increases before decreases and forwards cancellation", async () => {
+  const old = pod();
+  old.metadata.uid = "pod-uid";
+  (old.spec!.resources as { requests: Record<string, string>; limits: Record<string, string> }).requests = {
+    cpu: "1", memory: "1Gi",
+  };
+  (old.spec!.resources as { limits: Record<string, string> }).limits = { cpu: "2", memory: "2Gi" };
+  old.spec!.overhead = { cpu: "100m", memory: "128Mi" };
+
+  const desired = structuredClone(old);
+  desired.status = { ...effectivePodResourceState(old), containerStatuses: [{ name: "app", state: { running: {} } }] };
+  (desired.spec!.resources as { requests: Record<string, string>; limits: Record<string, string> }).requests = {
+    cpu: "1500m", memory: "512Mi",
+  };
+  (desired.spec!.resources as { limits: Record<string, string> }).limits = { cpu: "3", memory: "1Gi" };
+  desired.spec!.overhead = { cpu: "200m", memory: "256Mi" };
+
+  const runtimeUpdates: Array<{ resources: Record<string, unknown>; overhead?: Record<string, unknown> }> = [];
+  const cgroupUpdates: Array<{ uid: string; resources: unknown; signal?: AbortSignal }> = [];
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLevelResizeEnabled: true, podQosOptions: {},
+    cgroups: { async ensurePod(uid: string, _qos: string, resources: unknown, signal?: AbortSignal) {
+      cgroupUpdates.push({ uid, resources, signal });
+    } },
+    cri: { async updatePodSandboxResources(request: { resources: Record<string, unknown>; overhead?: Record<string, unknown> }, options?: { signal?: AbortSignal }) {
+      runtimeUpdates.push(request);
+      assert.equal(options?.signal, signal);
+    } },
+  }) as unknown as {
+    updateSandboxResourcesForResize(pod: KubernetesObject, sandbox: string, status: Record<string, unknown>, phase: "before" | "after", signal?: AbortSignal): Promise<void>;
+  };
+  const signal = new AbortController().signal;
+
+  await instance.updateSandboxResourcesForResize(desired, "sandbox", desired.status, "before", signal);
+  assert.equal(runtimeUpdates.length, 1);
+  assert.ok(BigInt(String(runtimeUpdates[0]?.resources.cpu_shares)) > BigInt("2"));
+  assert.equal(runtimeUpdates[0]?.resources.memory_limit_in_bytes, "2147483648");
+  assert.equal(runtimeUpdates[0]?.overhead?.memory_limit_in_bytes, "268435456");
+  assert.equal(cgroupUpdates[0]?.uid, "pod-uid");
+  assert.equal(cgroupUpdates[0]?.signal, signal);
+
+  await instance.updateSandboxResourcesForResize(desired, "sandbox", desired.status, "after", signal);
+  assert.equal(runtimeUpdates.length, 2);
+  assert.equal(runtimeUpdates[1]?.resources.memory_limit_in_bytes, "1073741824");
+  assert.equal(runtimeUpdates[1]?.overhead?.memory_limit_in_bytes, "268435456");
+  assert.equal(cgroupUpdates[1]?.signal, signal);
+});
+
+test("unchanged sandbox resources skip CRI updates and absent cgroups are harmless", async () => {
+  const unchanged = pod();
+  unchanged.status = effectivePodResourceState(unchanged);
+  let runtimeUpdates = 0;
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLevelResizeEnabled: true,
+    cri: { async updatePodSandboxResources() { runtimeUpdates += 1; } },
+  }) as unknown as {
+    updateSandboxResourcesForResize(pod: KubernetesObject, sandbox: string, status: Record<string, unknown>, phase: "before" | "after"): Promise<void>;
+  };
+  await instance.updateSandboxResourcesForResize(unchanged, "sandbox", unchanged.status as Record<string, unknown>, "after");
+  assert.equal(runtimeUpdates, 0);
+});
+
+test("container-level sandbox resize treats CRI update errors as best effort", async () => {
+  const old = pod();
+  delete old.spec!.resources;
+  old.spec!.containers![0]!.resources = { requests: { cpu: "500m", memory: "512Mi" } };
+  const desired = structuredClone(old);
+  desired.status = { containerStatuses: [{
+    name: "app", resources: { requests: { cpu: "500m", memory: "512Mi" } }, state: { running: {} },
+  }] };
+  desired.spec!.containers![0]!.resources = { requests: { cpu: "1", memory: "1Gi" } };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLevelResizeEnabled: false,
+    cri: { async updatePodSandboxResources() { throw new Error("container sandbox update unsupported"); } },
+  }) as unknown as {
+    updateSandboxResourcesForResize(pod: KubernetesObject, sandbox: string, status: Record<string, unknown>, phase: "before" | "after"): Promise<void>;
+  };
+  await assert.doesNotReject(instance.updateSandboxResourcesForResize(desired, "sandbox", desired.status as Record<string, unknown>, "before"));
+});
+
 test("declared features use valid sorted unique names", () => {
   const node: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "node" },
     status: { declaredFeatures: ["Alpha", "Beta/subFeature"] } };

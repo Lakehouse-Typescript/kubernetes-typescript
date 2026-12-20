@@ -67,7 +67,7 @@ test("DRA registration prepares shared claims, restores state and unprepares the
   try {
     await new Promise<void>((resolve, reject) => server.bindAsync(endpoint, grpc.ServerCredentials.createInsecure(),
       (error) => error ? reject(error) : resolve()));
-    const first = new DRANodePluginManager(api, registrationDirectory, statePath);
+    const first = new DRANodePluginManager(api, registrationDirectory, statePath, { enabled: true, changed: () => undefined });
     managers.push(first);
     await first.start();
     await first.preparePod(pod("pod-1"));
@@ -79,6 +79,10 @@ test("DRA registration prepares shared claims, restores state and unprepares the
     assert.deepEqual(first.dynamicResources(pod("pod-1"), container), [{ claim_name: "claim", claim_namespace: "team",
       claim_resources: [{ driver_name: "gpu.example.com", pool_name: "pool", device_name: "gpu-1", share_id: "share",
         cdi_devices: [{ name: "gpu.example.com/device=1" }] }] }]);
+    assert.deepEqual(first.resourceStatus(pod("pod-1"), container, true), [{ name: "claim:gpu/fast",
+      resources: [{ resourceID: "gpu.example.com/device=1", health: "Unknown" }] }]);
+    assert.deepEqual(first.resourceStatus(pod("pod-1"), { resources: { claims: [{ name: "gpu", request: "slow" }] } }, false), []);
+    assert.deepEqual(first.resourceStatus(pod("other"), container, false), []);
     const state = JSON.parse(await readFile(statePath, "utf8")) as { claims: Array<{ podUids: string[] }> };
     assert.deepEqual(state.claims[0]?.podUids, ["pod-1", "pod-2"]);
     first.close();
@@ -112,6 +116,106 @@ test("DRA rejects invalid checkpoints and unreserved claims before preparing dev
     await assert.rejects(manager.start(), /invalid JSON/);
     await assert.rejects(manager.preparePod(pod("other-pod")), /not reserved/);
     await assert.rejects(manager.preparePod({ ...pod("pod-1"), metadata: { name: "pod" } }), /Pod identity/);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA plugin manager closes when its external signal aborts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-abort-"));
+  const manager = new DRANodePluginManager({} as KubernetesApiClient, join(directory, "registration"), join(directory, "state.json"));
+  const controller = new AbortController();
+  try {
+    await manager.start(controller.signal);
+    assert.equal((manager as unknown as { closed: boolean }).closed, false);
+    controller.abort();
+    assert.equal((manager as unknown as { closed: boolean }).closed, true);
+    await manager.start(controller.signal);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA resolves generated claims owned by a PodGroup and skips driver operations when requested", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-group-"));
+  const api = new KubernetesApiClient("http://localhost", "token");
+  const group = { apiVersion: "scheduling.k8s.io/v1beta1", kind: "PodGroup",
+    metadata: { name: "workers", namespace: "team", uid: "group-uid" },
+    spec: { resourceClaims: [{ name: "gpu", resourceClaimTemplateName: "template" }] } };
+  const generated = { ...claim(), metadata: { ...claim().metadata,
+    ownerReferences: [{ apiVersion: "scheduling.k8s.io/v1beta1", kind: "PodGroup", name: "workers", uid: "group-uid", controller: true }] },
+    status: { reservedFor: [{ resource: "podgroups", uid: "group-uid" }], allocation: { devices: { results: [
+      { driver: "gpu.example.com", pool: "pool", device: "gpu-1", skipNodeOperations: ["*"] },
+    ] } } } };
+  context.mock.method(api, "get", async <T>(path: string): Promise<T> => {
+    if (path.endsWith("/podgroups/workers")) return group as T;
+    assert.equal(path, "/apis/resource.k8s.io/v1/namespaces/team/resourceclaims/claim");
+    return generated as T;
+  });
+  const manager = new DRANodePluginManager(api, join(directory, "registration"), join(directory, "state.json"));
+  const workload: KubernetesObject = { ...pod("pod-1"),
+    spec: { schedulingGroup: { podGroupName: "workers" }, resourceClaims: [{ name: "gpu", resourceClaimTemplateName: "template" }] },
+    status: { resourceClaimStatuses: [{ name: "gpu", resourceClaimName: "claim" }] } };
+  const container = { resources: { claims: [{ name: "gpu" }] } };
+  try {
+    await manager.start();
+    await assert.rejects(manager.preparePod({ ...workload, status: {} }), /has not been resolved/);
+    generated.metadata.ownerReferences[0]!.uid = "old-group";
+    await assert.rejects(manager.preparePod(workload), /was not generated/);
+    generated.metadata.ownerReferences[0]!.uid = "group-uid";
+    await manager.preparePod(workload);
+    assert.deepEqual(manager.dynamicResources(workload, container), [{ claim_name: "claim", claim_namespace: "team", claim_resources: [] }]);
+    assert.deepEqual(manager.containerDevices(workload, container), []);
+    await manager.unpreparePod("pod-1");
+    assert.deepEqual(manager.dynamicResources(workload, container), []);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA retries incomplete preparation and retains cleanup state until the driver succeeds", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-retry-"));
+  const statePath = join(directory, "state.json");
+  const api = new KubernetesApiClient("http://localhost", "token");
+  context.mock.method(api, "get", async <T>(): Promise<T> => claim() as T);
+  const manager = new DRANodePluginManager(api, join(directory, "registration"), statePath);
+  let prepareValid = false, cleanup: "unknown" | "missing" | "failure" | "success" = "unknown";
+  const calls: string[] = [];
+  const plugin = { async call(method: string) {
+    calls.push(method);
+    if (method === "NodePrepareResources") return { claims: { "claim-uid": { devices: prepareValid ? [
+      { request_names: ["fast"], pool_name: "pool", device_name: "gpu-1", cdi_device_ids: ["gpu.example.com/device=1"] },
+    ] : null } } };
+    if (cleanup === "unknown") return { claims: { other: {} } };
+    if (cleanup === "missing") return { claims: {} };
+    if (cleanup === "failure") return { claims: { "claim-uid": { error: "driver unavailable" } } };
+    return { claims: { "claim-uid": {} } };
+  } };
+  Object.assign(manager, { getPlugin: () => plugin });
+  const state = async () => JSON.parse(await readFile(statePath, "utf8")) as {
+    claims: Array<{ unpreparing: boolean; drivers: Array<{ attempted: boolean; prepared: boolean }> }>;
+  };
+  try {
+    await manager.start();
+    await assert.rejects(manager.preparePod(pod("pod-1")), /invalid device data|invalid devices/);
+    assert.equal((await state()).claims[0]?.drivers[0]?.attempted, true);
+    prepareValid = true;
+    await manager.preparePod(pod("pod-1"));
+    assert.equal((await state()).claims[0]?.drivers[0]?.prepared, true);
+    for (const [failure, message] of [["unknown", /unknown claim/], ["missing", /skipped unpreparing/],
+      ["failure", /driver unavailable/]] as const) {
+      cleanup = failure;
+      await assert.rejects(manager.unpreparePod("pod-1"), message);
+      assert.equal((await state()).claims[0]?.unpreparing, false);
+      assert.equal((await state()).claims[0]?.drivers[0]?.attempted, true);
+    }
+    cleanup = "success";
+    await manager.unpreparePod("pod-1");
+    assert.deepEqual((await state()).claims, []);
+    assert.deepEqual(calls, ["NodePrepareResources", "NodePrepareResources", ...Array<string>(4).fill("NodeUnprepareResources")]);
   } finally {
     manager.close();
     await rm(directory, { recursive: true, force: true });

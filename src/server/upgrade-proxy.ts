@@ -163,6 +163,9 @@ export function openUpgradeTarget(
       upstream.resume();
     });
     upstream.once("error", onError);
+    upstream.once("end", () => {
+      if (!settled) fail(new Error("streaming target closed before the upgrade handshake completed"));
+    });
     request.socket.once("close", onClientClose);
     request.socket.once("error", onClientClose);
     if (request.socket.destroyed) onClientClose();

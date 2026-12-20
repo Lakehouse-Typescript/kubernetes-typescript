@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { initializeResourceGeneration, updateResourceGeneration } from "../src/api/resource-generation.js";
+import { openApiSchemaAtPath, openApiSemanticEqual, ResourceRegistry } from "../src/api/resources.js";
+import type { KubernetesObject } from "../src/api/types.js";
+
+test("resource generations compare quantities and empty collections by their API schema", () => {
+  const registry = new ResourceRegistry(), pods = registry.getByPlural("pods")!;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "ns" },
+    spec: { containers: [{ name: "app", image: "app", resources: { requests: { cpu: "1", memory: "1Gi" } } }] } };
+  initializeResourceGeneration(pods, pod);
+  const equivalent = structuredClone(pod);
+  equivalent.spec = { ...equivalent.spec, nodeSelector: {}, imagePullSecrets: [], containers: [
+    { name: "app", image: "app", resources: { requests: { cpu: "1000m", memory: "1073741824" } } },
+  ] };
+  assert.ok(openApiSchemaAtPath(pods, ["spec", "containers", "@item", "resources", "requests", "cpu"]));
+  assert.equal(openApiSemanticEqual(pods, ["spec"], pod.spec, equivalent.spec), true);
+  updateResourceGeneration(pods, equivalent, pod);
+  assert.equal(equivalent.metadata.generation, 1);
+  const changed = structuredClone(equivalent);
+  (changed.spec!.containers as Array<{ resources: { requests: { cpu: string } } }>)[0]!.resources.requests.cpu = "1001m";
+  updateResourceGeneration(pods, changed, equivalent);
+  assert.equal(changed.metadata.generation, 2);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "nodeSelector"], undefined, { zone: "a" }), false);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "containers", "@item", "resources", "requests", "cpu"], "invalid", "1"), false);
+});
+
+test("generation changes follow resource-specific update strategies", () => {
+  const registry = new ResourceRegistry();
+  const deployments = registry.getByPlural("deployments", "apps", "v1")!;
+  const daemonSets = registry.getByPlural("daemonsets", "apps", "v1")!;
+  const priorities = registry.getByPlural("priorityclasses", "scheduling.k8s.io", "v1")!;
+  const deployment: KubernetesObject = { apiVersion: deployments.apiVersion, kind: deployments.kind,
+    metadata: { name: "web", namespace: "ns", annotations: { note: "one" } }, spec: { replicas: 1 } };
+  initializeResourceGeneration(deployments, deployment);
+  const annotated = structuredClone(deployment);
+  annotated.metadata.annotations = { note: "two" };
+  updateResourceGeneration(deployments, annotated, deployment);
+  assert.equal(annotated.metadata.generation, 2);
+  const status = structuredClone(annotated);
+  status.status = { readyReplicas: 1 };
+  updateResourceGeneration(deployments, status, annotated, true);
+  assert.equal(status.metadata.generation, 2);
+  const daemon: KubernetesObject = { apiVersion: daemonSets.apiVersion, kind: daemonSets.kind,
+    metadata: { name: "daemon", namespace: "ns" }, spec: { template: { spec: { containers: [{ name: "app", image: "v1" }] } } } };
+  initializeResourceGeneration(daemonSets, daemon);
+  const updated = structuredClone(daemon);
+  updated.spec = { template: { spec: { containers: [{ name: "app", image: "v2" }] } } };
+  updateResourceGeneration(daemonSets, updated, daemon);
+  assert.equal(updated.metadata.generation, 2);
+  assert.equal(updated.metadata.annotations?.["deprecated.daemonset.template.generation"], "2");
+  const deleting = structuredClone(updated);
+  deleting.metadata.deletionTimestamp = "2026-01-01T00:00:00Z";
+  updateResourceGeneration(daemonSets, deleting, updated);
+  assert.equal(deleting.metadata.generation, 3);
+  assert.equal(deleting.metadata.annotations?.["deprecated.daemonset.template.generation"], "2");
+  const priority: KubernetesObject = { apiVersion: priorities.apiVersion, kind: priorities.kind, metadata: { name: "high" }, value: 1 };
+  initializeResourceGeneration(priorities, priority);
+  const next = structuredClone(priority);
+  next.value = 2;
+  updateResourceGeneration(priorities, next, priority);
+  assert.equal(next.metadata.generation, 1);
+});
+
+test("schema-aware equality handles list selectors, maps, quantities and absent values", () => {
+  const pods = new ResourceRegistry().getByPlural("pods")!;
+  const quantityPath = ["spec", "containers", "@item", "resources", "requests", "cpu"];
+  const schema = openApiSchemaAtPath(pods, quantityPath);
+  assert.ok(schema);
+  for (const item of ["k:{\"name\":\"app\"}", "v:app", "i:0"]) {
+    assert.deepEqual(openApiSchemaAtPath(pods, ["spec", "containers", item, "resources", "requests", "cpu"]), schema);
+  }
+  assert.equal(openApiSchemaAtPath(pods, ["spec", "unknownField"]), undefined);
+  assert.equal(openApiSemanticEqual(pods, quantityPath, "-1", "-1000m"), true);
+  assert.equal(openApiSemanticEqual(pods, quantityPath, -1, "-1000m"), true);
+  assert.equal(openApiSemanticEqual(pods, quantityPath, "1", "1001m"), false);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "nodeSelector"], undefined, {}), true);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "nodeSelector"], null, { zone: "east" }), false);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "containers"], null, []), true);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "containers"], [{ name: "a" }], [{ name: "b" }, { name: "c" }]), false);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "nodeSelector"], { zone: "east" }, { zone: "west" }), false);
+  assert.equal(openApiSemanticEqual(pods, ["spec", "unknownField"], null, {}), false);
+});

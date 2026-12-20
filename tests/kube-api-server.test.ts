@@ -1,15 +1,34 @@
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { record } from "../src/api/json.js";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
-import type { StoreTransactionOperation } from "../src/storage/object-store.js";
+import type { StoreTransactionOperation, StoreWatchEvent, WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
+
+class FailingConfigMapWatchStore extends MemoryObjectStore {
+  override async watch(options: WatchOptions): Promise<WatchSubscription> {
+    const subscription = await super.watch(options);
+    if (options.resource.plural !== "configmaps") return subscription;
+    return {
+      initial: subscription.initial,
+      resourceVersion: subscription.resourceVersion,
+      events: {
+        [Symbol.asyncIterator](): AsyncIterator<StoreWatchEvent> {
+          return { next: async () => { throw new Error("synthetic watch stream failure"); } };
+        },
+      },
+      close: () => subscription.close(),
+    };
+  }
+}
 
 function request(port: number, path: string): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -106,6 +125,62 @@ test("controller-created pods accept metadata patches after defaulting", async (
   }
 });
 
+test("namespaced creates require a path namespace and dry runs leave storage unchanged", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const missingNamespace = await post(address.port, "/api/v1/configmaps", "admin-token", {
+      apiVersion: "v1", kind: "ConfigMap", metadata: { name: "missing-namespace" }, data: {},
+    });
+    assert.equal(missingNamespace, 400);
+    const preview = await post(address.port, "/api/v1/namespaces/default/configmaps?dryRun=All", "admin-token", {
+      apiVersion: "v1", kind: "ConfigMap", metadata: { name: "preview", namespace: "default" }, data: { value: "preview" },
+    });
+    assert.equal(preview, 201);
+    assert.equal((await getJson(address.port, "/api/v1/namespaces/default/configmaps/preview", "admin-token")).status, 404);
+    const longCronJobName = "a".repeat(53);
+    const cronJob = await post(address.port, "/apis/batch/v1/namespaces/default/cronjobs", "admin-token", {
+      apiVersion: "batch/v1", kind: "CronJob", metadata: { name: longCronJobName, namespace: "default" },
+      spec: { schedule: "* * * * *", jobTemplate: { spec: { template: { spec: {
+        containers: [{ name: "job", image: "busybox" }], restartPolicy: "Never",
+      } } } } },
+    });
+    assert.equal(cronJob, 422);
+  } finally {
+    await server.close();
+  }
+});
+
+test("API rejects unsupported collection methods and POST requests to named resources", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const port = (server as unknown as { server: { address(): { port: number } } }).server.address().port;
+  try {
+    const unsupported = await sendBody(port, "TRACE", "/api/v1/namespaces/default/configmaps", "admin-token",
+      "application/json", {});
+    assert.equal(unsupported.status, 405);
+    assert.match(unsupported.body, /method TRACE is not allowed/);
+
+    const namedPost = await sendBody(port, "POST", "/api/v1/namespaces/default/configmaps/existing", "admin-token",
+      "application/json", { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "existing" } });
+    assert.equal(namedPost.status, 405);
+    assert.match(namedPost.body, /POST is supported on resource collections/);
+
+    assert.equal(await post(port, "/api/v1/namespaces/default/configmaps", "admin-token", {
+      apiVersion: "v1", kind: "ConfigMap", metadata: { name: "patch-target" },
+    }), 201);
+    const unsupportedPatch = await sendBody(port, "PATCH", "/api/v1/namespaces/default/configmaps/patch-target", "admin-token",
+      "text/plain", {});
+    assert.equal(unsupportedPatch.status, 415);
+    assert.match(unsupportedPatch.body, /this API endpoint accepts/);
+  } finally {
+    await server.close();
+  }
+});
+
 test("updates and patches honor duplicate field validation", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   await server.listen();
@@ -125,6 +200,51 @@ test("updates and patches honor duplicate field validation", async () => {
       headers: { ...headers, "content-type": "application/merge-patch+json" }, body: '{"data":{"a":"one","a":"two"}}' });
     assert.equal(patch.status, 400, await patch.clone().text());
     assert.match(await patch.text(), /duplicate field.*data\.a/);
+
+    const duplicateYaml = await fetch(collection + "/duplicate?fieldValidation=Strict", { method: "PATCH",
+      headers: { ...headers, "content-type": "application/apply-patch+yaml" }, body: "data:\n  a: first\n  a: second\n" });
+    assert.equal(duplicateYaml.status, 400, await duplicateYaml.clone().text());
+    assert.match(await duplicateYaml.text(), /already set in map/);
+
+    const invalidYaml = await fetch(collection + "/duplicate", { method: "PATCH",
+      headers: { ...headers, "content-type": "application/apply-patch+yaml" }, body: "data: [" });
+    assert.equal(invalidYaml.status, 400, await invalidYaml.clone().text());
+    assert.match(await invalidYaml.text(), /not valid JSON or YAML/);
+
+    const invalidProtobuf = await sendBody(port, "POST", "/api/v1/namespaces/default/configmaps", "admin-token",
+      "application/vnd.kubernetes.protobuf", {});
+    assert.equal(invalidProtobuf.status, 400, invalidProtobuf.body);
+    assert.match(invalidProtobuf.body, /not valid Kubernetes Protobuf/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("API server terminates requests whose bodies exceed the configured limit", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const port = (server as unknown as { server: { address(): { port: number } } }).server.address().port;
+  try {
+    const outcome = await new Promise<{ status?: number; error?: string }>((resolve) => {
+      const payload = Buffer.alloc(16 * 1024 * 1024 + 1, 0x20);
+      const outgoing = httpRequest({
+        host: "127.0.0.1",
+        port,
+        path: "/api/v1/namespaces/default/configmaps",
+        method: "POST",
+        headers: {
+          authorization: "Bearer admin-token",
+          "content-type": "application/json",
+          "content-length": payload.length,
+        },
+      }, (response) => {
+        response.resume();
+        response.once("end", () => resolve({ status: response.statusCode }));
+      });
+      outgoing.once("error", (error: NodeJS.ErrnoException) => resolve({ error: error.code }));
+      outgoing.end(payload);
+    });
+    assert.ok(outcome.error !== undefined || outcome.status === 400, JSON.stringify(outcome));
   } finally {
     await server.close();
   }
@@ -322,6 +442,50 @@ test("watch list marks the initial events bookmark", async () => {
   }
 });
 
+test("watch stream errors return a Kubernetes InternalError event and close the watch", async () => {
+  const registry = new ResourceRegistry();
+  const store = new FailingConfigMapWatchStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await getJson(address.port, "/api/v1/namespaces/default/configmaps?watch=1", "admin-token");
+    assert.equal(response.status, 200);
+    const events = response.body.trim().split("\n").map((line) => record(JSON.parse(line)));
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.type, "ERROR");
+    assert.equal(record(events[0]?.object)?.reason, "InternalError");
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("watch with initial events rejects a future resource version", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const configMaps = registry.getByPlural("configmaps");
+  assert.ok(configMaps);
+  await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "settings", namespace: "default" } });
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await getJson(address.port,
+      "/api/v1/namespaces/default/configmaps?watch=1&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=999999&allowWatchBookmarks=true",
+      "admin-token");
+    assert.equal(response.status, 504);
+    assert.match(response.body, /Too large resource version/);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
 test("malformed request paths return 400 and leave the API server available", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, store: new MemoryObjectStore() });
   await server.listen();
@@ -334,6 +498,263 @@ test("malformed request paths return 400 and leave the API server available", as
     assert.equal(await request(address.port, "/healthz"), 200);
   } finally {
     await server.close();
+  }
+});
+
+test("API server request boundary returns InternalError for an unexpected handler failure", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const broken = server as unknown as { handle: () => Promise<void> };
+  broken.handle = async () => { throw new Error("synthetic request failure"); };
+  const originalError = console.error;
+  console.error = () => {};
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await getJson(address.port, "/healthz", "admin-token");
+    assert.equal(response.status, 500);
+    assert.match(response.body, /InternalError/);
+  } finally {
+    console.error = originalError;
+    await server.close();
+  }
+});
+
+test("API request handling maps errors and preserves already-finished responses", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const internal = server as unknown as {
+    handleRequest: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+  };
+  internal.handleRequest = async () => { throw new Error("unexpected route failure"); };
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const unexpected = await getJson(address.port, "/healthz", "admin-token");
+    assert.equal(unexpected.status, 500);
+    assert.match(unexpected.body, /InternalError/);
+
+    internal.handleRequest = async () => { throw new ApiError("BadRequest", "typed request failure"); };
+    const typed = await getJson(address.port, "/healthz", "admin-token");
+    assert.equal(typed.status, 400);
+    assert.match(typed.body, /typed request failure/);
+
+    internal.handleRequest = async (_request, response) => {
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.write("incomplete");
+      throw new Error("failure after response headers");
+    };
+    await assert.rejects(async () => {
+      const partial = await fetch(`http://127.0.0.1:${address.port}/healthz`, {
+        headers: { authorization: "Bearer admin-token" },
+        signal: AbortSignal.timeout(1_000),
+      });
+      await partial.text();
+    }, Error);
+
+    internal.handleRequest = async (_request, response) => {
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end("completed");
+      throw new Error("failure after response completion");
+    };
+    const completed = await getJson(address.port, "/healthz", "admin-token");
+    assert.equal(completed.status, 200);
+    assert.equal(completed.body, "completed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("API server releases startup resources when the listener cannot bind", async () => {
+  const first = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await first.listen();
+  const nativeServer = (first as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const second = new KubeApiServer({ host: "127.0.0.1", port: address.port, bearerToken: "admin-token" });
+  try {
+    await assert.rejects(second.listen(), /EADDRINUSE/);
+  } finally {
+    await second.close();
+    await first.close();
+  }
+});
+
+test("API server preflight requests expose allowed headers and keep proxy routes authenticated", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const send = (path: string, method: string, headers: Record<string, string> = {}) => new Promise<{
+    status: number;
+    headers: import("node:http").IncomingHttpHeaders;
+  }>((resolve, reject) => {
+    const outgoing = httpRequest({ host: "127.0.0.1", port: address.port, path, method, headers }, (response) => {
+      response.resume();
+      response.once("end", () => resolve({ status: response.statusCode ?? 500, headers: response.headers }));
+    });
+    outgoing.once("error", reject);
+    outgoing.end();
+  });
+  try {
+    const preflight = await send("/api/v1/pods", "OPTIONS", {
+      "access-control-request-method": "GET",
+      "access-control-request-headers": "X-Sample, Impersonate-Extra-Team",
+    });
+    assert.equal(preflight.status, 204);
+    assert.match(String(preflight.headers["access-control-allow-headers"]), /impersonate-extra-team/);
+
+    assert.equal((await send("/healthz", "OPTIONS")).status, 204);
+    assert.equal((await send("/api/v1/namespaces/default/pods/web/proxy", "OPTIONS")).status, 403);
+    const auditedRequest = await send("/healthz", "GET", { "audit-id": "request-audit-id" });
+    assert.equal(auditedRequest.status, 200);
+    assert.equal(typeof auditedRequest.headers["x-kubernetes-request-id"], "string");
+  } finally {
+    await server.close();
+  }
+});
+
+test("aggregated API watches register and release their watch identity around proxying", async () => {
+  const apiService: KubernetesObject = { apiVersion: "apiregistration.k8s.io/v1", kind: "APIService",
+    metadata: { name: "v1.metrics.example.com" }, spec: { group: "metrics.example.com", version: "v1" } };
+  const registrations: unknown[][] = [];
+  const proxied: Array<{ url: string; apiService: KubernetesObject; releaseSeat?: () => void }> = [];
+  let unregisterCount = 0;
+  let unavailable = false;
+  let failProxy = false;
+  const instance = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    apiPriorityAndFairness: {
+      registerWatch(...args: unknown[]) {
+        registrations.push(args);
+        return () => { unregisterCount += 1; };
+      },
+    },
+    apiServiceProxy: {
+      async forGroupVersion() { return unavailable ? undefined : apiService; },
+      async proxyRequest(_request: IncomingMessage, _response: ServerResponse, url: string, _user: unknown,
+        service: KubernetesObject, _sendFailure: unknown, releaseSeat?: () => void) {
+        proxied.push({ url, apiService: service, ...(releaseSeat === undefined ? {} : { releaseSeat }) });
+        if (failProxy) throw new Error("remote API unavailable");
+      },
+    },
+  }) as unknown as {
+    handleAggregatedApiRequest(
+      request: IncomingMessage,
+      response: ServerResponse,
+      url: URL,
+      segments: string[],
+      user: { username: string; groups: string[] },
+      attributes: Record<string, unknown>,
+      releaseRequestSeat: () => void,
+    ): Promise<boolean>;
+  };
+  const request = {} as IncomingMessage;
+  const response = {} as ServerResponse;
+  const user = { username: "reader", groups: [] };
+  const releaseSeat = () => {};
+
+  assert.equal(await instance.handleAggregatedApiRequest(request, response, new URL("http://localhost/api/v1/pods"),
+    ["api", "v1"], user, {}, releaseSeat), false);
+  unavailable = true;
+  assert.equal(await instance.handleAggregatedApiRequest(request, response, new URL("http://localhost/apis/metrics.example.com/v1"),
+    ["apis", "metrics.example.com", "v1", "pods"], user, {}, releaseSeat), false);
+  unavailable = false;
+
+  const watchUrl = new URL("http://localhost/apis/metrics.example.com/v1/namespaces/default/pods?watch=true&fieldSelector=spec.nodeName%3Dworker");
+  const watchAttributes = { verb: "watch", group: "metrics.example.com", resource: "pods" };
+  assert.equal(await instance.handleAggregatedApiRequest(request, response, watchUrl,
+    ["apis", "metrics.example.com", "v1", "namespaces", "default", "pods"], user, watchAttributes, releaseSeat), true);
+  assert.deepEqual(registrations, [["metrics.example.com", "pods", "default", undefined, "worker"]]);
+  assert.equal(proxied[0]?.url, watchUrl.pathname);
+  assert.equal(proxied[0]?.apiService, apiService);
+  assert.equal(proxied[0]?.releaseSeat, releaseSeat);
+  assert.equal(unregisterCount, 1);
+
+  failProxy = true;
+  await assert.rejects(instance.handleAggregatedApiRequest(request, response, watchUrl,
+    ["apis", "metrics.example.com", "v1", "namespaces", "default", "pods", "p"], user, watchAttributes, releaseSeat),
+  /remote API unavailable/);
+  assert.equal(registrations.length, 2);
+  assert.equal(registrations[1]?.[3], "p");
+  assert.equal(unregisterCount, 2);
+});
+
+test("API server echoes audit IDs and records audited health requests", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kube-api-audit-"));
+  const policyPath = join(directory, "policy.yaml");
+  const logPath = join(directory, "audit.jsonl");
+  await writeFile(policyPath, `apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+- level: RequestResponse
+  omitManagedFields: true
+  resources:
+  - group: ""
+    resources: ["configmaps"]
+- level: Metadata
+  nonResourceURLs: ["/healthz"]
+`);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token", auditPolicyFile: policyPath, auditLogPath: logPath });
+  try {
+    await server.listen();
+    const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+    const address = nativeServer.address();
+    assert.ok(address !== null && typeof address !== "string");
+    const sendHealthRequest = (headers: Record<string, string>) => new Promise<{
+      status: number; headers: import("node:http").IncomingHttpHeaders;
+    }>((resolve, reject) => {
+      const outgoing = httpRequest({ host: "127.0.0.1", port: address.port, path: "/healthz", method: "GET", headers }, (incoming) => {
+        incoming.resume();
+        incoming.once("end", () => resolve({ status: incoming.statusCode ?? 500, headers: incoming.headers }));
+      });
+      outgoing.once("error", reject);
+      outgoing.end();
+    });
+    const response = await sendHealthRequest({
+      "audit-id": "request-audit-id",
+      "x-forwarded-for": " 198.51.100.1, invalid, ::1, 198.51.100.1 ",
+      "x-real-ip": "203.0.113.4",
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["audit-id"], "request-audit-id");
+    const invalidRealIpResponse = await sendHealthRequest({ "audit-id": "fallback-audit-id", "x-real-ip": "not-an-ip" });
+    assert.equal(invalidRealIpResponse.status, 200);
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const created = await fetch(`${baseUrl}/api/v1/namespaces/default/configmaps`, {
+      method: "POST",
+      headers: { authorization: "Bearer admin-token", "content-type": "application/json", "audit-id": "create-audit-id" },
+      body: JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: {
+        name: "audited", managedFields: [{ manager: "private-manager", operation: "Update" }],
+      }, data: { key: "value" } }),
+    });
+    assert.equal(created.status, 201, await created.clone().text());
+    await created.text();
+    const watch = await fetch(`${baseUrl}/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=1`, {
+      headers: { authorization: "Bearer admin-token", "audit-id": "watch-audit-id" },
+    });
+    assert.equal(watch.status, 200);
+    await watch.text();
+    await server.close();
+    const events = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as {
+      auditID: string; stage: string; sourceIPs?: string[];
+      requestObject?: { metadata?: Record<string, unknown> };
+      responseObject?: { metadata?: Record<string, unknown> };
+    });
+    const forwardedEvent = events.find((event) => event.auditID === "request-audit-id");
+    const fallbackEvent = events.find((event) => event.auditID === "fallback-audit-id");
+    const createEvent = events.find((event) => event.auditID === "create-audit-id" && event.stage === "ResponseComplete");
+    const watchEvent = events.find((event) => event.auditID === "watch-audit-id" && event.stage === "ResponseStarted");
+    assert.deepEqual(forwardedEvent?.sourceIPs, ["198.51.100.1", "::1", "203.0.113.4", "127.0.0.1"]);
+    assert.deepEqual(fallbackEvent?.sourceIPs, ["127.0.0.1"]);
+    assert.equal(createEvent?.requestObject?.metadata?.managedFields, undefined);
+    assert.equal(createEvent?.responseObject?.metadata?.managedFields, undefined);
+    assert.ok(watchEvent);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

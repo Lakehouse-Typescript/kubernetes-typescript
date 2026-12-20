@@ -130,6 +130,36 @@ test("strategic list replacement accepts the directive at any position", () => {
   }, podResource), (error: unknown) => error instanceof ApiError && error.reason === "BadRequest");
 });
 
+test("strategic patches retain selected keys and reject invalid list directives", () => {
+  const deployment = new ResourceRegistry().getByPlural("deployments", "apps", "v1")!;
+  const original = { spec: { strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 1 } } } };
+  assert.deepEqual(applyStrategicMergePatch(original, { spec: { strategy: { $retainKeys: ["type"], type: "Recreate" } } }, deployment),
+    { spec: { strategy: { type: "Recreate" } } });
+  assert.deepEqual(original.spec.strategy.rollingUpdate, { maxSurge: 1 });
+  const current = podManifest("web:v1");
+  for (const patch of [
+    { spec: { containers: [42] } }, { spec: { containers: [{ image: "web:v2" }] } },
+    { spec: { "$setElementOrder/containers": "main" } },
+    { spec: { "$deleteFromPrimitiveList/containers": ["main"] } },
+    { metadata: { "$deleteFromPrimitiveList/finalizers": [{}] } },
+    { spec: { containers: "invalid", "$setElementOrder/containers": [{ name: "main" }] } },
+    { $patch: "delete" },
+  ]) assert.throws(() => applyStrategicMergePatch(current, patch, podResource),
+    (error: unknown) => error instanceof ApiError && error.reason === "BadRequest");
+});
+
+test("server-side apply protects managed fields and isolates status updates", () => {
+  const current = { ...podManifest("web:v1"), status: { phase: "Pending" } };
+  assert.throws(() => applyServerSideApply(undefined, { ...current, kind: "Service" }, podResource, "manager", false), /must match/);
+  assert.throws(() => applyServerSideApply(undefined, { ...current, metadata: { ...current.metadata, managedFields: [] } },
+    podResource, "manager", false), /managedFields cannot be set/);
+  const result = applyServerSideApply(current, { ...podManifest("web:v2"), status: { phase: "Running" } },
+    podResource, "status-manager", false, "status");
+  assert.deepEqual(result.spec, current.spec);
+  assert.deepEqual(result.status, { phase: "Running" });
+  assert.equal(result.metadata.managedFields?.[0]?.subresource, "status");
+});
+
 test("server-side apply records field ownership and reports ownership conflicts", () => {
   const first = applyServerSideApply(undefined, podManifest("web:v1"), podResource, "manager-a", false);
   assert.equal(first.metadata.managedFields?.[0]?.manager, "manager-a");

@@ -31,12 +31,13 @@ test("gRPC probe TLS follows the node feature gate", async () => {
       return address.port;
     };
     const plainPort = await listen(plain), securePort = await listen(secure);
-    const run = (port: number, enabled: boolean) => new ProbeRunner({} as CriV1Client, { grpcTLS: enabled }).run({
+    const run = (port: number, enabled: boolean, service = "") => new ProbeRunner({} as CriV1Client, { grpcTLS: enabled }).run({
       container: {}, containerId: "container", podIp: "127.0.0.1", timeoutSeconds: 2,
-      action: { grpc: { port, mode: "TLS" } },
+      action: { grpc: { port, mode: "TLS", service } },
     });
     assert.equal(await run(plainPort, false), true);
     assert.equal(await run(securePort, true), true);
+    assert.equal(await run(securePort, true, "service".repeat(30)), true);
   } finally {
     for (const server of [plain, secure]) if (server?.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(directory, { recursive: true, force: true });

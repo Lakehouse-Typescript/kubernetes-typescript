@@ -1,7 +1,7 @@
 import { record } from "../api/json.js";
 import type { KubernetesObject } from "../api/types.js";
 import { ephemeralClaimIsForPod, podVolumeClaimName } from "../storage/ephemeral-volume.js";
-import { persistentVolumeClaimStorageClass } from "../storage/persistent-volume-matching.js";
+import { getDefaultStorageClassName, persistentVolumeClaimStorageClass } from "../storage/persistent-volume-matching.js";
 import { csiDriverForProvisioner, translateInTreeVolume, translatedPersistentVolume } from "../storage/csi-migration.js";
 
 export interface VolumeSchedulingState {
@@ -45,6 +45,11 @@ function boundVolume(claim: KubernetesObject, state: VolumeSchedulingState): Kub
 }
 
 function delayedBinding(claim: KubernetesObject, state: VolumeSchedulingState): boolean {
+  const claimSpec = record(claim.spec) ?? {};
+  const annotations = record(claim.metadata.annotations) ?? {};
+  const hasStorageClass = claimSpec.storageClassName !== undefined ||
+    annotations["volume.beta.kubernetes.io/storage-class"] !== undefined;
+  if (!hasStorageClass && getDefaultStorageClassName([...state.storageClassesByName.values()]) !== undefined) return true;
   const storageClass = state.storageClassesByName.get(persistentVolumeClaimStorageClass(claim));
   return record(storageClass)?.volumeBindingMode === "WaitForFirstConsumer";
 }

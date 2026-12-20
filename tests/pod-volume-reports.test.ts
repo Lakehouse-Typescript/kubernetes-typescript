@@ -54,6 +54,114 @@ test("CSI volume reports distinguish supported, updated and unavailable data", a
   assert.deepEqual(calls, ["NodeGetVolumeStats", "NodeGetVolumeHealth", "NodeGetVolumeStats"]);
 });
 
+test("CSI volume reports contain malformed driver data and honor cancelled requests", async (context) => {
+  context.mock.method(console, "error", () => {});
+  const mounts = new Map([
+    ["bad-stats", { name: "bad-stats", driver: "stats.csi", volumeId: "bad", targetPath: "/bad" }],
+    ["unknown-units", { name: "unknown-units", driver: "stats.csi", volumeId: "unknown", targetPath: "/unknown" }],
+    ["bad-health", { name: "bad-health", driver: "health.csi", volumeId: "health", targetPath: "/health" }],
+    ["unsupported", { name: "unsupported", driver: "unsupported.csi", volumeId: "unsupported", targetPath: "/unsupported" }],
+    ["missing-driver", { name: "missing-driver", driver: "missing.csi", volumeId: "missing", targetPath: "/missing" }],
+  ]);
+  const calls: string[] = [];
+  const statsDriver = {
+    supports(capability: string) { return capability === "GET_VOLUME_STATS"; },
+    async call(method: string, request: Record<string, unknown>) {
+      calls.push(method + ":" + String(request.volume_id));
+      return request.volume_id === "bad" ? { usage: [{ unit: "BYTES", available: "bad", total: "10", used: "2" }] }
+        : { usage: [{ unit: "UNRECOGNIZED", available: "1", total: "2", used: "1" }] };
+    },
+  };
+  const healthDriver = {
+    supports(capability: string) { return capability === "GET_VOLUME_HEALTH"; },
+    async call(method: string) {
+      calls.push(method + ":health");
+      return method === "NodeGetVolumeHealth" ? { volume_health: { health_statuses: [
+        { status: "INACCESSIBLE", reason: "NoPath" },
+        { status: "INACCESSIBLE", reason: "NoPath", message: "duplicate" },
+        { status: "HEALTHY", reason: "ignored" },
+      ] } } : {};
+    },
+  };
+  const instance = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/unused",
+    async csiMountState() { return mounts; },
+    nfsMounter: { async mountedTargetsWithin() { return []; } },
+    localMounter: { async mountedTargetsWithin() { return []; } },
+    iscsiMounter: { async mountedTargetsWithin() { return []; } },
+    fibreChannelMounter: { async mountedTargetsWithin() { return []; } },
+    flexMounter: { async metricVolumes() { return []; } },
+    csiPlugins: { getDriver(name: string) {
+      return name === "stats.csi" ? statsDriver : name === "health.csi" ? healthDriver
+        : name === "unsupported.csi" ? { supports() { return false; }, async call() { throw new Error("unsupported"); } }
+          : undefined;
+    } },
+  }) as unknown as PodVolumeManager;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", namespace: "ns" }, spec: { volumes: [] } };
+
+  const report = await instance.csiVolumeReports(pod, true);
+  assert.deepEqual([...report.driverKnownNames].sort(), ["bad-health", "bad-stats", "unknown-units", "unsupported"]);
+  assert.deepEqual([...report.statsSupportedNames].sort(), ["bad-stats", "unknown-units"]);
+  assert.deepEqual([...report.statsUpdatedNames], []);
+  assert.deepEqual([...report.healthSupportedNames], ["bad-health"]);
+  assert.deepEqual([...report.healthUpdatedNames], ["bad-health"]);
+  assert.deepEqual(report.health.get("bad-health"), [{ status: "Inaccessible", reason: "NoPath" }]);
+  assert.deepEqual(calls, ["NodeGetVolumeStats:bad", "NodeGetVolumeStats:unknown", "NodeGetVolumeHealth:health"]);
+
+  const cancelled = await instance.csiVolumeReports(pod, true, AbortSignal.abort());
+  assert.deepEqual([...cancelled.mountedNames].sort(), [...mounts.keys()].sort());
+  assert.equal(cancelled.driverKnownNames.size, 0);
+
+  const withoutUid = await instance.csiVolumeReports({ ...pod, metadata: { name: "no-uid" } }, true);
+  assert.equal(withoutUid.mountedNames.size, 0);
+});
+
+test("volume reports collect mounted local, NFS, iSCSI, Fibre Channel and FlexVolume statistics", { skip: process.platform !== "linux" }, async (context) => {
+  context.mock.method(console, "error", () => {});
+  let fail = false;
+  let failAll = false;
+  const abortWhileCollecting: { run?: () => void } = {};
+  const mount = (name: string) => ({ async mountedTargetsWithin(root: string) { return [join(root, name, "mount")]; } });
+  const instance = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/pods", async csiMountState() { return new Map(); },
+    nfsMounter: { ...mount("nfs"), async volumeStats() {
+      if (abortWhileCollecting.run !== undefined) { abortWhileCollecting.run(); throw new Error("request cancelled"); }
+      if (failAll) throw new Error("statistics unavailable");
+      return { capacityBytes: 100n, usedBytes: 40n };
+    } },
+    localMounter: mount("local"), iscsiMounter: mount("iscsi"), fibreChannelMounter: mount("fc"),
+    flexMounter: { async metricVolumes() { return [{ name: "flex", path: "/flex" }]; } },
+    filesystemStats: { async collect(path: string) {
+      if (failAll || fail && path.includes("fc")) throw new Error("statistics unavailable");
+      return { capacityBytes: 100n, usedBytes: 25n };
+    } },
+    csiPlugins: { getDriver() { return undefined; } },
+  }) as unknown as PodVolumeManager;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", namespace: "ns" },
+    spec: { volumes: ["nfs", "local", "iscsi", "fc", "flex"].map((name) => ({ name, persistentVolumeClaim: { claimName: name + "-claim" } })) } };
+  const report = await instance.csiVolumeReports(pod, true);
+  const names = ["nfs", "local", "iscsi", "fc", "flex"];
+  assert.deepEqual([...report.statsUpdatedNames].sort(), [...names].sort());
+  assert.deepEqual([...report.driverKnownNames].sort(), [...names].sort());
+  for (const sample of report.stats) assert.deepEqual(sample.pvcRef, { name: sample.name + "-claim", namespace: "ns" });
+  fail = true;
+  const partial = await instance.csiVolumeReports(pod, false);
+  assert.equal(partial.statsSupportedNames.has("fc"), true);
+  assert.equal(partial.statsUpdatedNames.has("fc"), false);
+  assert.equal(partial.stats.length, 4);
+  failAll = true;
+  const unavailable = await instance.csiVolumeReports(pod, false);
+  assert.deepEqual([...unavailable.statsSupportedNames].sort(), [...names].sort());
+  assert.equal(unavailable.statsUpdatedNames.size, 0);
+  assert.equal(unavailable.stats.length, 0);
+
+  const controller = new AbortController();
+  abortWhileCollecting.run = () => controller.abort();
+  const cancelled = await instance.csiVolumeReports(pod, false, controller.signal);
+  assert.equal(cancelled.statsSupportedNames.has("nfs"), true);
+  assert.equal(cancelled.statsUpdatedNames.has("nfs"), false);
+});
+
 test("local volume usage counts allocated blocks once and excludes memory volumes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "volume-usage-"));
   const volume = join(directory, "uid", "volumes", "scratch");

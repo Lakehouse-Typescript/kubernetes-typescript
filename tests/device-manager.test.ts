@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,7 +9,7 @@ import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import type { KubernetesObject } from "../src/api/types.js";
 import { DeviceManager } from "../src/node/device-manager.js";
-import { extendedDeviceResource } from "../src/node/device-plugin.js";
+import { DevicePluginConnections, extendedDeviceResource } from "../src/node/device-plugin.js";
 import { TopologyManager } from "../src/node/topology-manager.js";
 
 const resource = "example.com/gpu";
@@ -111,6 +111,55 @@ test("device registration, allocation, health changes and checkpoint recovery", 
     controller.abort();
     manager.close();
     server.forceShutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("device plugin directory registration switches to a remaining endpoint", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kts-device-dir-"));
+  const registry = join(directory, "registry"), sockets = join(directory, "sockets");
+  await mkdir(registry);
+  const registration = protoLoader.loadSync(fileURLToPath(new URL("../upstream/v1.37/kubelet-pluginregistration/v1/api.proto", import.meta.url)),
+    { keepCase: true })["pluginregistration.Registration"] as grpc.ServiceDefinition;
+  const servers: grpc.Server[] = [], notifications: boolean[] = [];
+  const connections = new DevicePluginConnections(sockets, registry, () => undefined);
+  const controller = new AbortController();
+  try {
+    for (const name of ["first", "second"]) {
+      const path = join(registry, name + ".sock");
+      const server = new grpc.Server();
+      servers.push(server);
+      server.addService(registration, {
+        getInfo: (_call, callback) => callback(null, { type: "DevicePlugin", name: resource, endpoint: "unix://" + path,
+          supported_versions: ["v1beta1"] }),
+        notifyRegistrationStatus: (call, callback) => { notifications.push(call.request.plugin_registered as boolean); callback(null, {}); },
+      });
+      server.addService(deviceService, {
+        getDevicePluginOptions: (_call, callback) => callback(null, {}),
+        listAndWatch: (call: grpc.ServerWritableStream<object, object>) => {
+          call.write({ devices: [{ ID: name, health: "Healthy" }] });
+        },
+      });
+      await new Promise<void>((resolve, reject) => server.bindAsync("unix://" + path, grpc.ServerCredentials.createInsecure(),
+        (error) => error ? reject(error) : resolve()));
+    }
+    await connections.start(controller.signal);
+    await waitFor(() => notifications.length === 2 && connections.capacity().allocatable[resource] === "1");
+    const primary = connections.endpoint(resource)?.path;
+    assert.ok(primary);
+    await unlink(primary);
+    await waitFor(() => connections.endpoint(resource) !== undefined && connections.endpoint(resource)?.path !== primary);
+    const remaining = connections.endpoint(resource)?.path;
+    assert.ok(remaining);
+    assert.notEqual(remaining, primary);
+    assert.deepEqual(notifications, [true, true]);
+    await unlink(remaining);
+    await waitFor(() => connections.capacity().allocatable[resource] === "0");
+    assert.equal(connections.capacity().capacity[resource], "1");
+  } finally {
+    controller.abort();
+    connections.close();
+    for (const server of servers) server.forceShutdown();
     await rm(directory, { recursive: true, force: true });
   }
 });

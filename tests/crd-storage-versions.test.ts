@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
@@ -186,4 +187,88 @@ test("conversion webhooks receive only objects that need conversion", async () =
   ]);
   await internal.convertCustomResourceObjects(converted, source, target);
   assert.equal(calls.length, 1);
+
+  const old = { ...widget("old", source.apiVersion), metadata: { name: "old", namespace: "ns", uid: "uid", labels: { team: "old" } } };
+  const unchanged = await internal.convertCustomResourceObjects([old], { ...source, conversion: { strategy: "None" } }, target);
+  assert.equal(unchanged[0]?.apiVersion, target.apiVersion);
+  assert.equal(old.apiVersion, source.apiVersion);
+  const unavailable = (pattern: RegExp) => (error: unknown) =>
+    error instanceof ApiError && error.reason === "ServiceUnavailable" && pattern.test(error.message);
+  const reply = (review: { apiVersion: string; request: { uid: string; desiredAPIVersion: string; objects: KubernetesObject[] } }) => ({
+    apiVersion: review.apiVersion, kind: "ConversionReview", response: { uid: review.request.uid,
+      result: { status: "Success" }, convertedObjects: review.request.objects.map((object) => ({ ...object,
+        apiVersion: review.request.desiredAPIVersion, metadata: { ...object.metadata, labels: { team: "new" },
+          annotations: { converted: "yes" }, resourceVersion: "changed" } })) },
+  });
+  internal.webhookClient.postReview = async (_target, review) => reply(review);
+  const [updated] = await internal.convertCustomResourceObjects([old], source, target);
+  assert.deepEqual(updated?.metadata, { ...old.metadata, labels: { team: "new" }, annotations: { converted: "yes" } });
+
+  const scenarios: Array<[RegExp, (review: Parameters<typeof reply>[0]) => unknown]> = [
+    [/invalid ConversionReview/, () => ({ kind: "Other" })],
+    [/mismatched request UID/, (review) => ({ ...reply(review), response: { ...reply(review).response, uid: "other" } })],
+    [/reported failure: unavailable/, (review) => ({ ...reply(review), response: { ...reply(review).response,
+      result: { status: "Failure", message: "unavailable" } } })],
+    [/wrong number of objects/, (review) => ({ ...reply(review), response: { ...reply(review).response, convertedObjects: [] } })],
+    [/invalid object/, (review) => ({ ...reply(review), response: { ...reply(review).response, convertedObjects: [null] } })],
+    [/changed object identity/, (review) => ({ ...reply(review), response: { ...reply(review).response,
+      convertedObjects: [{ ...old, apiVersion: target.apiVersion, metadata: { ...old.metadata, uid: "other" } }] } })],
+  ];
+  for (const [message, response] of scenarios) {
+    internal.webhookClient.postReview = async (_target, review) => response(review);
+    await assert.rejects(internal.convertCustomResourceObjects([old], source, target), unavailable(message));
+  }
+  internal.webhookClient.postReview = async () => { throw new Error("connection closed"); };
+  await assert.rejects(internal.convertCustomResourceObjects([old], source, target), unavailable(/connection closed/));
+  await assert.rejects(internal.convertCustomResourceObjects([old], { ...source, conversion: {
+    strategy: "Webhook", webhook: { conversionReviewVersions: ["v2"], clientConfig: { url: "https://example.test" } },
+  } }, target), unavailable(/no supported ConversionReview version/));
+});
+
+test("filtered watches convert current and previous custom objects to the requested version", { timeout: 20_000 }, async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token",
+    shutdownGracePeriodMs: 0, shutdownWatchTerminationGracePeriodMs: 0 });
+  await server.listen();
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), 12_000);
+  const crd = definition();
+  crd.spec!.versions = [
+    { name: "v1beta1", served: true, storage: true, schema },
+    { name: "v1", served: true, storage: false, schema },
+  ];
+  const oldPath = "/apis/example.com/v1beta1/namespaces/default/widgets";
+  const newPath = "/apis/example.com/v1/namespaces/default/widgets";
+  try {
+    assert.equal((await request(server, "POST", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", crd)).status, 201);
+    const created = await request(server, "POST", oldPath, { apiVersion: "example.com/v1beta1", kind: "Widget",
+      metadata: { name: "one", namespace: "default", labels: { track: "off" } }, spec: { value: "before" } });
+    assert.equal(created.status, 201);
+    const watch = await fetch("http://127.0.0.1:" + port(server) + newPath + "?watch=1&labelSelector=track%3Don&resourceVersion=" +
+      created.body.metadata.resourceVersion, { headers: { authorization: "Bearer admin-token" }, signal: abort.signal });
+    assert.equal(watch.status, 200);
+    const reader = watch.body!.getReader(), decoder = new TextDecoder();
+    let pending = "";
+    const next = async () => {
+      while (!pending.includes("\n")) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        pending += decoder.decode(chunk.value, { stream: true });
+      }
+      const newline = pending.indexOf("\n");
+      const event = JSON.parse(pending.slice(0, newline)) as { type: string; object: KubernetesObject };
+      pending = pending.slice(newline + 1);
+      return event;
+    };
+    assert.equal((await request(server, "PATCH", oldPath + "/one", { metadata: { labels: { track: "on" } } })).status, 200);
+    const added = await next();
+    assert.equal(added.type, "ADDED");
+    assert.equal(added.object.apiVersion, "example.com/v1");
+    assert.equal((await request(server, "PATCH", oldPath + "/one", { metadata: { labels: { track: "off" } },
+      spec: { value: "after" } })).status, 200);
+    const deleted = await next();
+    assert.equal(deleted.type, "DELETED");
+    assert.equal(deleted.object.apiVersion, "example.com/v1");
+    assert.equal(deleted.object.metadata.labels?.track, "on");
+    assert.equal(deleted.object.spec?.value, "before");
+  } finally { clearTimeout(timeout); abort.abort(); await server.close(); }
 });

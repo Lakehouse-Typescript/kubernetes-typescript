@@ -6,7 +6,7 @@ import test from "node:test";
 import { resolveFeatureGates } from "../src/config/feature-gates.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { LinuxPodCgroups } from "../src/node/linux-pod-cgroups.js";
-import { containerMemoryQoS, memoryHigh, podMemoryQoS, type MemoryQoSContext } from "../src/node/memory-qos.js";
+import { containerMemoryQoS, memoryHigh, podMemoryQoS, systemPageSize, type MemoryQoSContext } from "../src/node/memory-qos.js";
 import { parseNodeKubeletConfiguration } from "../src/node/node-allocatable.js";
 
 const context: MemoryQoSContext = {
@@ -23,6 +23,7 @@ function pod(): KubernetesObject {
 }
 
 test("MemoryQoS defaults and node settings follow the selected version", () => {
+  assert.ok(systemPageSize() > 0n);
   assert.equal(resolveFeatureGates({}, "1.36").MemoryQoS, false);
   assert.equal(resolveFeatureGates({}, "1.37").MemoryQoS, true);
   const config = (fields: string) => `apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\n${fields}`;

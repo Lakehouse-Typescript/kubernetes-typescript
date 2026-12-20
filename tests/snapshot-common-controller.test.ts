@@ -244,6 +244,90 @@ test("only authorized cross-namespace restores delay snapshot deletion", async (
   assert.ok((await store.get(contents, undefined, "static"))?.metadata.deletionTimestamp);
 });
 
+test("snapshot reconciliation reports invalid bindings and keeps errors stable", async (context) => {
+  interface Scenario {
+    name: string;
+    message: RegExp;
+    source?: Record<string, unknown>;
+    claimPhase?: string;
+    claimDeleting?: boolean;
+    volumeRefUid?: string;
+    csi?: boolean;
+    omitClass?: boolean;
+    classDriver?: string;
+    policy?: string;
+    parameters?: Record<string, string>;
+    staticSource?: Record<string, string>;
+    staticRefUid?: string;
+    staticDeleting?: boolean;
+  }
+  const scenarios: Scenario[] = [
+    { name: "missing source", source: {}, message: /exactly one source/ },
+    { name: "two sources", source: { persistentVolumeClaimName: "source", volumeSnapshotContentName: "static" }, message: /exactly one source/ },
+    { name: "unbound claim", claimPhase: "Pending", message: /not bound to its PV/ },
+    { name: "different claim UID", volumeRefUid: "different", message: /not bound to its PV/ },
+    { name: "non CSI volume", csi: false, message: /must use CSI/ },
+    { name: "missing class", omitClass: true, message: /unique VolumeSnapshotClass/ },
+    { name: "wrong driver", classDriver: "other.csi.test", message: /unique VolumeSnapshotClass/ },
+    { name: "invalid policy", policy: "Other", message: /driver or deletion policy is invalid/ },
+    { name: "incomplete secret", parameters: { "csi.storage.k8s.io/snapshotter-secret-name": "secret" }, message: /incomplete/ },
+    { name: "unknown secret token", parameters: { "csi.storage.k8s.io/snapshotter-secret-name": "${unknown}",
+      "csi.storage.k8s.io/snapshotter-secret-namespace": "ns" }, message: /unknown token/ },
+    { name: "invalid secret name", parameters: { "csi.storage.k8s.io/snapshotter-secret-name": "INVALID",
+      "csi.storage.k8s.io/snapshotter-secret-namespace": "ns" }, message: /reference is invalid/ },
+    { name: "invalid secret namespace", parameters: { "csi.storage.k8s.io/snapshotter-secret-name": "secret",
+      "csi.storage.k8s.io/snapshotter-secret-namespace": "ns.other" }, message: /namespace is invalid/ },
+    { name: "deleting claim", claimDeleting: true, message: /PVC is being deleted/ },
+    { name: "missing content", source: { volumeSnapshotContentName: "static" }, message: /Content is missing/ },
+    { name: "different snapshot UID", source: { volumeSnapshotContentName: "static" },
+      staticSource: { snapshotHandle: "existing" }, staticRefUid: "different", message: /different snapshot or source/ },
+    { name: "wrong content source", source: { volumeSnapshotContentName: "static" },
+      staticSource: { volumeHandle: "volume" }, message: /different snapshot or source/ },
+    { name: "deleting content", source: { volumeSnapshotContentName: "static" },
+      staticSource: { snapshotHandle: "existing" }, staticDeleting: true, message: /Content is being deleted/ },
+  ];
+  for (const scenario of scenarios) await context.test(scenario.name, async () => {
+    const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+    registerSnapshots(registry);
+    const snapshots = registry.getByPlural("volumesnapshots", group)!;
+    const contents = registry.getByPlural("volumesnapshotcontents", group)!;
+    const classes = registry.getByPlural("volumesnapshotclasses", group)!;
+    const claims = registry.getByPlural("persistentvolumeclaims")!;
+    const volumes = registry.getByPlural("persistentvolumes")!;
+    try {
+      await seedVolume(store, registry);
+      const claim = (await store.get(claims, "ns", "source"))!;
+      if (scenario.claimPhase !== undefined || scenario.claimDeleting) {
+        await store.update(claims, { ...claim, status: { phase: scenario.claimPhase ?? "Bound" },
+          metadata: { ...claim.metadata, ...(scenario.claimDeleting ? { deletionTimestamp: new Date().toISOString() } : {}) } });
+      }
+      const volume = (await store.get(volumes, undefined, "pv"))!;
+      if (scenario.volumeRefUid !== undefined || scenario.csi === false) {
+        await store.update(volumes, { ...volume, spec: { ...volume.spec,
+          ...(scenario.volumeRefUid === undefined ? {} : { claimRef: { name: "source", namespace: "ns", uid: scenario.volumeRefUid } }),
+          ...(scenario.csi === false ? { csi: undefined } : {}) } });
+      }
+      if (!scenario.omitClass) await store.create(classes, { apiVersion: group + "/v1", kind: "VolumeSnapshotClass",
+        metadata: { name: "fast", annotations: { [prefix + "/is-default-class"]: "true" } },
+        driver: scenario.classDriver ?? driver, deletionPolicy: scenario.policy ?? "Delete", parameters: scenario.parameters });
+      if (scenario.staticSource !== undefined) await store.create(contents, {
+        apiVersion: group + "/v1", kind: "VolumeSnapshotContent", metadata: { name: "static", uid: "content-uid",
+          ...(scenario.staticDeleting ? { deletionTimestamp: new Date().toISOString() } : {}) },
+        spec: { driver, deletionPolicy: "Delete", source: scenario.staticSource,
+          volumeSnapshotRef: { name: "daily", namespace: "ns", uid: scenario.staticRefUid } },
+      });
+      await store.create(snapshots, snapshot("daily", "snapshot-uid", scenario.source ?? { persistentVolumeClaimName: "source" }));
+      const controller = new SnapshotCommonController(store, registry, finalizingUpdate(store));
+      await controller.reconcile();
+      const failed = (await store.get(snapshots, "ns", "daily"))!;
+      assert.equal(failed.status?.readyToUse, false);
+      assert.match(String((failed.status?.error as Record<string, unknown>)?.message), scenario.message);
+      await controller.reconcile();
+      assert.equal((await store.get(snapshots, "ns", "daily"))?.metadata.resourceVersion, failed.metadata.resourceVersion);
+    } finally { await store.close(); }
+  });
+});
+
 test("standard snapshot CRDs work through the Kubernetes API", { timeout: 30_000 }, async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test" });
   await server.listen();

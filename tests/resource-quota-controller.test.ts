@@ -375,3 +375,53 @@ test("deleting a Pod releases quota usage in the same transaction", async () => 
   assert.equal(record(record(quota?.status)?.used)?.["requests.cpu"], "0");
   assert.equal(await store.get(podResource, "default", "existing"), undefined);
 });
+
+test("batch writes reserve quota against the final namespace contents", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const quotas = registry.getByPlural("resourcequotas")!, pods = registry.getByPlural("pods")!;
+  const controller = new ResourceQuotaController(store, registry);
+  const admissions = new AdmissionEnforcingObjectStore(store, controller, new LimitRangeAdmission(store, registry),
+    new PriorityAdmission(store, registry), new RuntimeClassAdmission(store, registry));
+  const quota = (namespace: string, cpu: string): KubernetesObject => ({ apiVersion: "v1", kind: "ResourceQuota",
+    metadata: { name: "compute", namespace }, spec: { hard: { "requests.cpu": cpu } } });
+  const workload = (namespace: string, name: string, cpu: string): KubernetesObject => ({
+    ...pod(pods, name, cpu), metadata: { name, namespace },
+  });
+  const used = async (namespace: string) => record(record((await store.get(quotas, namespace, "compute"))?.status)?.used)?.["requests.cpu"];
+  try {
+    await controller.initialize();
+    await admissions.transact([
+      { type: "create", resource: pods, object: workload("b", "one", "500m") },
+      { type: "create", resource: quotas, object: quota("a", "1") },
+      { type: "create", resource: pods, object: workload("a", "one", "400m") },
+      { type: "create", resource: quotas, object: quota("b", "2") },
+      { type: "create", resource: pods, object: workload("a", "two", "200m") },
+    ]);
+    assert.equal(await used("a"), "600m");
+    assert.equal(await used("b"), "500m");
+
+    const first = (await store.get(pods, "a", "one"))!;
+    const aQuota = (await store.get(quotas, "a", "compute"))!;
+    await assert.rejects(admissions.transact([
+      { type: "update", resource: quotas, object: { ...aQuota, spec: { hard: { "requests.cpu": "700m" } } },
+        expectedResourceVersion: aQuota.metadata.resourceVersion! },
+      { type: "create", resource: pods, object: workload("a", "too-large", "200m") },
+    ]), (error: unknown) => error instanceof ApiError && error.reason === "Forbidden");
+    assert.equal(await store.get(pods, "a", "too-large"), undefined);
+    assert.deepEqual((await store.get(quotas, "a", "compute"))?.spec, aQuota.spec);
+    assert.equal(await used("a"), "600m");
+
+    await admissions.transact([
+      { type: "delete", resource: pods, object: first, expectedResourceVersion: first.metadata.resourceVersion! },
+      { type: "create", resource: pods, object: workload("a", "replacement", "700m") },
+    ]);
+    assert.equal(await used("a"), "900m");
+    const bQuota = (await store.get(quotas, "b", "compute"))!;
+    await admissions.transact([
+      { type: "delete", resource: quotas, object: bQuota, expectedResourceVersion: bQuota.metadata.resourceVersion! },
+      { type: "create", resource: pods, object: workload("b", "unlimited", "3") },
+    ]);
+    assert.equal(await used("b"), undefined);
+    assert.ok(await store.get(pods, "b", "unlimited"));
+  } finally { await store.close(); }
+});

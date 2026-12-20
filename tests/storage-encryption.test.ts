@@ -28,12 +28,39 @@ test("storage providers select resources and migrate rotated keys", async () => 
     const migrated = await current.encode(await current.decode(encoded, secretContext), secretContext);
     assert.equal(await current.requiresMigration(migrated, secretContext), false);
     assert.deepEqual(await current.decode(migrated, secretContext), plaintext);
+    await assert.rejects(current.decode(Buffer.from("k8s:enc:aesgcm:v1:missing"), secretContext), /no key name/);
+    await assert.rejects(current.decode(Buffer.from("k8s:enc:aesgcm:v1:missing:"), secretContext), /missing is not configured/);
     assert.equal(await current.requiresMigration(plaintext, secretContext), true);
     assert.deepEqual(await current.decode(plaintext, secretContext), plaintext);
     assert.deepEqual(await current.encode(plaintext, deploymentContext), plaintext);
     assert.equal(await current.requiresMigration(plaintext, deploymentContext), false);
     assert.deepEqual(await current.encode(plaintext, "/registry/core/v1/configmaps/default/example"), plaintext);
   } finally { await old.close(); await current.close(); }
+});
+
+test("identity and legacy providers cover fallback migration decisions", async () => {
+  const identity = new EncryptionConfigurationTransformer(config([{ resources: ["secrets"], providers: [{ identity: {} }] }]));
+  const identityProvider = (identity as unknown as {
+    chains: Array<{ providers: Array<{ recognizes(encoded: Buffer): boolean; requiresMigration(encoded: Buffer): boolean }> }>;
+  }).chains[0]?.providers[0];
+  assert.ok(identityProvider);
+  assert.equal(identityProvider.recognizes(Buffer.from("plain")), true);
+  assert.equal(identityProvider.recognizes(Buffer.from("k8s:enc:unknown")), false);
+  assert.equal(identityProvider.requiresMigration(Buffer.from("plain")), false);
+  assert.equal(identityProvider.requiresMigration(Buffer.from("k8s:enc:unknown")), true);
+
+  const legacy = new AesGcmStorageTransformer([{ id: "legacy", key: Buffer.alloc(32, 7) }]);
+  const fallback = new EncryptionConfigurationTransformer(
+    config([{ resources: ["secrets"], providers: [{ identity: {} }] }]),
+    legacy,
+  );
+  const plain = Buffer.from("fallback object");
+  try {
+    await fallback.initialize();
+    const encoded = await fallback.encode(plain, deploymentContext);
+    assert.deepEqual(await fallback.decode(encoded, deploymentContext), plain);
+    assert.equal(await fallback.requiresMigration(encoded, deploymentContext), false);
+  } finally { await fallback.close(); }
 });
 
 test("storage configuration supports YAML, resource wildcards and legacy migration", async () => {

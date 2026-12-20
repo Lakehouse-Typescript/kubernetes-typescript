@@ -121,6 +121,25 @@ test("namespace list snapshots use an isolated namespace index", async () => {
   }
 });
 
+test("a local delete is reflected immediately in cached collection listings", async () => {
+  const resource = new ResourceRegistry().getByPlural("configmaps");
+  assert.ok(resource);
+  const backingStore = new MemoryObjectStore();
+  const store = new ReadCachingObjectStore(backingStore);
+  try {
+    await backingStore.create(resource, {
+      apiVersion: resource.apiVersion,
+      kind: resource.kind,
+      metadata: { name: "temporary", namespace: "default" },
+    });
+    assert.equal((await store.list(resource, "default")).items.length, 1);
+    await store.delete(resource, "default", "temporary");
+    assert.deepEqual((await store.list(resource, "default")).items, []);
+  } finally {
+    await store.close();
+  }
+});
+
 test("local writes preserve earlier external changes while the cache watch catches up", async () => {
   const resource = new ResourceRegistry().getByPlural("configmaps");
   assert.ok(resource);

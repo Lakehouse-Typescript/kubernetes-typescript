@@ -67,3 +67,33 @@ test("resize waits for usage before updating sandbox resources", async () => {
   assert.equal(admitted.admitted, true);
   assert.deepEqual(updates, ["status", "status", "sandbox"]);
 });
+
+test("memory resize reads sandbox and container usage when cgroup usage is unavailable", async () => {
+  const old = pod("256Mi"), desired = pod("128Mi");
+  let unavailable = false, usage = "1";
+  const calls: string[] = [];
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLevelResizeEnabled: false, podQosOptions: {},
+    cgroups: { async podMemoryUsage() { return undefined; } },
+    cri: {
+      async listPodSandboxStats() {
+        calls.push("sandbox");
+        if (unavailable) throw new Error("runtime unavailable");
+        return { stats: [{ attributes: { id: "sandbox" }, linux: { memory: { usage_bytes: { value: usage } } } }] };
+      },
+      async listContainerStats() {
+        calls.push("containers");
+        return { stats: ["app", "sidecar"].map((name) => ({ attributes: { metadata: { name } }, memory: { usage_bytes: { value: "1" } } })) };
+      },
+    },
+  }) as unknown as {
+    validateMemoryResize(pod: KubernetesObject, previous: Record<string, unknown>, sandbox: string, signal?: AbortSignal): Promise<string | undefined>;
+  };
+  assert.equal(await instance.validateMemoryResize(desired, old.status!, "sandbox"), undefined);
+  assert.deepEqual(calls, ["sandbox", "containers"]);
+  usage = "268435456";
+  assert.match(await instance.validateMemoryResize(desired, old.status!, "sandbox") ?? "", /below current usage/);
+  unavailable = true;
+  assert.match(await instance.validateMemoryResize(desired, old.status!, "sandbox") ?? "", /unable to read memory usage/);
+  await assert.rejects(instance.validateMemoryResize(desired, old.status!, "sandbox", AbortSignal.abort()), /runtime unavailable/);
+});

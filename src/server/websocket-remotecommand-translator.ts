@@ -211,7 +211,10 @@ export async function translateRemoteCommandWebSocket(
       const message = Buffer.concat([Buffer.from([streamError]), Buffer.from(JSON.stringify(status))]);
       webSocket.send(message, { binary: true }, (error) => {
         if (error !== undefined && error !== null) finish();
-        else if (webSocket?.readyState === WebSocket.OPEN) webSocket.close(1000, "stream completed");
+        else if (webSocket?.readyState === WebSocket.OPEN) {
+          webSocket.resume();
+          webSocket.close(1000, "stream completed");
+        }
       });
     };
     const fail = (error: Error): void => {

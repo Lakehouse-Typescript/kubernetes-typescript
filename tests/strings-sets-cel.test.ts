@@ -32,3 +32,14 @@ test("string operations and sets work with dynamic request data", async () => {
     object: { text: "a".repeat(2000), replacement: "x".repeat(3000) },
   }));
 });
+
+test("CEL string formatting serializes protobuf durations canonically", async () => {
+  const cases = [
+    ['"%s".format([duration("1s")])', "1s"],
+    ['"%s".format([duration("1.250000000s")])', "1.25s"],
+    ['"%s".format([duration("-0.000000001s")])', "-0.000000001s"],
+  ] as const;
+  for (const [expression, expected] of cases) {
+    assert.equal(await parseAdmissionCondition(expression)({}), expected, expression);
+  }
+});

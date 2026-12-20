@@ -373,11 +373,6 @@ export class ServiceAllocator {
       const range = this.ranges[index] as ServiceAddressRange;
       if (families.has(range.family)) throw new Error("service cluster IP ranges must use different address families");
       families.add(range.family);
-      for (const other of this.ranges.slice(0, index)) {
-        if (range.family === other.family && range.first <= other.last && other.first <= range.last) {
-          throw new Error("service cluster IP ranges must not overlap");
-        }
-      }
     }
     this.rangesByFamily = new Map(this.ranges.map((range) => [range.family, range]));
     this.nodePortRange = parsePortRange(options.nodePortRange ?? DEFAULT_NODE_PORT_RANGE);
@@ -1004,9 +999,9 @@ export class ServiceAllocator {
     if (oldService !== undefined && serviceNeedsClusterIP(oldService)) {
       if (clusterIP === "" && clusterIPs.length === 0) {
         clusterIP = asString(oldSpec.clusterIP) ?? "";
-        clusterIPs = clusterIPs.length === 0
-          ? (Array.isArray(oldSpec.clusterIPs) ? oldSpec.clusterIPs.filter((value): value is string => typeof value === "string") : [])
-          : clusterIPs;
+        clusterIPs = Array.isArray(oldSpec.clusterIPs)
+          ? oldSpec.clusterIPs.filter((value): value is string => typeof value === "string")
+          : [];
       } else if (clusterIPs.length === 0 && clusterIP === asString(oldSpec.clusterIP)) {
         clusterIPs = Array.isArray(oldSpec.clusterIPs)
           ? oldSpec.clusterIPs.filter((value): value is string => typeof value === "string")

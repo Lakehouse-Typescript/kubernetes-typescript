@@ -281,6 +281,7 @@ test("Pod volume setup passes FlexVolume secrets and completes a pending filesys
   try {
     const prepared = await manager.prepare(pod);
     assert.equal(prepared.volumes.get("data")?.kind, "flexVolume");
+    assert.deepEqual(await manager.flexVolumesInUse(), []);
     const mount = f.calls.find((call) => call.command === "mount")!;
     assert.equal((JSON.parse(mount.args[1]!) as Record<string, string>)["kubernetes.io/secret/password"], "c2VjcmV0");
     assert.deepEqual(patches[0], { allocatedResourceStatuses: { storage: "NodeResizeInProgress" } });

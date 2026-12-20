@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import type { KubernetesObject } from "../src/api/types.js";
 import { CpuManager } from "../src/node/cpu-manager.js";
 import { DeviceManager } from "../src/node/device-manager.js";
 import { KubernetesApiError } from "../src/node/kubernetes-api-client.js";
@@ -88,6 +89,23 @@ test("node pressure prioritizes memory and filesystem thresholds", { skip: proce
   assert.equal(pressure.evictionResource, "memory");
 });
 
+test("PID pressure reports available process capacity and yields to memory pressure", { skip: process.platform !== "linux" }, async () => {
+  const thresholds: Record<string, string> = { "pid.available": "0%", "memory.available": "0%" };
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    evictionHard: thresholds, hugepageAwareEviction: false, enforcePodAllocatable: false,
+    cri: { async imageFsInfo() { return {}; } },
+  }) as unknown as { resourcePressure(): Promise<{ pid: { active: boolean; reason: string }; evictionResource?: string }> };
+  const available = await agent.resourcePressure();
+  assert.equal(available.pid.active, false);
+  assert.equal(available.pid.reason, "KubeletHasSufficientPID");
+  thresholds["pid.available"] = "100%";
+  const pressure = await agent.resourcePressure();
+  assert.equal(pressure.pid.reason, "KubeletHasPIDPressure");
+  assert.equal(pressure.evictionResource, "pid");
+  thresholds["memory.available"] = "100%";
+  assert.equal((await agent.resourcePressure()).evictionResource, "memory");
+});
+
 test("node statistics include runtime filesystems and cumulative CPU samples", async () => {
   const instance = Object.assign(Object.create(NodeAgent.prototype) as object, {
     nodeStartTime: "2024-01-01T00:00:00Z", hugepageAwareEviction: false,
@@ -103,4 +121,50 @@ test("node statistics include runtime filesystems and cumulative CPU samples", a
   assert.equal(first.node.runtime.imageFs.usedBytes, 42n);
   assert.equal(first.node.systemContainers.length, 1);
   assert.ok(second.node.cpu.usageCoreNanoSeconds >= first.node.cpu.usageCoreNanoSeconds);
+});
+
+test("resource health updates coalesce and retry after a failed refresh", async (context) => {
+  const stop = new AbortController();
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  let calls = 0, rejectFirst!: (error: Error) => void;
+  const first = new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    runSignal: stop.signal, resourceHealthOptions: { enabled: true }, resourceHealthDirty: false,
+    podRuntime: { async refreshResourceHealth() { calls += 1; if (calls === 1) await first; } },
+  }) as unknown as { scheduleResourceHealthUpdate(): void; resourceHealthRefresh?: Promise<void> };
+  const waitFor = async (check: () => boolean) => {
+    const deadline = Date.now() + 5_000;
+    while (!check()) {
+      if (Date.now() > deadline) assert.fail("resource health refresh did not finish");
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    agent.scheduleResourceHealthUpdate();
+    agent.scheduleResourceHealthUpdate();
+    await waitFor(() => calls === 1);
+    agent.scheduleResourceHealthUpdate();
+    agent.scheduleResourceHealthUpdate();
+    rejectFirst(new Error("temporarily unavailable"));
+    await waitFor(() => calls === 2 && agent.resourceHealthRefresh === undefined);
+    assert.equal(errors.length, 1);
+    stop.abort();
+    agent.scheduleResourceHealthUpdate();
+    assert.equal(calls, 2);
+  } finally { stop.abort(); }
+});
+
+test("assigned Pod reconciliation ignores older resource versions", async () => {
+  const seen: string[] = [];
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    podVersions: new Map(), podRuntime: { async reconcile(pod: KubernetesObject) { seen.push(pod.metadata.resourceVersion ?? "none"); } },
+  }) as unknown as { reconcileAssignedPod(pod: KubernetesObject, signal: AbortSignal): Promise<void> };
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "ns", uid: "uid" } };
+  const signal = new AbortController().signal;
+  for (const version of ["10000000000000000001", "10000000000000000000", "10000000000000000001", "10000000000000000002"]) {
+    await agent.reconcileAssignedPod({ ...pod, metadata: { ...pod.metadata, resourceVersion: version } }, signal);
+  }
+  await agent.reconcileAssignedPod(pod, signal);
+  assert.deepEqual(seen, ["10000000000000000001", "10000000000000000001", "10000000000000000002", "none"]);
 });

@@ -88,3 +88,65 @@ test("disruption budgets recalculate from Pod watches without one-second polling
     await running;
   }
 });
+
+test("percentage budgets use the owning Deployment scale and expire old disruptions", async (context) => {
+  const now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const budgets = registry.getByPlural("poddisruptionbudgets", "policy", "v1")!, pods = registry.getByPlural("pods")!;
+  const deployments = registry.getByPlural("deployments", "apps", "v1")!, sets = registry.getByPlural("replicasets", "apps", "v1")!;
+  const controller = new DisruptionBudgetController(store, registry) as unknown as {
+    reconcile(resource: ResourceDefinition, namespace?: string): Promise<void>;
+  };
+  try {
+    await store.create(deployments, { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "web", namespace: "default", uid: "deployment" },
+      spec: { replicas: 4 } });
+    for (const name of ["old", "new"]) {
+      await store.create(sets, { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name, namespace: "default", uid: name,
+        ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "web", uid: "deployment", controller: true }] }, spec: { replicas: 2 } });
+    }
+    for (let index = 0; index < 4; index++) {
+      const owner = index < 2 ? "old" : "new";
+      const pod = readyPod(pods, "web-" + index);
+      pod.metadata.ownerReferences = [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: owner, uid: owner, controller: true }];
+      if (index === 0) (pod.status!.conditions as unknown[]).push({ type: "DisruptionTarget", status: "True",
+        reason: "EvictionByEvictionAPI", lastTransitionTime: new Date(now - 121_000).toISOString() });
+      await store.create(pods, pod);
+    }
+    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "web", namespace: "default" },
+      spec: { maxUnavailable: "25%", selector: { matchExpressions: [{ key: "app", operator: "In", values: ["web"] }] } },
+      status: { disruptedPods: { "web-1": new Date(now - 121_000).toISOString(), "web-2": new Date(now - 10_000).toISOString() } } });
+    await controller.reconcile(budgets, "default");
+    const budget = (await store.get(budgets, "default", "web"))!;
+    assert.equal(budget.status?.expectedPods, 4);
+    assert.equal(budget.status?.desiredHealthy, 3);
+    assert.equal(budget.status?.currentHealthy, 3);
+    assert.equal(budget.status?.disruptionsAllowed, 0);
+    assert.deepEqual(budget.status?.disruptedPods, { "web-2": new Date(now - 10_000).toISOString() });
+    const pod = (await store.get(pods, "default", "web-0"))!;
+    assert.equal((pod.status?.conditions as Array<{ type: string; status: string }>).find((entry) => entry.type === "DisruptionTarget")?.status, "False");
+  } finally { await store.close(); }
+});
+
+test("invalid budgets fail closed and recover when their specification changes", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), errors: unknown[] = [];
+  const budgets = registry.getByPlural("poddisruptionbudgets", "policy", "v1")!, pods = registry.getByPlural("pods")!;
+  const controller = new DisruptionBudgetController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
+    reconcile(resource: ResourceDefinition, namespace?: string): Promise<void>;
+  };
+  try {
+    await store.create(pods, readyPod(pods, "web-0"));
+    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "web", namespace: "default" },
+      spec: { minAvailable: 1, maxUnavailable: 1, selector: { matchLabels: { app: "web" } } } });
+    await controller.reconcile(budgets);
+    const failed = (await store.get(budgets, "default", "web"))!;
+    assert.equal(failed.status?.disruptionsAllowed, 0);
+    assert.equal((failed.status?.conditions as Array<{ reason: string }>)[0]?.reason, "SyncFailed");
+    assert.match(String(errors[0]), /cannot both be set/);
+    await store.update(budgets, { ...failed, spec: { minAvailable: 0, selector: { matchLabels: { app: "web" } } } });
+    await controller.reconcile(budgets);
+    const recovered = (await store.get(budgets, "default", "web"))!;
+    assert.equal(recovered.status?.disruptionsAllowed, 1);
+    assert.equal((recovered.status?.conditions as Array<{ reason: string }>)[0]?.reason, "SufficientPods");
+  } finally { await store.close(); }
+});

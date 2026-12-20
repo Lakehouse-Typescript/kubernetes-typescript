@@ -7,7 +7,7 @@ import type { Duplex } from "node:stream";
 import test from "node:test";
 import { WebSocket } from "ws";
 import { translateRemoteCommandWebSocket } from "../src/server/websocket-remotecommand-translator.js";
-import { proxySpdyWebSocketTunnel } from "../src/server/spdy-websocket-tunnel.js";
+import { isSpdyWebSocketTunnelRequest, proxySpdyWebSocketTunnel } from "../src/server/spdy-websocket-tunnel.js";
 
 interface TestSpdyStream extends Duplex {
   headers: Record<string, string>;
@@ -77,11 +77,122 @@ for (const emptyReply of [false, true]) test(`remote command WebSockets handle $
   }
 });
 
+test("remote command forwards terminal input, resize and stream close", { timeout: 15_000 }, async () => {
+  const require = createRequire(import.meta.url);
+  const transport = require("spdy-transport") as { connection: {
+    create(socket: Duplex, options: { protocol: string; isServer: boolean }): {
+      on(event: "stream", callback: (stream: TestSpdyStream) => void): void;
+      start(version: number): void;
+    };
+  } };
+  const runtime = createServer(), streams = new Map<string, TestSpdyStream>();
+  const received = new Map<string, string>(), ended = new Set<string>();
+  runtime.on("upgrade", (_request, socket, head) => {
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: v4.channel.k8s.io\r\n\r\n");
+    if (head.length > 0) socket.unshift(head);
+    const spdy = transport.connection.create(socket, { protocol: "spdy", isServer: true });
+    spdy.on("stream", (stream) => {
+      const type = stream.headers.streamtype!;
+      streams.set(type, stream);
+      stream.respond(200, {});
+      if (type === "stdin" || type === "resize") {
+        stream.on("data", (chunk: Buffer) => received.set(type, (received.get(type) ?? "") + chunk.toString()));
+        stream.once("end", () => {
+          ended.add(type);
+          if (ended.size === 2) {
+            streams.get("stdout")?.end("terminal output");
+            streams.get("error")?.end('{"status":"Success"}');
+          }
+        });
+      }
+    });
+    spdy.start(3.1);
+  });
+  await new Promise<void>((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+  const runtimeAddress = runtime.address();
+  assert.ok(runtimeAddress && typeof runtimeAddress !== "string");
+  const proxy = createServer();
+  proxy.on("upgrade", (request, socket, head) => {
+    void translateRemoteCommandWebSocket(request, socket, head, new URL(`http://127.0.0.1:${runtimeAddress.port}/exec`));
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyAddress = proxy.address();
+  assert.ok(proxyAddress && typeof proxyAddress !== "string");
+  try {
+    const frames: Buffer[] = [];
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const client = new WebSocket(`ws://127.0.0.1:${proxyAddress.port}/exec?stdin=true&stdout=true&stderr=true&tty=true`, "v5.channel.k8s.io");
+      client.once("open", () => {
+        client.send(Buffer.concat([Buffer.from([0]), Buffer.from("hello")]));
+        client.send(Buffer.concat([Buffer.from([4]), Buffer.from('{"Width":80,"Height":24}')]));
+        client.send(Buffer.from([255, 0]));
+        client.send(Buffer.from([255, 4]));
+      });
+      client.on("message", (data) => frames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)));
+      client.once("error", reject);
+      client.once("close", resolve);
+    });
+    assert.equal(closeCode, 1000);
+    assert.equal(received.get("stdin"), "hello");
+    assert.equal(received.get("resize"), '{"Width":80,"Height":24}\n');
+    assert.equal(streams.has("stderr"), false);
+    assert.equal(Buffer.concat(frames.filter((frame) => frame[0] === 1).map((frame) => frame.subarray(1))).toString(), "terminal output");
+    assert.equal(JSON.parse(Buffer.concat(frames.filter((frame) => frame[0] === 3).map((frame) => frame.subarray(1))).toString()).status, "Success");
+  } finally {
+    await Promise.all([runtime, proxy].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  }
+});
+
+test("remote command reports an upstream upgrade failure on the status channel", { timeout: 15_000 }, async () => {
+  const runtime = createServer();
+  runtime.on("upgrade", (_request, socket) => socket.end("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"));
+  await new Promise<void>((resolve) => runtime.listen(0, "127.0.0.1", resolve));
+  const address = runtime.address();
+  assert.ok(address && typeof address !== "string");
+  const proxy = createServer();
+  proxy.on("upgrade", (request, socket, head) => {
+    void translateRemoteCommandWebSocket(request, socket, head, new URL(`http://127.0.0.1:${address.port}/exec`));
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyAddress = proxy.address();
+  assert.ok(proxyAddress && typeof proxyAddress !== "string");
+  try {
+    const frames: Buffer[] = [];
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const client = new WebSocket(`ws://127.0.0.1:${proxyAddress.port}/exec?stdout=true`, "v5.channel.k8s.io");
+      client.on("message", (data) => frames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)));
+      client.once("error", reject);
+      client.once("close", resolve);
+    });
+    assert.equal(closeCode, 1000);
+    assert.equal(frames[0]?.[0], 3);
+    const status = JSON.parse(frames[0]!.subarray(1).toString()) as { status: string; message: string };
+    assert.equal(status.status, "Failure");
+    assert.match(status.message, /rejected the SPDY upgrade with status 503/);
+  } finally {
+    await Promise.all([runtime, proxy].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  }
+});
+
 test("SPDY WebSocket tunnels forward data and close cleanly", { timeout: 15_000 }, async () => {
+  const request = (upgrade: string, protocol: string) => ({
+    headers: { upgrade, "sec-websocket-protocol": protocol },
+  } as unknown as Parameters<typeof isSpdyWebSocketTunnelRequest>[0]);
+  assert.equal(isSpdyWebSocketTunnelRequest(request("WebSocket", "SPDY/3.1+portforward.k8s.io")), true);
+  assert.equal(isSpdyWebSocketTunnelRequest(request("websocket", "SPDY/3.1+invalid/protocol")), false);
+  assert.equal(isSpdyWebSocketTunnelRequest(request("http", "SPDY/3.1+portforward.k8s.io")), false);
+  const received: string[] = [];
   const runtime = createTcpServer((socket) => {
-    socket.once("data", () => socket.end(Buffer.concat([Buffer.from(
-      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
-    ), Buffer.from("forwarded")])));
+    let upgraded = false;
+    socket.on("data", (chunk) => {
+      if (!upgraded) {
+        upgraded = true;
+        socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n");
+        return;
+      }
+      received.push(chunk.toString());
+      socket.end(Buffer.from("forwarded"));
+    });
   });
   await new Promise<void>((resolve) => runtime.listen(0, "127.0.0.1", resolve));
   const runtimeAddress = runtime.address();
@@ -105,6 +216,10 @@ test("SPDY WebSocket tunnels forward data and close cleanly", { timeout: 15_000 
           if (end < 0) return;
           headers = bytes.subarray(0, end).toString();
           bytes = bytes.subarray(end + 4);
+          const payload = Buffer.from("client-stream");
+          const mask = Buffer.from([1, 2, 3, 4]);
+          const masked = Buffer.from(payload.map((value, index) => value ^ mask[index % mask.length]!));
+          socket.write(Buffer.concat([Buffer.from([0x82, 0x80 | payload.length, ...mask]), masked]));
         }
         while (bytes.length >= 2) {
           const length = (bytes[1] ?? 0) & 0x7f;
@@ -126,6 +241,7 @@ test("SPDY WebSocket tunnels forward data and close cleanly", { timeout: 15_000 
     assert.match(result.headers, /Sec-WebSocket-Protocol: SPDY\/3\.1\+portforward\.k8s\.io/i);
     assert.equal(result.closeCode, 1000);
     assert.equal(result.data, "forwarded");
+    assert.deepEqual(received, ["client-stream"]);
   } finally {
     await Promise.all([runtime, proxy].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   }

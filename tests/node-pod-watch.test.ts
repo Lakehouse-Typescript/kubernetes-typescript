@@ -51,7 +51,6 @@ test("a failed Pod cleanup leaves the watch running and is retried during resync
     },
     staticPods: { getPods: () => [] },
     draPlugins: { async reconcileActivePods() {} },
-    draPlugins: { async reconcileActivePods() {} },
     async runPeriodic(_signal: AbortSignal, _interval: number, _name: string, action: () => Promise<void>) {
       await action();
     },

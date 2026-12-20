@@ -112,6 +112,7 @@ function normalizeEndpoint(endpoint: string): string {
 
   if (value.startsWith("unix://")) {
     const socketPath = value.slice("unix://".length);
+    if (socketPath.length === 0) throw new Error("CRI Unix socket endpoint must include a socket path");
     const absolutePath = socketPath.startsWith("/") ? socketPath : resolve(socketPath);
     return `unix://${absolutePath}`;
   }

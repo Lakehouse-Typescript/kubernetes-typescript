@@ -6,7 +6,7 @@ import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import { parseFeatureGates, resolveFeatureGates } from "../src/config/feature-gates.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
-import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
 import { withoutMemoryMounts } from "./helpers/volume-mounts.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
@@ -83,6 +83,28 @@ test("projected volumes use top-level links, source order and atomic rollback", 
   }
 });
 
+test("projected ConfigMaps handle optional objects and keys and preserve binary data", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "projected-optional-"));
+  const api = { get: async (path: string) => {
+    if (path.endsWith("/missing")) throw new KubernetesApiError(404, "NotFound", "missing");
+    return { data: { value: "text", invalid: 7 }, binaryData: { bytes: "AAE=", invalid: 7 } };
+  } } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  const value = pod([
+    { configMap: { name: "missing", optional: true } },
+    { configMap: { name: "config", optional: true, items: [{ key: "absent", path: "ignored" }] } },
+    { configMap: { name: "config", items: [{ key: "value", path: "text" }, { key: "bytes", path: "binary" }] } },
+  ]);
+  try {
+    await manager.prepare(value);
+    const root = join(directory, "pod-uid", "volumes", "data");
+    assert.equal(await readFile(join(root, "text"), "utf8"), "text");
+    assert.deepEqual(await readFile(join(root, "binary")), Buffer.from([0, 1]));
+    await assert.rejects(manager.prepare(pod([{ configMap: { name: "missing" } }])), /missing/);
+    await assert.rejects(manager.prepare(pod([{ unsupported: {} }])), /not supported yet/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("projected token permissions honor fsGroup and gated file owners", async () => {
   const directory = await mkdtemp(join(tmpdir(), "projected-permissions-"));
   const api = {
@@ -106,6 +128,9 @@ test("projected token permissions honor fsGroup and gated file owners", async ()
     delete standalone.spec!.securityContext;
     await manager.prepare(standalone);
     assert.equal((await stat(join(root, "token"))).mode & 0o777, 0o600);
+    await assert.rejects(manager.prepare(pod([{ configMap: { name: "config", items: [
+      { key: "key", path: "invalid-user", user: -1 },
+    ] } }])), /valid Unix user ID/);
     assert.equal(resolveFeatureGates().AtomicWriteVolumeUserFields, false);
     assert.equal(resolveFeatureGates(parseFeatureGates("AtomicWriteVolumeUserFields=true")).AtomicWriteVolumeUserFields, true);
   } finally {

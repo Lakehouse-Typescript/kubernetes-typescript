@@ -177,8 +177,13 @@ test("Pod log requests cross the authenticated API and node endpoints", { timeou
     await mkdir(logs, { recursive: true });
     await writeFile(join(logs, "0.log"), "2026-01-01T00:00:00Z stderr F old\n");
     await writeFile(join(logs, "1.log"), "2026-01-01T00:00:01Z stdout F current\n");
-    const get = (query = "") => fetch(endpoint + "/api/v1/namespaces/default/pods/web/log" + query,
+    const get = (query = "", name = "web") => fetch(endpoint + `/api/v1/namespaces/default/pods/${name}/log` + query,
       { headers: { authorization: "Bearer admin-token" } });
+    assert.equal((await get("", "absent")).status, 404);
+    const unassigned = await send("/api/v1/namespaces/default/pods", "POST", { apiVersion: "v1", kind: "Pod",
+      metadata: { name: "unassigned" }, spec: { containers: [{ name: "web", image: "example:v1" }] } });
+    assert.equal(unassigned.status, 201, await unassigned.text());
+    assert.equal((await get("", "unassigned")).status, 503);
     assert.equal(await (await get()).text(), "current\n");
     assert.equal(await (await get("?previous=true")).text(), "old\n");
     const logSocket = endpoint.replace("http:", "ws:") + "/api/v1/namespaces/default/pods/web/log";
@@ -229,6 +234,10 @@ test("Pod log requests cross the authenticated API and node endpoints", { timeou
         "logs", "web", "-n", "default", "--previous", "--timestamps"]);
       assert.equal(result.stdout, "2026-01-01T00:00:00.000000000Z old\n");
     }
+    await rm(join(logs, "0.log"));
+    const missingPreviousLogs = await get("?previous=true");
+    assert.equal(missingPreviousLogs.status, 400);
+    assert.match(await missingPreviousLogs.text(), /unable to read container log web/);
     assert.equal((await get("?tailLines=-1")).status, 422);
     assert.equal((await get("?container=missing")).status, 400);
     assert.equal((await fetch(`http://127.0.0.1:${port}/containerLogs/default/web/web`)).status, 401);

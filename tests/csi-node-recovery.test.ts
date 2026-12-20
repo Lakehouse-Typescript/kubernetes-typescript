@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
-import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
+import { csiAttachmentName } from "../src/storage/csi-identifiers.js";
 
 test("shared CSI stages survive concurrent recovery and cleanup", async () => {
   const directory = await mkdtemp(join(tmpdir(), "csi-node-recovery-"));
@@ -71,6 +72,60 @@ test("shared CSI stages survive concurrent recovery and cleanup", async () => {
   }
 });
 
+test("CSI waits for a matching attachment and forwards its publish context", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "csi-attachment-context-"));
+  const name = csiAttachmentName("handle", "example.csi", "node");
+  let state: "missing" | "pending" | "failed" | "wrong" | "wrong-volume" | "deleting" | "attached" | "inline" | "other" = "missing";
+  const published: Array<Record<string, unknown>> = [];
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: "claim", namespace: "ns", uid: "claim-uid" },
+    spec: { volumeName: "pv" } };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pv" },
+    spec: { claimRef: { name: "claim", namespace: "ns", uid: "claim-uid" }, csi: { driver: "example.csi", volumeHandle: "handle" } } };
+  const otherVolume: KubernetesObject = { ...volume, metadata: { name: "other" } };
+  const wrongVolume: KubernetesObject = { ...volume, metadata: { name: "other" },
+    spec: { ...volume.spec, csi: { driver: "example.csi", volumeHandle: "different-handle" } } };
+  const api = { async get(path: string) {
+    if (path.includes("persistentvolumeclaims")) return claim;
+    if (path.includes("persistentvolumes")) return path.endsWith("/other") ? state === "other" ? otherVolume : wrongVolume : volume;
+    if (path.includes("csidrivers")) return { apiVersion: "storage.k8s.io/v1", kind: "CSIDriver", metadata: { name: "example.csi" }, spec: {} };
+    assert.ok(path.endsWith("/volumeattachments/" + name));
+    if (state === "missing") throw new KubernetesApiError(404, "NotFound", "missing");
+    return { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment", metadata: { name,
+      ...(state === "deleting" ? { deletionTimestamp: "2026-01-01T00:00:00Z" } : {}) },
+      spec: { attacher: "example.csi", nodeName: state === "wrong" ? "other" : "node", source:
+        state === "inline" ? { inlineVolumeSpec: { csi: { driver: "example.csi", volumeHandle: "handle" } } }
+          : state === "other" || state === "wrong-volume" ? { persistentVolumeName: "other" }
+            : { persistentVolumeName: "pv" } },
+      status: { attached: state === "attached" || state === "inline" || state === "other", attachmentMetadata: { device: "/dev/test" },
+        ...(state === "failed" ? { attachError: { message: "storage unavailable" } } : {}) } };
+  } } as unknown as KubernetesApiClient;
+  const plugins = { getDriver: () => ({ supports: () => false, async call(method: string, request: Record<string, unknown>) {
+    if (method === "NodePublishVolume") published.push(request);
+    return {};
+  } }) } as unknown as CsiNodePluginManager;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "ns", uid: "pod" },
+    spec: { containers: [{ name: "app" }], volumes: [{ name: "data", persistentVolumeClaim: { claimName: "claim" } }] } };
+  try {
+    const manager = new PodVolumeManager(api, join(directory, "pods"), plugins, "node");
+    for (const [mode, expected] of [["missing", /waiting for attachment/], ["pending", /waiting for the attach controller/],
+      ["failed", /attach failed: storage unavailable/], ["wrong", /does not match/], ["wrong-volume", /does not match/],
+      ["deleting", /waiting for detachment/]] as const) {
+      state = mode;
+      await assert.rejects(manager.prepare(pod), expected);
+    }
+    assert.equal(published.length, 0);
+    state = "attached";
+    assert.ok((await manager.prepare(pod)).volumes.has("data"));
+    assert.deepEqual(published[0]?.publish_context, { device: "/dev/test" });
+    state = "inline";
+    assert.ok((await manager.prepare(pod)).volumes.has("data"));
+    state = "other";
+    assert.ok((await manager.prepare(pod)).volumes.has("data"));
+    assert.equal(published.length, 3);
+    await manager.cleanupPod("pod");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("orphan recovery finds old local Pod volumes while preserving active and unrelated directories", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pod-volume-recovery-"));
   const root = join(directory, "pods");
@@ -89,4 +144,38 @@ test("orphan recovery finds old local Pod volumes while preserving active and un
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("CSI orphan recovery ignores invalid, empty and active state while finding published mounts", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "csi-orphan-recovery-"));
+  const root = join(directory, "pods");
+  const orphan = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const active = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const corrupt = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  const empty = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+  const manager = new PodVolumeManager({} as KubernetesApiClient, root, {} as CsiNodePluginManager, "node");
+  context.mock.method(console, "error", () => {});
+  try {
+    assert.deepEqual(await manager.orphanedCsiPodUids(new Set()), []);
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "plain-file"), "");
+    await mkdir(join(root, "%ZZ"));
+    await mkdir(join(root, "without-state"));
+    await mkdir(join(root, active));
+    await writeFile(join(root, active, ".csi-volume-state.json"), JSON.stringify({ version: 2, mounts: [] }));
+    await mkdir(join(root, corrupt));
+    await writeFile(join(root, corrupt, ".csi-volume-state.json"), JSON.stringify({ version: 2, mounts: [] }));
+    await mkdir(join(root, empty));
+    await writeFile(join(root, empty, ".csi-volume-state.json"), JSON.stringify({ version: 1, mounts: [] }));
+    await mkdir(join(root, orphan));
+    const targetPath = join(root, orphan, "volumes", "kubernetes.io~csi", "data", "mount");
+    await writeFile(join(root, orphan, ".csi-volume-state.json"), JSON.stringify({ version: 1, mounts: [
+      { name: "data", driver: "example.csi", volumeId: "volume", targetPath },
+    ] }));
+
+    assert.deepEqual(await manager.orphanedCsiPodUids(new Set([active])), [orphan]);
+    const cancelled = new AbortController();
+    cancelled.abort();
+    assert.deepEqual(await manager.orphanedCsiPodUids(new Set(), cancelled.signal), []);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

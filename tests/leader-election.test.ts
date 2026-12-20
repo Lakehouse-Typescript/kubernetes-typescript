@@ -45,6 +45,73 @@ test("lease election hands leadership to a waiting instance after expiry", async
   } finally { first.abort(); second.abort(); await Promise.all([firstRun, secondRun]); await store.close(); }
 });
 
+test("lease election validates configuration and returns immediately after an abort", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const base = { namespace: "test", leaseName: "controller", identity: "instance" };
+  try {
+    for (const options of [
+      { ...base, namespace: " " },
+      { ...base, leaseName: "" },
+      { ...base, identity: "" },
+      { ...base, identity: "bad/name", coordinated: { binaryVersion: "1.37.0", emulationVersion: "1.36.0" } },
+      { ...base, leaseDurationSeconds: 1, renewDeadlineMs: 1_000 },
+      { ...base, leaseDurationSeconds: 1, renewDeadlineMs: 700, retryPeriodMs: 600 },
+    ]) assert.throws(() => new LeaseLeaderElection(store, registry, options));
+
+    const election = new LeaseLeaderElection(store, registry, base);
+    const stop = new AbortController();
+    stop.abort();
+    let workStarted = false;
+    await election.run(stop.signal, async () => { workStarted = true; });
+    assert.equal(workStarted, false);
+  } finally { await store.close(); }
+});
+
+test("coordinated LeaseLeaderElection publishes its candidate and runs leader work", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
+  const errors: unknown[] = [];
+  const election = new LeaseLeaderElection(store, registry, {
+    namespace: "test", leaseName: "controller", identity: "leader-instance",
+    leaseDurationSeconds: 2, renewDeadlineMs: 1_000, retryPeriodMs: 200,
+    coordinated: { binaryVersion: "1.37.0", emulationVersion: "1.36.0" },
+    onError: (error) => errors.push(error),
+  });
+  const coordinator = new CoordinatedLeaderElectionController(store, registry, async () => {}, (error) => errors.push(error));
+  const candidateRun = coordinator.run(stop.signal);
+  let workStarted = false;
+  const electionRun = election.run(stop.signal, async (signal) => {
+    workStarted = true;
+    await waitForAbort(signal, 60_000);
+  });
+  try {
+    await eventually(() => workStarted);
+    const leases = registry.getByPlural("leases", "coordination.k8s.io", "v1")!;
+    assert.equal((await store.get(leases, "test", "controller"))?.spec?.holderIdentity, "leader-instance");
+    assert.match(election.metrics(), /leader_election_master_status\{name="controller"\} 1/);
+    assert.deepEqual(errors, []);
+  } finally {
+    stop.abort();
+    await Promise.all([candidateRun, electionRun]);
+    await store.close();
+  }
+});
+
+test("lease election reports leader work errors and releases leadership on shutdown", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
+  const errors: unknown[] = [];
+  const election = new LeaseLeaderElection(store, registry, {
+    namespace: "test", leaseName: "controller", identity: "instance", leaseDurationSeconds: 1,
+    renewDeadlineMs: 700, retryPeriodMs: 60,
+    onError: (error) => { errors.push(error); stop.abort(); },
+  });
+  try {
+    await election.run(stop.signal, async () => { throw new Error("leader task failed"); });
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]), /leader task failed/);
+    assert.match(election.metrics(), /leader_election_master_status\{name="controller"\} 0/);
+  } finally { stop.abort(); await store.close(); }
+});
+
 test("coordinated election chooses the oldest candidate and signals a preferred holder", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const leases = registry.getByPlural("leases", "coordination.k8s.io", "v1")!;
@@ -109,4 +176,30 @@ test("coordinated candidates acknowledge pings before election", async () => {
     assert.equal((await store.get(leases, "test", "controller"))?.spec?.holderIdentity, name);
     assert.deepEqual(errors, []);
   } finally { stop.abort(); await run; await store.close(); }
+});
+
+test("coordinated election watches candidates, recreates deleted entries and collects expired ones", { timeout: 15_000 }, async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
+  const leases = registry.getByPlural("leases", "coordination.k8s.io", "v1")!;
+  const candidates = registry.getByPlural("leasecandidates", "coordination.k8s.io", "v1beta1")!;
+  const errors: unknown[] = [], onError = (error: unknown) => { errors.push(error); };
+  await store.create(candidates, { apiVersion: "coordination.k8s.io/v1beta1", kind: "LeaseCandidate",
+    metadata: { name: "expired", namespace: "test" }, spec: { leaseName: "controller", renewTime: coordinationTime(Date.now() - 31 * 60_000) } });
+  const election = new CoordinatedLeaderElectionController(store, registry, async (resource, candidate) => {
+    await store.delete(resource, candidate.metadata.namespace, candidate.metadata.name!, candidate.metadata.resourceVersion);
+  }, onError);
+  const candidate = new LeaseCandidateController(store, registry, { namespace: "test", name: "old", leaseName: "controller",
+    binaryVersion: "1.36.0", emulationVersion: "1.36.0", onError });
+  const tasks = [election.run(stop.signal), candidate.run(stop.signal)];
+  try {
+    await eventually(async () => (await store.get(leases, "test", "controller"))?.spec?.holderIdentity === "old");
+    await eventually(async () => (await store.get(candidates, "test", "expired")) === undefined);
+    const original = (await store.get(candidates, "test", "old"))!;
+    await store.delete(candidates, "test", "old", original.metadata.resourceVersion);
+    await eventually(async () => {
+      const current = await store.get(candidates, "test", "old");
+      return current !== undefined && current.metadata.uid !== original.metadata.uid;
+    });
+    assert.deepEqual(errors, []);
+  } finally { stop.abort(); await Promise.all(tasks); await store.close(); }
 });

@@ -19,9 +19,10 @@ test("KMS v2 round trips, caches seeds and migrates after key rotation", async (
   }).v2.KeyManagementService.service;
   const server = new grpc.Server();
   const sources = new Map<string, Buffer>();
-  let keyId = "key-1", encryptions = 0, decryptions = 0;
+  let keyId = "key-1", encryptions = 0, decryptions = 0, failStatus = false;
   const handlers: grpc.UntypedServiceImplementation = {
-    status: (_call, callback) => callback(null, { version: "v2", healthz: "ok", key_id: keyId }),
+    status: (_call, callback) => failStatus ? callback(new Error("status unavailable"))
+      : callback(null, { version: "v2", healthz: "ok", key_id: keyId }),
     encrypt: (call, callback) => {
       const ciphertext = Buffer.from(randomUUID());
       sources.set(ciphertext.toString(), Buffer.from(call.request.plaintext as Buffer));
@@ -53,6 +54,18 @@ test("KMS v2 round trips, caches seeds and migrates after key rotation", async (
     assert.deepEqual(await original.decode(second, context), plain);
     assert.equal(encryptions, 1);
     assert.equal(decryptions, 1);
+
+    const unknownFields = Buffer.from([0x30, 0x01, 0x31, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x32, 0x01, 0x7f, 0x35, 0, 0, 0, 0]);
+    assert.deepEqual(await original.decode(Buffer.concat([first, unknownFields]), context), plain);
+    await assert.rejects(original.decode(Buffer.concat([first, Buffer.from([0x33])]), context), /unsupported protobuf field/);
+
+    const pollStatus = (original as unknown as { pollStatus(): Promise<void> }).pollStatus.bind(original);
+    await pollStatus();
+    failStatus = true;
+    await pollStatus();
+    assert.equal(original.isReady, false);
+    failStatus = false;
 
     keyId = "key-2";
     const rotated = new KmsV2StorageTransformer({ name: "plugin", endpoint });

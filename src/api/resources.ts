@@ -670,47 +670,8 @@ function validateConfigMap(object: KubernetesObject): void {
 
 function validateSecret(object: KubernetesObject): StatusCause[] {
   const causes = objectCauses(object);
-  if (object.data !== undefined && !isRecord(object.data)) {
-    causes.push({
-      reason: "FieldValueInvalid",
-      message: "must be an object",
-      field: "data",
-    });
-  } else if (
-    isRecord(object.data) &&
-    Object.values(object.data).some((value) => typeof value !== "string")
-  ) {
-    causes.push({
-      reason: "FieldValueInvalid",
-      message: "must contain only base64-encoded string values",
-      field: "data",
-    });
-  }
-  if (object.stringData !== undefined && !isRecord(object.stringData)) {
-    causes.push({
-      reason: "FieldValueInvalid",
-      message: "must be an object of string values",
-      field: "stringData",
-    });
-  } else if (
-    isRecord(object.stringData) &&
-    Object.values(object.stringData).some((value) => typeof value !== "string")
-  ) {
-    causes.push({
-      reason: "FieldValueInvalid",
-      message: "must contain only string values",
-      field: "stringData",
-    });
-  }
   const data = isRecord(object.data) ? object.data : {};
-  const stringData = isRecord(object.stringData) ? object.stringData : {};
-  validateKeyValues(data, "data", true, causes);
-  validateKeyValues(stringData, "stringData", false, causes);
-  let size = 0;
-  for (const [key, value] of Object.entries(data)) {
-    if (!Object.hasOwn(stringData, key) && typeof value === "string" && validBase64(value)) size += Buffer.from(value, "base64").length;
-  }
-  for (const value of Object.values(stringData)) if (typeof value === "string") size += Buffer.byteLength(value);
+  const size = validateKeyValues(data, "data", true, causes);
   if (size > 1_048_576) causes.push({ reason: "FieldValueTooLong", message: "content exceeds 1 MiB", field: "" });
   return causes;
 }
@@ -3061,9 +3022,10 @@ function validateAndPruneObject(
   };
 }
 
-export function openApiSchemaAtPath(
+function openApiSchemaForPath(
   resource: ResourceDefinition,
   path: string[],
+  resolveFinalReference: boolean,
 ): Record<string, unknown> | undefined {
   const definitions = loadOpenApiSpecification(resource.schemaVersion).definitions ?? {};
   let schema: unknown = resource.openApiSchema ?? (resource.schemaName === undefined ? undefined : definitions[resource.schemaName]);
@@ -3090,7 +3052,11 @@ export function openApiSchemaAtPath(
     else if (isRecord(additionalProperties)) schema = additionalProperties;
     else return undefined;
   }
-  return resolve(schema);
+  return resolveFinalReference ? resolve(schema) : isRecord(schema) ? schema : undefined;
+}
+
+export function openApiSchemaAtPath(resource: ResourceDefinition, path: string[]): Record<string, unknown> | undefined {
+  return openApiSchemaForPath(resource, path, true);
 }
 
 export function openApiSemanticEqual(
@@ -3140,7 +3106,8 @@ export function openApiSemanticEqual(
     }
     return false;
   };
-  return equal(left, right, openApiSchemaAtPath(resource, path));
+  // Keep the final reference so quantity values can be compared by value.
+  return equal(left, right, openApiSchemaForPath(resource, path, false));
 }
 
 function validateResourceSchema(

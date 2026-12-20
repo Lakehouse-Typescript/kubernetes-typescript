@@ -122,3 +122,63 @@ test("remote namespace cleanup reports incomplete lists and handles unavailable 
   assert.equal(await proxy.deleteNamespacedCollection(resource, "team"), false);
   await proxy.deleteNamespacedResource(resource, "team", { apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "gone" } });
 });
+
+test("namespace discovery records malformed APIService versions and resource documents", async (context) => {
+  const proxy = await createProxy([
+    { group: "example.com", version: "v1" },
+    { group: "invalid..group", version: "v1" },
+    { group: "bad.example", version: "v_bad" },
+    { group: "stale.example", version: "v1" },
+    { group: "badlist.example", version: "v1" },
+    { group: "malformed.example", version: "v1" },
+    { group: "offline.example", version: "v1" },
+    { group: "apps", version: "v1" },
+  ]);
+  context.mock.method(proxy, "aggregatedRemoteVersion", async (group) => {
+    if (group === "stale.example") return { version: "v1", freshness: "Stale", resources: [] };
+    if (group === "badlist.example") return { version: "v1", freshness: "Current", resources: {} as never };
+    if (group === "malformed.example") return { version: "v1", freshness: "Current",
+      resources: [{ resource: "missing-scope", verbs: ["delete"] }] };
+    if (group === "offline.example") throw "backend offline";
+    return { version: "v1", freshness: "Current", resources: [
+      { resource: "widgets", scope: "Namespaced", verbs: ["get", "delete"] },
+      { resource: "clusters", scope: "Cluster", verbs: ["delete"] },
+      { resource: "readonly", scope: "Namespaced", verbs: ["get"] },
+      { resource: "Invalid_Name", scope: "Namespaced", verbs: ["delete"] },
+      { resource: "broken-verbs", scope: "Namespaced", verbs: [1] },
+      null,
+    ] };
+  });
+
+  const result = await proxy.discoverNamespacedResources();
+  assert.deepEqual(result.resources, [{ group: "example.com", version: "v1", plural: "widgets", verbs: ["get", "delete"] }]);
+  assert.deepEqual(result.discoveryErrors, ["Discovery failed for offline.example/v1: backend offline", "Discovery failed for stale.example/v1"]);
+  assert.deepEqual(result.parsingErrors, [
+    "Invalid group version bad.example/v_bad",
+    "Invalid group version invalid..group/v1",
+    "Invalid resource discovery for example.com/v1",
+    "Invalid resource discovery for example.com/v1",
+    "Invalid resource discovery for example.com/v1",
+    "Invalid resource discovery for malformed.example/v1",
+    "Invalid resource list for badlist.example/v1",
+  ]);
+});
+
+test("autoscaling metrics reject invalid groups and paths and report backend failures", async (context) => {
+  const unconfigured = await createProxy([]);
+  await assert.rejects(unconfigured.fetchAutoscalingMetric("metrics.example", "/values"), /unsupported autoscaling metrics API group/);
+  await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "values"), /path is invalid/);
+  await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "//values"), /path is invalid/);
+  await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "/namespaces/../values"), /path is invalid/);
+  await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "/values"), /is not configured/);
+
+  const proxy = await createProxy([{ group: "external.metrics.k8s.io", version: "v1beta1" }]);
+  context.mock.method(proxy, "backendTarget", async () => target);
+  let result: { statusCode: number; body: Buffer } = response({}, 503);
+  context.mock.method(proxy, "requestBody", async () => result);
+  await assert.rejects(proxy.fetchAutoscalingMetric("external.metrics.k8s.io", "/namespaces/team/queue"), /returned status 503/);
+  result = { statusCode: 200, body: Buffer.from("not-json") };
+  await assert.rejects(proxy.fetchAutoscalingMetric("external.metrics.k8s.io", "/namespaces/team/queue"), /returned invalid JSON/);
+  result = response({ items: [] });
+  assert.deepEqual(await proxy.fetchAutoscalingMetric("external.metrics.k8s.io", "/namespaces/team/queue"), { items: [] });
+});

@@ -295,7 +295,7 @@ function podIdentityMatches(pod: KubernetesObject, context: StatefulSetContext, 
   const name = context.name + "-" + ordinal;
   const labels = stringMap(pod.metadata.labels);
   return objectName(pod) === name && objectNamespace(pod) === context.namespace &&
-    labels[podNameLabel] === name;
+    labels[podNameLabel] === name && labels[podIndexLabel] === String(ordinal);
 }
 
 function podStorageMatches(pod: KubernetesObject, context: StatefulSetContext, ordinal: number): boolean {

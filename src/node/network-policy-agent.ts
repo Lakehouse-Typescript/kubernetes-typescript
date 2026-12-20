@@ -271,6 +271,7 @@ function portMatches(
   }
   const configured = port.port;
   if (typeof configured !== "string") return numericPortMatch(port, protocol);
+  if (port.endPort !== undefined) throw new Error("NetworkPolicy named ports cannot have endPort");
   const namedTarget = direction === "Ingress" ? target : peer?.pod;
   if (namedTarget === undefined) return [];
   return targetPorts(namedTarget, configured, configuredProtocol).map((number) => ({

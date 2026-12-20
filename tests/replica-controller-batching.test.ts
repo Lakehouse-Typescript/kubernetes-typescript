@@ -103,3 +103,26 @@ test("a large replica scale-up yields to changes to its controller", { timeout: 
     await controller;
   }
 });
+
+test("ReplicaSet selectors validate and evaluate all supported match expressions", async () => {
+  const registry = new ResourceRegistry();
+  const replicaSets = registry.getByPlural("replicasets", "apps", "v1")!;
+  const store = new MemoryObjectStore();
+  const controller = new ReplicaController(store, registry) as unknown as {
+    reconcile(namespace?: string): Promise<void>;
+  };
+  try {
+    await store.create(replicaSets, {
+      apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name: "web", namespace: "ns", uid: "web-uid" },
+      spec: { replicas: 0, selector: { matchLabels: { app: "web" }, matchExpressions: [
+        { key: "tier", operator: "In", values: ["backend"] },
+        { key: "zone", operator: "NotIn", values: ["west"] },
+        { key: "app", operator: "Exists" },
+        { key: "missing", operator: "DoesNotExist" },
+      ] }, template: { metadata: { labels: { app: "web", tier: "backend", zone: "east" } },
+        spec: { containers: [{ name: "web", image: "example" }] } } },
+    });
+    await controller.reconcile("ns");
+    assert.equal((await store.get(replicaSets, "ns", "web"))?.status?.replicas, 0);
+  } finally { await store.close(); }
+});

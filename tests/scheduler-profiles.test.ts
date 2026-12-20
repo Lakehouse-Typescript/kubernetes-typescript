@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
-import { parseSchedulerComponentConfiguration, parseSchedulerConfiguration } from "../src/scheduler/scheduler-config.js";
+import { defaultSchedulerProfile, parseSchedulerComponentConfiguration, parseSchedulerConfiguration } from "../src/scheduler/scheduler-config.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
 
@@ -39,6 +39,62 @@ test("scheduler profiles validate configuration and preserve explicit empty defa
     ] } },
   } }] }])), /increasing/);
   assert.throws(() => parseSchedulerConfiguration("apiVersion: x\napiVersion: y\n"), /invalid scheduler configuration/);
+});
+
+test("scheduler profile cycle validation rejects missing plugin dependencies", () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const scheduler = new DefaultScheduler(store, registry);
+  const internal = scheduler as unknown as {
+    requirePluginCycleState(profile: ReturnType<typeof defaultSchedulerProfile>, pod: KubernetesObject): void;
+    profileFor(pod: KubernetesObject): ReturnType<typeof defaultSchedulerProfile>;
+  };
+  const defaults = defaultSchedulerProfile();
+  const remove = (point: keyof NonNullable<typeof defaults.plugins>, pluginName: string) => ({
+    ...defaults,
+    plugins: { ...defaults.plugins!, [point]: defaults.plugins![point].filter(({ name }) => name !== pluginName) },
+  });
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+    spec: { containers: [{ name: "app" }] } };
+
+  assert.throws(() => internal.requirePluginCycleState(remove("preFilter", "NodePorts"), pod),
+    /NodePorts requires its PreFilter cycle state/);
+  assert.throws(() => internal.requirePluginCycleState(remove("preScore", "TaintToleration"), pod),
+    /TaintToleration requires its PreScore cycle state/);
+  const featurePod: KubernetesObject = { ...pod, spec: { ...pod.spec, containers: [{ name: "app",
+    restartPolicyRules: [{ action: "RestartAllContainers" }] }] } };
+  assert.throws(() => internal.requirePluginCycleState(remove("preFilter", "NodeDeclaredFeatures"), featurePod),
+    /NodeDeclaredFeatures requires its PreFilter cycle state/);
+  assert.throws(() => internal.profileFor({ ...pod, spec: { schedulerName: "missing" } }), /unknown scheduler profile missing/);
+  assert.throws(() => new DefaultScheduler(store, registry, {
+    schedulerName: "named", profiles: [defaults],
+  }), /schedulerName and profiles cannot be configured together/);
+});
+
+test("volume binding timeouts clear reservations, retry the Pod, and report expiry", async () => {
+  const reported: unknown[] = [];
+  const expired: Array<[string, number, boolean]> = [];
+  const store = new MemoryObjectStore();
+  const scheduler = new DefaultScheduler(store, new ResourceRegistry(), { onError: (error) => { reported.push(error); } });
+  const internal = scheduler as unknown as {
+    volumeBindings: { begin(pod: string, node: string, seconds: number): void; close(): void };
+    volumeReservations: Map<string, unknown>;
+    backoff?: { begin(pod: string): number; fail(pod: string, attempt: number, immediate: boolean): void };
+  };
+  internal.backoff = { begin: (pod) => { assert.equal(pod, "default/web"); return 3; },
+    fail: (pod, attempt, immediate) => { expired.push([pod, attempt, immediate]); } };
+  internal.volumeReservations.set("default/web", {});
+  internal.volumeBindings.begin("default/web", "node-a", 0);
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    assert.equal(internal.volumeReservations.has("default/web"), false);
+    assert.deepEqual(expired, [["default/web", 3, true]]);
+    assert.equal(reported.length, 1);
+    assert.match((reported[0] as Error).message, /volume binding timed out for Pod default\/web on node node-a/);
+  } finally {
+    internal.volumeBindings.close();
+    await store.close();
+  }
 });
 
 test("scheduler leader election accepts lease settings and validates durations", () => {
