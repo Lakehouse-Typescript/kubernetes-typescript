@@ -179,3 +179,43 @@ test("CSI provisioning skips stale claims and refuses conflicting storage assign
     assert.match(String(errors[1]), /PersistentVolume pvc-conflict already exists for a different claim or CSI driver/);
   } finally { await store.close(); }
 });
+
+test("CSI volume creation validates claim identity and reuses only the same allocation", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const volumes = registry.getByPlural("persistentvolumes")!;
+  const manager = new CsiControllerManager(store, registry);
+  const internal = manager as unknown as {
+    createPersistentVolume(resource: ResourceDefinition, claim: KubernetesObject, storageClass: KubernetesObject,
+      driver: string, pvName: string, volumeHandle: string, capacityBytes: bigint, volumeAttributes: Record<string, string>,
+      fsType: string, nodeAffinity: Record<string, unknown> | undefined, secretReferences: Record<string, unknown>,
+      provisionerSecret: { name: string; namespace: string } | undefined, volumeAttributesClassName: string | undefined,
+      controllerModifySecret: { name: string; namespace: string } | undefined): Promise<void>;
+  };
+  const storageClass: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+    metadata: { name: "fast" }, provisioner: "example.com/migrated", reclaimPolicy: "Retain", mountOptions: ["noatime"] };
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name: "data", namespace: "ns", uid: "claim-uid" },
+    spec: { accessModes: ["ReadWriteOnce"], volumeMode: "Block" } };
+  const create = (pvName: string, target: KubernetesObject = claim) => internal.createPersistentVolume(
+    volumes, target, storageClass, "example.csi.test", pvName, "handle", 1024n, { zone: "east" }, "ext4", undefined,
+    {}, { name: "provisioner-secret", namespace: "ns" }, undefined,
+    { name: "modify-secret", namespace: "ns" },
+  );
+  try {
+    await assert.rejects(create("invalid", { apiVersion: "v1", kind: "PersistentVolumeClaim",
+      metadata: { name: "data", namespace: "ns" } }), /identity is incomplete/);
+
+    await create("pv-data");
+    const created = await store.get(volumes, undefined, "pv-data");
+    assert.equal(created?.spec?.volumeMode, "Block");
+    assert.equal(created?.spec?.persistentVolumeReclaimPolicy, "Retain");
+    assert.equal(created?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], "example.csi.test");
+    assert.equal(created?.metadata.annotations?.["pv.kubernetes.io/provisioned-by"], "example.com/migrated");
+    assert.equal(created?.metadata.annotations?.["volume.kubernetes.io/controller-modify-secret-name"], "modify-secret");
+    await create("pv-data");
+
+    await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pv-conflict" },
+      spec: { claimRef: { uid: "other-claim" }, csi: { driver: "example.csi.test", volumeHandle: "handle" } } });
+    await assert.rejects(create("pv-conflict"), /already exists with a different CSI allocation/);
+  } finally { await store.close(); }
+});

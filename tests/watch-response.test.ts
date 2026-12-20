@@ -7,7 +7,11 @@ import { writeWatchChunk } from "../src/server/watch-response.js";
 class BufferedResponse extends EventEmitter {
   writableEnded = false;
   destroyed = false;
-  write(): boolean { return false; }
+  destroyOnWrite = false;
+  write(): boolean {
+    if (this.destroyOnWrite) this.destroyed = true;
+    return false;
+  }
 }
 
 test("watch writes wait for the response to drain", async () => {
@@ -35,4 +39,15 @@ test("closing or aborting a watch releases a blocked write", async () => {
     assert.equal(await pending, false);
     assert.equal(response.listenerCount("drain"), 0);
   }
+});
+
+test("watch writes stop when the response is already or newly destroyed", async () => {
+  const controller = new AbortController();
+  const alreadyDestroyed = new BufferedResponse();
+  alreadyDestroyed.destroyed = true;
+  assert.equal(await writeWatchChunk(alreadyDestroyed as unknown as ServerResponse, "event", controller.signal), false);
+  const destroyedDuringWrite = new BufferedResponse();
+  destroyedDuringWrite.destroyOnWrite = true;
+  assert.equal(await writeWatchChunk(destroyedDuringWrite as unknown as ServerResponse, "event", controller.signal), false);
+  assert.equal(destroyedDuringWrite.listenerCount("drain"), 0);
 });

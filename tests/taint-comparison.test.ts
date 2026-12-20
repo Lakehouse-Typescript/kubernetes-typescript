@@ -14,6 +14,7 @@ test("numeric taint comparisons use canonical signed 64-bit values and require t
   const tolerance = { key: "load", value: "10", operator: "Gt", effect: "NoExecute" };
   assert.equal(toleratesTaint(tolerance, taint), false);
   assert.equal(toleratesTaint(tolerance, taint, true), true);
+  assert.equal(toleratesTaint({ key: "load" }, { key: "load" }), true);
   assert.equal(toleratesTaint({ ...tolerance, operator: "Lt" }, taint, true), false);
   assert.equal(toleratesTaint(tolerance, { ...taint, value: "012" }, true), false);
 });

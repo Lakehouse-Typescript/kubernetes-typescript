@@ -130,6 +130,45 @@ test("CSI volume attribute changes progress from pending to applied", async () =
   } finally { await f.store.close(); }
 });
 
+test("CSI volume attribute reconciliation repairs a volume already reported by the claim", async () => {
+  const f = await fixture();
+  try {
+    const claim = await f.claim();
+    await f.store.update(f.claims, {
+      ...claim,
+      spec: { ...claim.spec, volumeAttributesClassName: "gold" },
+      status: { ...claim.status, currentVolumeAttributesClassName: "gold" },
+    });
+    await f.modify([]);
+    assert.equal((await f.volume()).spec?.volumeAttributesClassName, "gold");
+    assert.equal((await f.claim()).status?.currentVolumeAttributesClassName, "gold");
+    assert.equal((await f.claim()).status?.modifyVolumeStatus, undefined);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.store.close(); }
+});
+
+test("CSI volume attribute reconciliation reports malformed migrated PersistentVolumes", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), errors: unknown[] = [];
+  const claims = registry.getByPlural("persistentvolumeclaims")!;
+  const volumes = registry.getByPlural("persistentvolumes")!;
+  const manager = new CsiControllerManager(store, registry, { onError: (error) => errors.push(error) });
+  const internal = manager as unknown as {
+    reconcileVolumeAttributesClassChanges(claimResource: ResourceDefinition, volumeResource: ResourceDefinition,
+      claimItems: KubernetesObject[], volumeItems: KubernetesObject[], classes: KubernetesObject[], signal: AbortSignal): Promise<void>;
+  };
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name: "data", namespace: "test", uid: "claim" },
+    spec: { volumeName: "broken", volumeAttributesClassName: "gold" }, status: { phase: "Bound" } };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "broken" },
+    spec: { claimRef: { name: "data", namespace: "test", uid: "claim" },
+      azureDisk: { kind: "unmanaged", diskURI: "disk" } } };
+  try {
+    await internal.reconcileVolumeAttributesClassChanges(claims, volumes, [claim], [volume], [], new AbortController().signal);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]), /cannot be migrated to CSI/);
+  } finally { await store.close(); }
+});
+
 test("CSI volume attribute changes retry temporary failures and record terminal errors", async () => {
   const f = await fixture();
   const attributes: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttributesClass",

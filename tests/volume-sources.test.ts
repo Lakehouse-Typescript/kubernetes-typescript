@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
+import { validateLegacyVolumeSources } from "../src/api/legacy-volume-sources.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
 
 const registry = new ResourceRegistry();
@@ -63,4 +64,18 @@ test("Local, host, object and iSCSI volume fields follow their source rules", ()
   assert.doesNotThrow(() => inline({ iscsi: { targetPortal: "server", iqn: "iqn.2016-04.example.com:disk", lun: 1,
     chapAuthSession: true, secretRef: { name: "secret" } } }));
   assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/../disk" } }), volumes), invalid("spec.local.path"));
+});
+
+test("legacy volume sources validate required fields, names and endpoint forms", () => {
+  const causes: Array<{ field: string; reason: string }> = [];
+  validateLegacyVolumeSources({
+    glusterfs: { endpoints: [], path: "", endpointsNamespace: "invalid_name" },
+    quobyte: { registry: "bad", volume: "data", tenant: "x".repeat(65) },
+    storageos: { volumeName: "Bad Name", volumeNamespace: "Bad_Name", secretRef: {} },
+  }, "spec", causes, true);
+  const fields = causes.map((cause) => cause.field);
+  for (const field of ["spec.glusterfs.endpoints", "spec.glusterfs.path", "spec.glusterfs.endpointsNamespace",
+    "spec.quobyte.tenant", "spec.storageos.volumeName", "spec.storageos.volumeNamespace",
+    "spec.storageos.secretRef.name", "spec.storageos.secretRef.namespace"]) assert.ok(fields.includes(field), field);
+  assert.ok(causes.some((cause) => cause.field === "spec.quobyte.tenant" && cause.reason === "FieldValueRequired"));
 });

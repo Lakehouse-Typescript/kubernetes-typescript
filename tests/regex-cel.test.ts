@@ -22,4 +22,11 @@ test("regex matching handles nested expressions and expensive patterns", async (
   assert.equal(await parseAdmissionCondition('value.matches("^(a+)+$")')({ value: "a".repeat(100_000) + "!" }), false);
   assert.throws(() => compileRE2("(?=a)"));
   assert.deepEqual(findAllRE2("😀aé😃b", "."), ["😀", "a", "é", "😃", "b"]);
+  assert.throws(() => findAllRE2("a".repeat(4096), ""), /regular expression cost limit exceeded/);
+});
+
+test("RE2 compilation evicts old expressions after the cache limit", () => {
+  for (let index = 0; index < 257; index += 1) {
+    assert.equal(compileRE2(`^cache-${index}$`).test(`cache-${index}`), true);
+  }
 });

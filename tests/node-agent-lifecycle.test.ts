@@ -89,6 +89,24 @@ test("node pressure prioritizes memory and filesystem thresholds", { skip: proce
   assert.equal(pressure.evictionResource, "memory");
 });
 
+test("Pod memory allocation and a separate container filesystem contribute pressure signals", { skip: process.platform !== "linux" }, async () => {
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    evictionHard: { "memory.available": "100%", "imagefs.available": "100%" },
+    hugepageAwareEviction: false, enforcePodAllocatable: true,
+    podCgroups: { async podStats() { return { memory: { availableBytes: 0n, workingSetBytes: 1n } }; } },
+    cri: { async imageFsInfo() { return {
+      image_filesystems: [{ fs_id: { mountpoint: "/" } }],
+      container_filesystems: [{ fs_id: { mountpoint: tmpdir() } }],
+    }; } },
+  }) as unknown as { resourcePressure(): Promise<{
+    memory: { message: string }; containerFs?: { mountpoint: string }; disk: { status: string };
+  }> };
+  const pressure = await agent.resourcePressure();
+  assert.match(pressure.memory.message, /Allocatable Pod memory is below/);
+  assert.equal(pressure.containerFs?.mountpoint, tmpdir());
+  assert.ok(["True", "False"].includes(pressure.disk.status));
+});
+
 test("PID pressure reports available process capacity and yields to memory pressure", { skip: process.platform !== "linux" }, async () => {
   const thresholds: Record<string, string> = { "pid.available": "0%", "memory.available": "0%" };
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {

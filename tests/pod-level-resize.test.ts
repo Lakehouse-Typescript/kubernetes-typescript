@@ -8,7 +8,7 @@ import { podRequestsForScheduling } from "../src/scheduler/default-scheduler.js"
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { mergePodResizeFields, validatePodResize } from "../src/server/pod-update-validation.js";
 import type { KubernetesObject } from "../src/api/types.js";
-import { nodeDeclaredFeatureCauses, podLevelResizeFeature } from "../src/api/node-declared-features.js";
+import { nodeDeclaredFeatureCauses, podLevelResizeFeature, podLevelResizeNeedsNodeFeature } from "../src/api/node-declared-features.js";
 
 function pod(): KubernetesObject {
   return { apiVersion: "v1", kind: "Pod", metadata: { name: "p", namespace: "default" }, spec: {
@@ -222,6 +222,15 @@ test("declared features use valid sorted unique names", () => {
   assert.deepEqual(nodeDeclaredFeatureCauses(node), []);
   node.status = { declaredFeatures: ["Beta", "Alpha", "Alpha", "invalid-name"] };
   assert.equal(nodeDeclaredFeatureCauses(node).length, 3);
+});
+
+test("unchanged raw resources and empty sections do not request node resize support", () => {
+  const current = pod(), previous = pod();
+  current.spec!.nodeName = "worker";
+  previous.spec!.nodeName = "worker";
+  current.spec!.resources = { requests: { cpu: "not-a-quantity" }, limits: {} };
+  previous.spec!.resources = { requests: { cpu: "not-a-quantity" } };
+  assert.equal(podLevelResizeNeedsNodeFeature(current, previous), false);
 });
 
 test("bound Pod resource changes require the node's declared feature", async () => {

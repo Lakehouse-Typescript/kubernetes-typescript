@@ -11,6 +11,8 @@ test("emulated lifecycle validates versions and explicit future resources", () =
   const catalog = new ResourceRegistry().list();
   assert.equal(parseEmulationVersion(undefined), "1.37");
   assert.throws(() => parseEmulationVersion("1.35"), /emulation version/);
+  assert.throws(() => new RuntimeApiConfig(undefined, catalog, { runtimeConfigEmulationForwardCompatible: true }),
+    /requires an earlier emulation version/);
   const future = "resource.k8s.io/v1/devicetaintrules=true";
   assert.throws(() => new RuntimeApiConfig(future, catalog, { emulationVersion: "1.36" }), /introduced after/);
   assert.throws(() => new RuntimeApiConfig("storagemigration.k8s.io/v1=true", catalog, { emulationVersion: "1.36" }), /introduced after/);
@@ -61,6 +63,7 @@ test("emulated field schemas control validation and both OpenAPI versions", () =
   const v3 = served.openApiV3("", "v1") as { components: { schemas: Record<string, { properties: Record<string, unknown> }> } };
   assert.equal(v2.definitions["io.k8s.api.core.v1.PodSpec"]!.properties.evictionResponders, undefined);
   assert.equal(v3.components.schemas["io.k8s.api.core.v1.PodSpec"]!.properties.evictionResponders, undefined);
+  assert.equal(served.openApiV3("missing.example", "v1"), undefined);
 });
 
 test("explicit future APIs retain their paths and schemas during emulation", () => {

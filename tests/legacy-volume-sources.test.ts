@@ -48,4 +48,9 @@ test("Legacy volume warnings follow the upstream Pod and PersistentVolume paths"
   normalizeObject(volume("rbd", source), volumes, undefined, { warnings: volumeWarnings });
   assert.deepEqual(podWarnings, ["spec.volumes[0].rbd: deprecated in v1.28, non-functional in v1.31+"]);
   assert.deepEqual(volumeWarnings, ["spec.rbd: deprecated in v1.28, non-functional in v1.31+"]);
+  const storagePodWarnings: string[] = [], storageVolumeWarnings: string[] = [];
+  normalizeObject(pod("storageos", { volumeName: "data" }), pods, "ns", { warnings: storagePodWarnings });
+  normalizeObject(volume("storageos", { volumeName: "disk" }), volumes, undefined, { warnings: storageVolumeWarnings });
+  assert.deepEqual(storagePodWarnings, ["spec.volumes[0].storageOS: deprecated in v1.22, non-functional in v1.25+"]);
+  assert.deepEqual(storageVolumeWarnings, ["spec.storageOS: deprecated in v1.22, non-functional in v1.25+"]);
 });

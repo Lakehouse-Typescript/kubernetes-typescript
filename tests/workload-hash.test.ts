@@ -34,4 +34,5 @@ test("Pod template hashes match Kubernetes Go reference vectors", () => {
 test("controller hashes retain Go's JSON escaping in managed fields", () => {
   const template = { metadata: { managedFields: [{ fieldsV1: { "f:metadata": { "f:annotations": { "f:<>&": {} } } } }] } };
   assert.equal(controllerPodTemplateHash(template), "5655b9b89d");
+  assert.equal(canonicalJson(undefined), "null");
 });

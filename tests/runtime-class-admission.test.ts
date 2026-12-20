@@ -22,7 +22,7 @@ async function fixture(comparisonOperators = false) {
   await store.create(classes, runtimeClass);
   const pod = (spec: Record<string, unknown>): KubernetesObject => ({ apiVersion: "v1", kind: "Pod",
     metadata: { name: "pod", namespace: "ns" }, spec });
-  return { admission, pods, classes, runtimeClass, pod };
+  return { admission, pods, classes, runtimeClass, pod, store };
 }
 
 function hasField(field: string) {
@@ -44,6 +44,12 @@ test("RuntimeClass admission merges scheduling constraints and compares quantiti
     { key: "drain", operator: "Exists", effect: "NoExecute", tolerationSeconds: 30 },
   ]);
   await admission.validateWrite(pods, value, undefined, "create");
+  const mismatch = pod({ runtimeClassName: "sandbox", overhead: { cpu: "251m", memory: "1Gi" } });
+  await assert.rejects(admission.validateWrite(pods, mismatch, undefined, "create"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.match(error.details.causes?.[0]?.message ?? "", /must match the overhead specified by the RuntimeClass/);
+    return true;
+  });
   const equivalent = structuredClone(value);
   equivalent.spec!.overhead = { cpu: "0.250", memory: "1073741824" };
   await admission.validateWrite(pods, equivalent, value, "update");
@@ -52,6 +58,12 @@ test("RuntimeClass admission merges scheduling constraints and compares quantiti
   equivalent.spec!.runtimeClassName = "sandbox";
   equivalent.spec!.overhead = { cpu: "251m", memory: "1Gi" };
   await assert.rejects(admission.validateWrite(pods, equivalent, value, "update"), hasField("spec.overhead"));
+  const noPodTolerations = pod({ runtimeClassName: "sandbox" });
+  await admission.mutateForCreate(pods, noPodTolerations);
+  assert.deepEqual(noPodTolerations.spec?.tolerations, [
+    { operator: "Exists", effect: "NoSchedule" },
+    { key: "drain", operator: "Exists", effect: "NoExecute", tolerationSeconds: 30 },
+  ]);
 });
 
 test("RuntimeClass admission reports missing classes and conflicting Pod constraints", async () => {
@@ -93,4 +105,41 @@ test("RuntimeClass validates resource quantities, handlers and scheduling fields
     { key: "capacity", operator: "Gt", value: "10", effect: "NoSchedule" },
   ] } }, undefined, "create");
   await assert.rejects(admission.validateWrite(classes, { ...runtimeClass, handler: "other" }, runtimeClass, "update"), hasField("handler"));
+});
+
+test("RuntimeClass reports malformed overhead, selectors, tolerations and operators", async () => {
+  const { admission, classes, runtimeClass } = await fixture(true);
+  const malformed: KubernetesObject[] = [
+    { ...runtimeClass, overhead: [] },
+    { ...runtimeClass, scheduling: [] },
+    { ...runtimeClass, scheduling: { nodeSelector: [], tolerations: {} } },
+    { ...runtimeClass, scheduling: { tolerations: [
+      { operator: 5, key: 5, value: 5, effect: "Unsupported", tolerationSeconds: 1.5 },
+      { operator: "Unsupported", key: "taint", value: "true", effect: "NoSchedule" },
+    ] } },
+  ];
+  for (const current of malformed) {
+    await assert.rejects(admission.validateWrite(classes, current, undefined, "create"), (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.ok((error.details.causes?.length ?? 0) > 0);
+      return true;
+    });
+  }
+});
+
+test("Pod overhead requires a RuntimeClass that declares overhead", async () => {
+  const { admission, classes, pods, pod, store } = await fixture();
+  const current = await store.get(classes, undefined, "sandbox");
+  assert.ok(current);
+  await store.update(classes, { ...current, overhead: undefined }, current.metadata.resourceVersion);
+
+  await assert.rejects(admission.validateWrite(pods, pod({ runtimeClassName: "sandbox", overhead: { cpu: "1" },
+    nodeSelector: { runtime: "sandbox" }, tolerations: [
+      { operator: "Exists", effect: "NoSchedule" },
+      { key: "drain", operator: "Exists", effect: "NoExecute", tolerationSeconds: 30 },
+    ] }), undefined, "create"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.match(error.details.causes?.[0]?.message ?? "", /requires a RuntimeClass that defines overhead/);
+    return true;
+  });
 });

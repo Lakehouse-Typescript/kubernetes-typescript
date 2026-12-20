@@ -15,6 +15,11 @@ const secret = (name: string, password: string, namespace = "ns"): ImageCredenti
 const credentials = (...sources: ImageCredentialSource[]): (() => Promise<TrackedImageCredential[]>) =>
   async () => sources.map((source) => ({ auth: {}, source }));
 
+test("image credential hashes treat omitted authentication fields as empty", () => {
+  assert.equal(credentialHash({}), credentialHash({ username: "", password: "", auth: "", server_address: "",
+    identity_token: "", registry_token: "" }));
+});
+
 test("image pull records verify the repository and credential source across restarts", async () => {
   const directory = mkdtempSync(join(tmpdir(), "pull-records-"));
   try {

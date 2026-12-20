@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
+import type { ResourceDefinition } from "../src/api/resources.js";
 import { NamespaceController } from "../src/cluster/namespace-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import { ApiError } from "../src/api/errors.js";
@@ -115,15 +116,21 @@ test("namespace finalization waits for remote discovery and retries individual d
   const namespaces = registry.getByPlural("namespaces")!;
   const remote: NamespaceRemoteResource = { group: "example.com", version: "v1", plural: "widgets", verbs: ["list", "delete"] };
   const widget: KubernetesObject = { apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "one", namespace: "retiring" } };
-  let phase: "discovery-failed" | "delete-failed" | "ready" = "discovery-failed";
+  let phase: "discovery-failed" | "collection-failed" | "list-failed" | "delete-failed" | "ready" = "discovery-failed";
   let remaining = true, finalized = 0;
   const client: NamespaceResourceClient = {
     async discoverNamespacedResources() {
       if (phase === "discovery-failed") throw new Error("discovery unavailable");
       return { resources: [remote], discoveryErrors: [], parsingErrors: [] };
     },
-    async listNamespacedResource() { return remaining ? [widget] : []; },
-    async deleteNamespacedCollection() { return false; },
+    async listNamespacedResource() {
+      if (phase === "list-failed") throw new Error("remote list unavailable");
+      return remaining ? [widget] : [];
+    },
+    async deleteNamespacedCollection() {
+      if (phase === "collection-failed") throw new Error("collection deletion unavailable");
+      return false;
+    },
     async deleteNamespacedResource() {
       if (phase === "delete-failed") throw new Error("deletion unavailable");
       remaining = false;
@@ -143,6 +150,13 @@ test("namespace finalization waits for remote discovery and retries individual d
     await reconcile();
     assert.equal((await condition("NamespaceDeletionDiscoveryFailure"))?.status, "True");
     assert.equal(finalized, 0);
+    phase = "collection-failed";
+    await reconcile();
+    assert.equal((await condition("NamespaceDeletionContentFailure"))?.status, "True");
+    assert.match((await condition("NamespaceDeletionContentFailure"))?.message ?? "", /collection deletion unavailable/);
+    phase = "list-failed";
+    await reconcile();
+    assert.match((await condition("NamespaceDeletionContentFailure"))?.message ?? "", /remote list unavailable/);
     phase = "delete-failed";
     await reconcile();
     assert.equal((await condition("NamespaceDeletionContentFailure"))?.status, "True");
@@ -153,4 +167,90 @@ test("namespace finalization waits for remote discovery and retries individual d
     assert.equal(remaining, false);
     assert.equal(finalized, 1);
   } finally { await store.close(); }
+});
+
+test("namespace reconciliation handles missing registries, pod list failures, and deletion errors", async () => {
+  const emptyRegistry = new ResourceRegistry([]);
+  const emptyController = new NamespaceController(new MemoryObjectStore(), emptyRegistry, async () => {}, async () => {});
+  await emptyController.run(new AbortController().signal);
+
+  const registry = new ResourceRegistry();
+  const namespaces = registry.getByPlural("namespaces")!;
+  const pods = registry.getByPlural("pods")!;
+  const configMaps = registry.getByPlural("configmaps")!;
+  const store = new class extends MemoryObjectStore {
+    failPodLists = false;
+
+    override list(resource: ResourceDefinition, namespace?: string) {
+      if (this.failPodLists && resource.plural === "pods") throw new Error("pod list unavailable");
+      return super.list(resource, namespace);
+    }
+  }();
+  await store.create(namespaces, {
+    apiVersion: "v1", kind: "Namespace", metadata: { name: "retiring", uid: "namespace-uid", deletionTimestamp: new Date().toISOString() },
+    spec: { finalizers: ["kubernetes"] },
+  });
+  await store.create(pods, {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "retiring" },
+    spec: { containers: [{ name: "app", image: "example/app" }] },
+  });
+
+  const reconcile = (controller: NamespaceController) => (controller as unknown as {
+    reconcile(resource: ResourceDefinition, signal: AbortSignal): Promise<void>;
+  }).reconcile(namespaces, new AbortController().signal);
+  const controller = new NamespaceController(store, registry, async () => {}, async () => {});
+  store.failPodLists = true;
+  await reconcile(controller);
+  let current = await store.get(namespaces, undefined, "retiring");
+  assert.match(JSON.stringify(current?.status?.conditions), /failed to list pods/);
+  store.failPodLists = false;
+
+  await store.delete(pods, "retiring", "web");
+  await store.create(configMaps, {
+    apiVersion: "v1", kind: "ConfigMap", metadata: { name: "settings", namespace: "retiring" },
+  });
+  const deletionController = new NamespaceController(store, registry, async () => { throw "delete unavailable"; }, async () => {});
+  await reconcile(deletionController);
+  current = await store.get(namespaces, undefined, "retiring");
+  assert.match(JSON.stringify(current?.status?.conditions), /delete unavailable/);
+  assert.match(JSON.stringify(current?.status?.conditions), /configmaps has 1 resource instances/);
+  assert.match(JSON.stringify(current?.status?.conditions), /failed to delete configmaps retiring\/settings/);
+  assert.doesNotMatch(JSON.stringify(current?.status?.conditions), /configmaps\./);
+  await store.close();
+});
+
+test("namespace status updates retry conflicts and preserve transition timestamps", async () => {
+  const registry = new ResourceRegistry();
+  const namespaces = registry.getByPlural("namespaces")!;
+  const store = new class extends MemoryObjectStore {
+    conflictsRemaining = 1;
+
+    override async update(resource: ResourceDefinition, object: KubernetesObject, expectedResourceVersion?: string) {
+      if (resource.plural === "namespaces" && this.conflictsRemaining > 0) {
+        this.conflictsRemaining -= 1;
+        throw new ApiError("Conflict", "concurrent namespace update");
+      }
+      return super.update(resource, object, expectedResourceVersion);
+    }
+  }();
+  await store.create(namespaces, {
+    apiVersion: "v1", kind: "Namespace", metadata: { name: "retiring", uid: "namespace-uid", deletionTimestamp: new Date().toISOString() },
+    spec: { finalizers: ["kubernetes"] },
+  });
+  const controller = new NamespaceController(store, registry, async () => {}, async () => {});
+  const reconcile = () => (controller as unknown as {
+    reconcile(resource: ResourceDefinition, signal: AbortSignal): Promise<void>;
+  }).reconcile(namespaces, new AbortController().signal);
+  await reconcile();
+  const first = await store.get(namespaces, undefined, "retiring");
+  const firstConditions = first?.status?.conditions as Array<{ type: string; status: string; lastTransitionTime: string }>;
+  const transitionTime = firstConditions.find((condition) => condition.type === "NamespaceDeletionDiscoveryFailure")?.lastTransitionTime;
+  assert.equal(store.conflictsRemaining, 0);
+  assert.ok(transitionTime);
+
+  await reconcile();
+  const second = await store.get(namespaces, undefined, "retiring");
+  const secondConditions = second?.status?.conditions as Array<{ type: string; status: string; lastTransitionTime: string }>;
+  assert.equal(secondConditions.find((condition) => condition.type === "NamespaceDeletionDiscoveryFailure")?.lastTransitionTime, transitionTime);
+  await store.close();
 });

@@ -75,10 +75,13 @@ test("scheduler configuration preserves normalized plugin and leader election se
   assert.deepEqual(profile.resourceScoring?.resources, [{ name: "cpu", weight: 1 }, { name: "memory", weight: 2 }]);
   assert.equal(profile.volumeBindingTimeoutSeconds, 30);
   assert.equal(profile.defaultConstraints?.[0]?.minDomains, 2);
+  assert.equal(parseSchedulerComponentConfiguration(configuration({ percentageOfNodesToScore: 45 })).profiles[0]?.percentageOfNodesToScore, 45);
 });
 
 test("scheduler configuration validates profile, timing and file inputs", async () => {
   const cases: Array<[string, RegExp]> = [
+    [JSON.stringify({ apiVersion: "wrong/v1", kind: "KubeSchedulerConfiguration" }), /must be a kubescheduler/],
+    [JSON.stringify({ apiVersion: "kubescheduler.config.k8s.io/v1", kind: "Wrong" }), /must be a kubescheduler/],
     [configuration({}, { podInitialBackoffSeconds: 11 }), /must be at least/],
     [configuration({}, { percentageOfNodesToScore: 101 }), /percentageOfNodesToScore/],
     [configuration({ schedulerName: "Bad Name" }), /unique DNS subdomain/],

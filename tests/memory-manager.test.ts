@@ -82,6 +82,8 @@ test("static memory allocation reuses init memory and restores NUMA assignments"
     await fs.writeFile(statePath, JSON.stringify(envelope));
     await assert.rejects(create(), /checkpoint or topology differs/);
     await assert.rejects(MemoryManager.create({ policy: "None" }, 0n, dir, {}, topology), /policy differs/);
+    await fs.rm(statePath);
+    assert.equal(await MemoryManager.create({ policy: "None" }, 0n, dir, {}, topology), undefined);
   } finally {
     Object.assign(fs, { readFile: originalRead, readdir: originalList });
     syncBuiltinESMExports();

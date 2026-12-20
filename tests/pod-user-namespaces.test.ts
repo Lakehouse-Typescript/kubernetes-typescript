@@ -79,13 +79,14 @@ test("user namespace validation follows host settings and existing allocations",
 
 test("disabled user namespace and proc mount fields preserve existing workloads", () => {
   const pod = (): KubernetesObject => ({ apiVersion: "v1", kind: "Pod", metadata: { name: "pod", namespace: "ns" },
-    spec: { hostUsers: false, containers: [{ name: "app", securityContext: { procMount: "Unmasked" } }],
+    spec: { hostUsers: false, containers: [{ name: "app", securityContext: { procMount: "Unmasked" } }, { name: "no-context" }],
       initContainers: [{ name: "init", securityContext: { procMount: "Default" } }] } });
   const created = pod();
   dropDisabledUserNamespaces(created);
   dropDisabledProcMount(created);
   assert.equal(created.spec?.hostUsers, undefined);
   assert.equal((created.spec?.containers as Array<{ securityContext: { procMount: string } }>)[0]?.securityContext.procMount, "Default");
+  assert.equal((created.spec?.containers as Array<{ name: string }>)[1]?.name, "no-context");
   const previous = pod(), updated = pod();
   dropDisabledUserNamespaces(updated, previous);
   dropDisabledProcMount(updated, previous);

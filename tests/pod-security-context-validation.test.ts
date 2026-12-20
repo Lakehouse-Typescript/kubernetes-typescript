@@ -23,6 +23,8 @@ test("security contexts validate IDs and profile fields at their original paths"
   assert.deepEqual(podSecurityContextCauses({ securityContext: { runAsUser: 0, supplementalGroups: [0, 2147483647],
     seccompProfile: { type: "Localhost", localhostProfile: "profiles/default.json" },
     appArmorProfile: { type: "Localhost", localhostProfile: "profile-name" } } }, "spec"), []);
+  assert.deepEqual(podSecurityContextCauses({ securityContext: { seccompProfile: {}, appArmorProfile: { type: "" } } }, "spec")
+    .map((cause) => cause.field), ["spec.securityContext.seccompProfile.type", "spec.securityContext.appArmorProfile.type"]);
 });
 
 test("security context policies and Windows options follow the declared OS", () => {

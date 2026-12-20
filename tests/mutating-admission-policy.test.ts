@@ -12,6 +12,11 @@ test("a false match condition takes precedence over evaluation errors", async ()
   };
   assert.equal(await policyMatchConditions(conditions, evaluate), false);
   await assert.rejects(policyMatchConditions(conditions.slice(0, 1), evaluate), /error: unavailable/);
+  await assert.rejects(policyMatchConditions([null, { name: "missing-expression" }], () => true),
+    /match condition requires an expression/);
+  await assert.rejects(policyMatchConditions([{ name: "non-boolean", expression: "value" }], () => "true"),
+    /non-boolean: match condition must return a boolean/);
+  await assert.rejects(policyMatchConditions([{ expression: "raw-error" }], () => { throw "raw failure"; }), /raw failure/);
 });
 
 test("mutation CEL supports typed constructors and JSON pointer escaping", async () => {
@@ -145,6 +150,71 @@ test("reinvocation observes later mutations and apply configurations merge list 
       { name: "setup", image: "setup:v1" }, { name: "proxy", image: "proxy:v1" },
     ]);
   } finally { await server.close(); }
+});
+
+test("mutating admission policies rerun when a webhook changes an update", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const native = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = native.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const base = "http://127.0.0.1:" + address.port;
+  const headers = { authorization: "Bearer admin-token", "content-type": "application/json" };
+  const post = async (path: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const response = await fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  const webhookClient = (server as unknown as { webhookClient: {
+    postReview(target: unknown, review: Record<string, unknown>): Promise<unknown>;
+  } }).webhookClient;
+  let webhookCalls = 0;
+  webhookClient.postReview = async (_target, review) => {
+    webhookCalls += 1;
+    const request = review.request as { uid: string };
+    return { apiVersion: review.apiVersion, kind: "AdmissionReview", response: { uid: request.uid, allowed: true,
+      patchType: "JSONPatch", patch: Buffer.from(JSON.stringify([
+        { op: "replace", path: "/data/source", value: "webhook" },
+      ])).toString("base64") } };
+  };
+  try {
+    const created = await post("/api/v1/namespaces/default/configmaps", {
+      apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app" }, data: { source: "original" },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const group = "/apis/admissionregistration.k8s.io/v1";
+    const policy = await post(group + "/mutatingadmissionpolicies", {
+      apiVersion: "admissionregistration.k8s.io/v1", kind: "MutatingAdmissionPolicy", metadata: { name: "derive.example.com" },
+      spec: { reinvocationPolicy: "IfNeeded", matchConstraints: { resourceRules: [
+        { apiGroups: [""], apiVersions: ["v1"], operations: ["UPDATE"], resources: ["configmaps"] },
+      ] }, mutations: [{ patchType: "JSONPatch", jsonPatch: {
+        expression: '[JSONPatch{op:"add",path:"/data/derived",value:object.data.source}]',
+      } }] },
+    });
+    assert.equal(policy.status, 201, JSON.stringify(policy.body));
+    const binding = await post(group + "/mutatingadmissionpolicybindings", {
+      apiVersion: "admissionregistration.k8s.io/v1", kind: "MutatingAdmissionPolicyBinding", metadata: { name: "derive.example.com" },
+      spec: { policyName: "derive.example.com" },
+    });
+    assert.equal(binding.status, 201, JSON.stringify(binding.body));
+    const webhook = await post(group + "/mutatingwebhookconfigurations", {
+      apiVersion: "admissionregistration.k8s.io/v1", kind: "MutatingWebhookConfiguration", metadata: { name: "change.example.com" },
+      webhooks: [{ name: "change.example.com", clientConfig: { url: "https://example.test/review" },
+        admissionReviewVersions: ["v1"], sideEffects: "None", rules: [{ apiGroups: [""], apiVersions: ["v1"],
+          operations: ["UPDATE"], resources: ["configmaps"] }] }],
+    });
+    assert.equal(webhook.status, 201, JSON.stringify(webhook.body));
+
+    const metadata = created.body.metadata as { resourceVersion: string };
+    const updated = await fetch(base + "/api/v1/namespaces/default/configmaps/app", { method: "PUT", headers,
+      body: JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app", namespace: "default",
+        resourceVersion: metadata.resourceVersion }, data: { source: "original" } }) });
+    const result = await updated.json() as { data: Record<string, string> };
+    assert.equal(updated.status, 200, JSON.stringify(result));
+    assert.deepEqual(result.data, { source: "webhook", derived: "webhook" });
+    assert.equal(webhookCalls, 1);
+  } finally {
+    await server.close();
+  }
 });
 
 test("policy variables evaluate lazily and share computed values", async () => {

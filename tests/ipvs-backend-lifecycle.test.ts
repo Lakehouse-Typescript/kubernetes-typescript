@@ -70,3 +70,51 @@ test("IPVS reconciles owned services, drains active TCP destinations and release
     assert.equal(operations.at(-1), "stop");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("IPVS backend validates options, parses interface addresses, and rejects foreign dummy links", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ipvs-interface-"));
+  try {
+    assert.throws(() => new LinuxIpvsServiceProxyBackend({ scheduler: "ROUNDROBIN" }), /Invalid IPVS scheduler/);
+    assert.throws(() => new LinuxIpvsServiceProxyBackend({ nodePortAddresses: ["not-a-cidr"] }), /Invalid NodePort CIDR/);
+
+    const addressBinary = join(directory, "address.cjs");
+    const addressOutput = [
+      { ifname: "eth0", addr_info: [
+        { local: "10.0.0.1", scope: "global" }, { scope: "host" }, { local: "invalid", scope: "host" },
+      ] },
+      { ifname: 4, addr_info: [{ local: "192.0.2.1", scope: "global" }] },
+      { ifname: "eth1", ifalias: "external", linkinfo: { info_kind: "veth" },
+        addr_info: [{ local: "2001:db8::1", scope: "global" }] },
+    ];
+    await writeFile(addressBinary,
+      `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(addressOutput))});\n`, { mode: 0o755 });
+    const addressBackend = new LinuxIpvsServiceProxyBackend({ ipBinary: addressBinary });
+    const addressReader = addressBackend as unknown as {
+      interfaces(signal: AbortSignal): Promise<Array<{
+        device: string;
+        address: string;
+        family: 4 | 6;
+        scope: string | undefined;
+        kind: string | undefined;
+        alias: string | undefined;
+      }>>;
+    };
+    assert.deepEqual(await addressReader.interfaces(new AbortController().signal), [
+      { device: "eth0", address: "10.0.0.1", family: 4, scope: "global", kind: undefined, alias: undefined },
+      { device: "eth1", address: "2001:db8::1", family: 6, scope: "global", kind: "veth", alias: "external" },
+    ]);
+
+    for (const link of [
+      { info_kind: "bridge", ifalias: "kubernetes-typescript-ipvs" },
+      { info_kind: "dummy", ifalias: "owned-by-someone-else" },
+    ]) {
+      const linkBinary = join(directory, `link-${link.info_kind}.cjs`);
+      const linkOutput = [{ ifname: "kts-ipvs0", linkinfo: { info_kind: link.info_kind }, ifalias: link.ifalias }];
+      await writeFile(linkBinary,
+        `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(linkOutput))});\n`, { mode: 0o755 });
+      const linkBackend = new LinuxIpvsServiceProxyBackend({ ipBinary: linkBinary });
+      const linkInitializer = linkBackend as unknown as { initialize(signal: AbortSignal): Promise<void> };
+      await assert.rejects(linkInitializer.initialize(new AbortController().signal), /dummy interface name is already in use/);
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

@@ -28,6 +28,7 @@ test("Kubernetes string and set extensions match upstream CEL", async () => {
 test("string operations and sets work with dynamic request data", async () => {
   assert.equal(await parseAdmissionCondition('object.name.substring(1, 3)')({ object: { name: "a😀éz" } }), "😀é");
   assert.equal(await parseAdmissionCondition('sets.equivalent(object.a, object.b)')({ object: { a: [1n, 2n], b: [2n, 1n, 1n] } }), true);
+  assert.equal(await parseAdmissionCondition('sets.contains(object.a, object.b)')({ object: { a: [1n], b: ["1"] } }), false);
   await assert.rejects(async () => parseAdmissionCondition('object.text.replace("", object.replacement)')({
     object: { text: "a".repeat(2000), replacement: "x".repeat(3000) },
   }));

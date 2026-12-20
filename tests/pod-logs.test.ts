@@ -98,6 +98,132 @@ test("a non-following tail stays within its record limit while the file grows", 
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test("node log requests validate Pod identity, container status and log paths", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-runtime-log-validation-"));
+  const current: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", name: "web", namespace: "default" },
+    spec: { nodeName: "worker", containers: [] }, status: "malformed" };
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker", podLogsDirectory: directory,
+    api: { async get() { return current; } },
+    cri: { async listContainers() { return { containers: [] }; } },
+  }) as unknown as {
+    containerLogs(namespace: string, name: string, uid: string | undefined, container: string, query: URLSearchParams,
+      signal: AbortSignal): Promise<AsyncGenerator<Buffer>>;
+  };
+  const signal = new AbortController().signal;
+  const logs = (uid?: string, query = "") => runtime.containerLogs("default", "web", uid, "app", new URLSearchParams(query), signal);
+  try {
+    await assert.rejects(runtime.containerLogs("bad/name", "web", undefined, "app", new URLSearchParams(), signal), /invalid Pod log path/);
+    await assert.rejects(logs(), /container app not found/);
+
+    current.spec = { nodeName: "worker", containers: [{ name: "app" }] };
+    await assert.rejects(logs(), /waiting to start - no logs yet/);
+    current.status = { containerStatuses: [{ name: "app", restartCount: "invalid", state: "malformed" }] };
+    await assert.rejects(logs(), /waiting to start - no logs yet/);
+    await assert.rejects(logs("other-uid"), /not assigned to this node/);
+
+    current.metadata.uid = "bad/uid";
+    current.status = { containerStatuses: [{ name: "app", state: { running: {} } }] };
+    await assert.rejects(logs(), /Pod identity is invalid/);
+
+    current.metadata.uid = "uid";
+    await assert.rejects(logs(), /unable to read container log app/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("following node logs caches running state and retries a temporary CRI failure", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-runtime-log-follow-"));
+  const logDirectory = join(directory, "default_web_uid", "app");
+  await mkdir(logDirectory, { recursive: true });
+  await writeFile(join(logDirectory, "0.log"), "2026-01-01T00:00:00Z stdout F line\n");
+  const times = [2_000, 2_000, 2_250, 3_000, 3_000];
+  context.mock.method(Date, "now", () => times.shift() ?? 3_000);
+  let calls = 0;
+  const current: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", name: "web", namespace: "default" },
+    spec: { nodeName: "worker", containers: [{ name: "app" }] },
+    status: { containerStatuses: [{ name: "app", restartCount: 0, state: { running: {} } }] } };
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker", podLogsDirectory: directory,
+    api: { async get() { return current; } },
+    cri: { async listContainers() {
+      calls++;
+      if (calls === 1) throw new Error("runtime is restarting");
+      return { containers: [] };
+    } },
+  }) as unknown as {
+    containerLogs(namespace: string, name: string, uid: string | undefined, container: string, query: URLSearchParams,
+      signal: AbortSignal): Promise<AsyncGenerator<Buffer>>;
+  };
+  const signal = new AbortController().signal;
+  try {
+    const source = await runtime.containerLogs("default", "web", "uid", "app", new URLSearchParams("follow=true"), signal);
+    assert.equal((await collect(source)).toString(), "line\n");
+    assert.equal(calls, 2);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("following node logs propagate a CRI error after cancellation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-runtime-log-cancel-"));
+  const logDirectory = join(directory, "default_web_uid", "app");
+  await mkdir(logDirectory, { recursive: true });
+  await writeFile(join(logDirectory, "0.log"), "2026-01-01T00:00:00Z stdout F line\n");
+  const current: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", name: "web", namespace: "default" },
+    spec: { nodeName: "worker", containers: [{ name: "app" }] },
+    status: { containerStatuses: [{ name: "app", state: { running: {} } }] } };
+  const controller = new AbortController();
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker", podLogsDirectory: directory,
+    api: { async get() { return current; } },
+    cri: { async listContainers() { controller.abort(); throw new Error("request cancelled"); } },
+  }) as unknown as {
+    containerLogs(namespace: string, name: string, uid: string | undefined, container: string, query: URLSearchParams,
+      signal: AbortSignal): Promise<AsyncGenerator<Buffer>>;
+  };
+  try {
+    const source = await runtime.containerLogs("default", "web", "uid", "app", new URLSearchParams("follow=true"), controller.signal);
+    assert.equal((await source.next()).value?.toString(), "line\n");
+    await assert.rejects(source.next(), /request cancelled/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Pod log cleanup handles missing paths and retries failed rotations", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-log-maintenance-"));
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const missing = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLogsDirectory: join(directory, "missing"), activePods: new Map(),
+  }) as unknown as {
+    cleanupOrphanedPodLogs(active: string[]): Promise<void>;
+  };
+  const invalidDirectory = join(directory, "file");
+  await writeFile(invalidDirectory, "data");
+  const invalid = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podLogsDirectory: invalidDirectory, activePods: new Map(),
+  }) as unknown as { cleanupOrphanedPodLogs(active: string[]): Promise<void> };
+  const uid = randomUUID();
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid } };
+  const logDirectory = join(directory, `default_web_${uid}`, "app");
+  await mkdir(logDirectory, { recursive: true });
+  const path = join(logDirectory, "0.log");
+  await writeFile(path, "old");
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker", podLogsDirectory: directory, activePods: new Map([[uid, pod]]),
+    cri: { async listContainers() { return { containers: [
+      { labels: {}, metadata: null, id: "invalid" },
+      { labels: { "io.kubernetes.pod.uid": uid }, metadata: { name: "app", attempt: 0 }, id: "container" },
+    ] }; }, async reopenContainerLog() { throw new Error("reopen failed"); } },
+  }) as unknown as { cleanupOrphanedPodLogs(active: string[]): Promise<void>; rotatePodContainerLogs(size: number, files: number): Promise<void> };
+
+  try {
+    await missing.cleanupOrphanedPodLogs([]);
+    await assert.rejects(invalid.cleanupOrphanedPodLogs([]), { code: "ENOTDIR" });
+    await runtime.rotatePodContainerLogs(1, 3);
+    assert.equal(await readFile(path, "utf8"), "old");
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]?.[0]), /Container log rotation will retry for default\/web\/app/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("tails start at complete CRI records when the final record is still being written", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pod-partial-tail-"));
   const path = join(directory, "0.log"), signal = new AbortController().signal;

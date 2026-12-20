@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import { NodeAgent } from "../src/node/node-agent.js";
-import type { KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiError, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
 
 test("a failed Pod cleanup leaves the watch running and is retried during resync", async (t) => {
   t.mock.method(console, "error", () => undefined);
@@ -65,4 +65,35 @@ test("a failed Pod cleanup leaves the watch running and is retried during resync
   assert.equal(stops, 2);
   assert.equal(logCleanups, 2);
   assert.equal(pending.size, 0);
+});
+
+test("Pod watch relists after resource expiry and continues after event errors", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const controller = new AbortController();
+  const versions: Array<string | undefined> = ["rv1", undefined, "rv3"];
+  const event: KubernetesWatchEvent = { type: "ADDED", object: {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid: "pod-uid" },
+  } };
+  let relists = 0, watches = 0;
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node-1",
+    async resyncAssignedPods() { relists++; return versions.shift(); },
+    handlePodEvent() { throw new Error("synthetic event failure"); },
+    api: {
+      async *watch() {
+        watches++;
+        if (watches === 1) throw new KubernetesApiError(410, "Expired", "resource version expired");
+        yield event;
+        controller.abort();
+      },
+    },
+  }) as unknown as { runPodWatch(signal: AbortSignal): Promise<void> };
+
+  await agent.runPodWatch(controller.signal);
+  assert.equal(relists, 3);
+  assert.equal(watches, 2);
+  assert.equal(errors.length, 2);
+  assert.equal(errors[0]?.[0], "Pod watch failed; reconnecting");
+  assert.equal(errors[1]?.[0], "Pod event reconciliation failed; the watch will continue");
 });

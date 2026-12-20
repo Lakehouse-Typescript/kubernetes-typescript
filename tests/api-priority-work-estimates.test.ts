@@ -22,8 +22,8 @@ function fixture(sizeBasedListCostEstimate: boolean) {
   const level: KubernetesObject = { apiVersion: "flowcontrol.apiserver.k8s.io/v1", kind: "PriorityLevelConfiguration",
     metadata: { name: "limited" }, spec: { type: "Limited", limited: { limitResponse: { type: "Reject" } } } };
   const attributes: AuthorizationAttributes = { verb: "list", group: "", resource: "pods", namespace: "ns" };
-  const estimate = (query = "", changes: Partial<AuthorizationAttributes> = {}) =>
-    internal.estimateWork({ nominalSeats: 100 }, level, { ...attributes, ...changes }, new URL("http://localhost/api/v1/namespaces/ns/pods" + query));
+  const estimate = (query = "", changes: Partial<AuthorizationAttributes> = {}, path = "/api/v1/namespaces/ns/pods") =>
+    internal.estimateWork({ nominalSeats: 100 }, level, { ...attributes, ...changes }, new URL("http://localhost" + path + query));
   return { store, apf, estimate };
 }
 
@@ -35,6 +35,8 @@ test("size-based list estimates account for cache, storage, selectors and missin
   const average = context.mock.method(f.store, "estimatedAverageObjectSize", async () => 12_000);
   try {
     assert.deepEqual(await f.estimate(), seats(10));
+    assert.deepEqual(await f.estimate("", {}, "/pods"), seats(10));
+    assert.deepEqual(await f.estimate("", { group: "apps", resource: "deployments" }, "/apis/apps/v1/deployments"), seats(10));
     assert.deepEqual(await f.estimate("?limit=20&resourceVersion=10&resourceVersionMatch=Exact"), seats(3));
     assert.deepEqual(await f.estimate("?limit=20&resourceVersion=10&resourceVersionMatch=Exact&labelSelector=app%3Dweb"), seats(45));
     assert.deepEqual(await f.estimate("?limit=20&continue=token&fieldSelector=metadata.name%3Dweb"), seats(45));
@@ -64,6 +66,13 @@ test("legacy list estimates and mutation watch costs follow their separate limit
     assert.deepEqual(await f.estimate("?limit=999999999999999999999"), seats(8));
     count.mock.mockImplementation(async () => { throw new Error("store unavailable"); });
     assert.deepEqual(await f.estimate(), seats(10));
+    assert.deepEqual(await f.estimate("", { resource: undefined, verb: "create" }), seats(1));
+
+    const exactNameWatches = Array.from({ length: 10 }, () => f.apf.registerWatch("", "pods", undefined, "web", undefined));
+    assert.deepEqual(await f.estimate("", { verb: "update", namespace: undefined, name: "web" }), {
+      initialSeats: 1, finalSeats: 1, additionalLatencyMs: 5,
+    });
+    for (const release of exactNameWatches) release();
 
     const unregister = Array.from({ length: 110 }, (_, index) => f.apf.registerWatch("", "pods", index < 90 ? undefined : "ns", undefined, undefined));
     assert.deepEqual(await f.estimate("", { verb: "create" }), { initialSeats: 1, finalSeats: 10, additionalLatencyMs: 5.5 });

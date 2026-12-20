@@ -40,6 +40,14 @@ test("HPA v1 round-trip annotations preserve all metric types and behavior", () 
   const metrics = expected.spec!.metrics as unknown[];
   metrics.push(metrics.shift());
   assert.deepEqual(restored, expected);
+  const cpuOnly: KubernetesObject = { apiVersion: "autoscaling/v1", kind: "HorizontalPodAutoscaler",
+    metadata: { name: "legacy", namespace: "default" },
+    spec: { scaleTargetRef: { apiVersion: "apps/v1", kind: "Deployment", name: "web" }, maxReplicas: 5 },
+    status: { currentCPUUtilizationPercentage: 42 } };
+  const restoredCpuOnly = hpaToV2(cpuOnly);
+  assert.deepEqual(restoredCpuOnly.status?.currentMetrics, [{ type: "Resource", resource: {
+    name: "cpu", current: { averageUtilization: 42 },
+  } }]);
 });
 
 test("v1 autoscalers are visible to the v2 controller and legacy objects relocate", async () => {

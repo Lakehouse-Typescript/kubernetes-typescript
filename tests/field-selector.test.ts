@@ -27,3 +27,17 @@ test("event selectors match involved objects and source component", () => {
   assert.equal(matchesFields(event, parseFieldSelector("involvedObject.uid=")), true);
   assert.equal(matchesFields(event, parseFieldSelector("reason=Failed")), false);
 });
+
+test("custom resource field selectors allow namespace metadata and reject unknown operators", () => {
+  const registry = new ResourceRegistry();
+  const [widget] = registry.registerCustomResourceDefinition({ apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+    metadata: { name: "widgets.example.com" }, spec: { group: "example.com", scope: "Namespaced",
+      names: { plural: "widgets", kind: "Widget" }, versions: [{ name: "v1", served: true, storage: true,
+        schema: { openAPIV3Schema: { type: "object" } } }] } });
+  assert.ok(widget);
+  assert.deepEqual(parseFieldSelector("metadata.namespace=team", widget), [
+    { key: "metadata.namespace", operator: "equals", values: ["team"] },
+  ]);
+  const object: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "worker" } };
+  assert.equal(matchesFields(object, [{ key: "metadata.name", operator: "unsupported", values: ["worker"] } as never]), false);
+});

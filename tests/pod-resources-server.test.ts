@@ -41,7 +41,11 @@ test("PodResources serves current and legacy resource views over gRPC", async ()
     driver_name: "example.com", pool_name: "pool", device_name: "gpu", cdi_devices: [{ name: "example.com/gpu=1" }],
   }] }] } as unknown as DRANodePluginManager;
   const options = { listActivePods: true, getEnabled: true, dynamicResources: true };
-  const server = new PodResourcesServer(directory, () => [active, finished], cpu, memories, devices, dra, options);
+  let failPodList = false;
+  const server = new PodResourcesServer(directory, () => {
+    if (failPodList) throw new Error("pod list failed");
+    return [active, finished];
+  }, cpu, memories, devices, dra, options);
   const clients: Client[] = [];
   try {
     await server.start(stop.signal);
@@ -77,6 +81,14 @@ test("PodResources serves current and legacy resource views over gRPC", async ()
     await assert.rejects(call(current, "get", { pod_name: "active", pod_namespace: "ns" }), /disabled/);
     options.getEnabled = true;
     await assert.rejects(call(current, "get", { pod_name: "missing", pod_namespace: "ns" }), /not found/);
+    failPodList = true;
+    await assert.rejects(call(current, "list"), /pod list failed/);
+    failPodList = false;
+    const limiter = server as unknown as { tokens: number; lastRefill: number };
+    limiter.tokens = 0;
+    limiter.lastRefill = performance.now() + 1_000_000;
+    await assert.rejects(call(current, "list"), (error) =>
+      error instanceof Error && "code" in error && error.code === grpc.status.RESOURCE_EXHAUSTED);
   } finally {
     for (const client of clients) client.close();
     stop.abort();

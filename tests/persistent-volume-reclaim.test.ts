@@ -66,6 +66,9 @@ test("hostPath reclamation stays within the local test directory", async () => {
     await writeFile(join(data, "marker"), "kept");
     await symlink(data, link);
     await assert.rejects(reclaimHostPath(link), /regular path/);
+    const parentLink = join(directory, "parent-link");
+    await symlink(process.cwd(), parentLink);
+    await assert.rejects(reclaimHostPath(join(parentLink, "package.json")), /beneath \/tmp/);
     await assert.rejects(reclaimHostPath("relative-path"), /beneath \/tmp/);
     assert.equal(await readFile(join(data, "marker"), "utf8"), "kept");
     await reclaimHostPath(data);

@@ -15,6 +15,19 @@ import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
 import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
+import { ephemeralClaimIsForPod, ephemeralClaimName, podVolumeClaimName } from "../src/storage/ephemeral-volume.js";
+
+test("ephemeral claim names follow Pod and volume identity", () => {
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "app", namespace: "ns", uid: "pod-uid" } };
+  assert.equal(ephemeralClaimName(pod, "scratch"), "app-scratch");
+  assert.equal(ephemeralClaimName({ ...pod, metadata: { ...pod.metadata, name: "" } }, "scratch"), undefined);
+  assert.equal(podVolumeClaimName(pod, { name: "scratch", ephemeral: {} }), "app-scratch");
+  assert.equal(podVolumeClaimName(pod, { name: "data", persistentVolumeClaim: { claimName: "existing" } }), "existing");
+  assert.equal(podVolumeClaimName(pod, { name: "plain" }), undefined);
+  assert.equal(ephemeralClaimIsForPod({ apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
+    namespace: "ns", ownerReferences: [{ controller: true, uid: "pod-uid" }],
+  } }, pod), true);
+});
 
 test("ephemeral volume templates validate claim fields in Pod and Deployment specs", () => {
   const registry = new ResourceRegistry();

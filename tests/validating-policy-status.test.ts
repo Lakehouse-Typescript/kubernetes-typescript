@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { ValidatingPolicyStatusController } from "../src/cluster/validating-policy-status-controller.js";
@@ -16,6 +17,17 @@ test("policy variables retain CEL integer types", async () => {
   ] }, { object: { spec: { replicas: 3 } } }, evaluatePolicyExpression);
   assert.equal(await evaluate("variables.odd && variables.replicas > 1"), true);
   assert.deepEqual(policyResultToJson({ replicas: 3n, nested: [1n] }), { replicas: 3, nested: [1] });
+});
+
+test("policy variable cycles surface a clear error", async () => {
+  const evaluate = policyExpressionEvaluator({ variables: [
+    { name: "first", expression: "variables.second" },
+    { name: "second", expression: "variables.first" },
+  ] }, {}, (expression, context) => {
+    const variables = context.variables as Record<string, unknown>;
+    return expression === "variables.first" ? variables.first : variables.second;
+  });
+  await assert.rejects(evaluate("variables.first"), /cyclic variable reference: first/);
 });
 
 test("policy type checking uses resource schemas and ordered variables", () => {
@@ -50,9 +62,12 @@ test("custom resource policy warnings use Kubernetes type diagnostics", () => {
         schema: { openAPIV3Schema: { type: "object", properties: { spec: { type: "object", properties: { replicas: { type: "integer" } } } } } } }] } });
   const warnings = validatingPolicyTypeWarnings({ apiVersion: "admissionregistration.k8s.io/v1", kind: "ValidatingAdmissionPolicy",
     metadata: { name: "example" }, spec: { matchConstraints: { resourceRules: [{ apiGroups: ["example.com"], apiVersions: ["v1"], resources: ["crontabs"] }] },
-      validations: [{ expression: "object.spec.replicas > '1'" }, { expression: "object.spec.maxRetries < 10" }] } }, registry);
+      paramKind: { apiVersion: "example.com/v1", kind: "CronTab" },
+      validations: [{ expression: "object.spec.replicas > '1'" }, { expression: "object.spec.maxRetries < 10" },
+        { expression: "params.spec.replicas > '1'" }] } }, registry);
   assert.match(warnings[0]?.warning ?? "", /found no matching overload for '_>_' applied to '\(int, string\)'/);
   assert.match(warnings[1]?.warning ?? "", /undefined field 'maxRetries'/);
+  assert.match(warnings[2]?.warning ?? "", /found no matching overload for '_>_' applied to '\(int, string\)'/);
 });
 
 test("status controller observes policy generations and preserves status conditions", async () => {
@@ -86,6 +101,32 @@ test("status controller observes policy generations and preserves status conditi
     await store.update(resource, updated, first.metadata.resourceVersion);
     const second = await waitForGeneration(2);
     assert.deepEqual(second.status?.typeChecking, {});
+  } finally {
+    abort.abort();
+    await running;
+  }
+});
+
+test("status controller tolerates concurrent conflicts and deletions", async (context) => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("validatingadmissionpolicies", "admissionregistration.k8s.io");
+  assert.ok(resource);
+  const policy = (name: string) => ({ apiVersion: resource.apiVersion, kind: resource.kind, metadata: { name, generation: 1 },
+    spec: { matchConstraints: { resourceRules: [{ apiGroups: [""], apiVersions: ["v1"], resources: ["configmaps"] }] } } });
+  await store.create(resource, policy("conflict"));
+  await store.create(resource, policy("deleted"));
+  let attempts = 0;
+  context.mock.method(store, "update", async (...args: Parameters<typeof store.update>) => {
+    attempts += 1;
+    const name = args[1].metadata.name;
+    throw new ApiError(name === "conflict" ? "Conflict" : "NotFound", "policy changed concurrently");
+  });
+  const abort = new AbortController();
+  const running = new ValidatingPolicyStatusController(store, registry).run(abort.signal);
+  try {
+    for (let attempt = 0; attempt < 100 && attempts < 2; attempt += 1) await delay(5);
+    assert.equal(attempts, 2);
   } finally {
     abort.abort();
     await running;

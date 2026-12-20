@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
-import { gitRepoVolumeWarnings } from "../src/api/git-repo-volume.js";
+import { gitRepoVolumeWarnings, validateGitRepoVolumeSource } from "../src/api/git-repo-volume.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
@@ -27,6 +27,16 @@ test("GitRepo volume validation and warnings follow the v1.37 contract", () => {
   assert.deepEqual(warnings, ["spec.volumes[0].gitRepo: deprecated in v1.11, and disabled by default in v1.33+"]);
   assert.deepEqual(gitRepoVolumeWarnings({ volumes: [{ name: "data", gitRepo: {} }] }, "spec.template.spec"),
     ["spec.template.spec.volumes[0].gitRepo: deprecated in v1.11, and disabled by default in v1.33+"]);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  assert.ok(platform);
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const causes: Array<{ field?: string }> = [];
+    validateGitRepoVolumeSource({ repository: "example", directory: "folder\\..\\repo" }, "spec.volume.gitRepo", causes);
+    assert.deepEqual(causes.map((cause) => cause.field), ["spec.volume.gitRepo.directory"]);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
 });
 
 test("The node reports the disabled GitRepo volume driver", async () => {

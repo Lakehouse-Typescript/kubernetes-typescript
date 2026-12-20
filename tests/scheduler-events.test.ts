@@ -43,6 +43,16 @@ test("scheduler reports failed and successful placement to both Event APIs", { t
   } finally { stop.abort(); await running; }
 });
 
+test("event conversion supplies eventTime and clones an existing Events-v1 object", () => {
+  const legacy = { apiVersion: "v1", kind: "Event", metadata: { name: "legacy" }, message: "scheduled" };
+  assert.equal(eventToEventsV1(legacy).eventTime, null);
+  const modern = { apiVersion: "events.k8s.io/v1", kind: "Event", metadata: { name: "modern" }, regarding: { name: "pod" } };
+  const cloned = eventToEventsV1(modern);
+  assert.deepEqual(cloned, modern);
+  assert.notEqual(cloned, modern);
+  assert.notEqual(cloned.metadata, modern.metadata);
+});
+
 test("repeated scheduler events form a series and recover after expiration", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const events = registry.getByPlural("events", "", "v1")!;

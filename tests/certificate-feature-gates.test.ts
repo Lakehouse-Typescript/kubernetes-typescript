@@ -50,6 +50,13 @@ test("disabled projections are dropped from new workloads and preserved when alr
   delete oldSources[1]!.podCertificate;
   dropDisabledCertificateProjections(partial, previousPartial, { clusterTrustBundle: false, podCertificate: false });
   assert.deepEqual(sources(partial), [oldSources[0], {}, oldSources[2]]);
+  const noVolumes: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "no-volumes" }, spec: { containers: [] } };
+  dropDisabledCertificateProjections(noVolumes, undefined, { clusterTrustBundle: false, podCertificate: false });
+  assert.deepEqual(noVolumes.spec?.volumes, undefined);
+  const ordinaryVolume: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "ordinary-volume" },
+    spec: { containers: [], volumes: [{ name: "config", configMap: { name: "settings" } }] } };
+  dropDisabledCertificateProjections(ordinaryVolume, undefined, { clusterTrustBundle: false, podCertificate: false });
+  assert.deepEqual(ordinaryVolume.spec?.volumes, [{ name: "config", configMap: { name: "settings" } }]);
 });
 
 test("nodes use the configured certificate projection gates", async () => {

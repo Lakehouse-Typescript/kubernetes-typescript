@@ -16,3 +16,14 @@ test("version information supports build metadata and an unversioned source tree
   assert.throws(() => buildVersionInfo({ KUBERNETES_GIT_TREE_STATE: "invalid" }), /TREE_STATE/);
   assert.throws(() => buildVersionInfo({ KUBERNETES_BUILD_DATE: "invalid" }), /BUILD_DATE/);
 });
+
+test("version information preserves an unrecognized host architecture", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "arch");
+  assert.ok(descriptor);
+  try {
+    Object.defineProperty(process, "arch", { ...descriptor, value: "mips64" });
+    assert.equal(buildVersionInfo({}).platform, process.platform + "/mips64");
+  } finally {
+    Object.defineProperty(process, "arch", descriptor);
+  }
+});

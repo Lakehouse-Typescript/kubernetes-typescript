@@ -96,3 +96,29 @@ test("shared watch loop backs off when a subscription fails before its first eve
 
   assert.equal(watchCalls, 2);
 });
+
+test("shared watch loop survives a failing error callback", async (context) => {
+  const store = new MemoryObjectStore();
+  const resource = new ResourceRegistry().getByPlural("configmaps");
+  assert.ok(resource);
+  const originalWatch = store.watch.bind(store);
+  const failedEvents: AsyncIterable<StoreChange> = {
+    [Symbol.asyncIterator]() {
+      return { async next(): Promise<IteratorResult<StoreChange>> { throw new Error("watch disconnected"); } };
+    },
+  };
+  store.watch = async (options) => ({ ...await originalWatch(options), events: failedEvents });
+  const controller = new AbortController();
+  const logged: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });
+
+  await runWatchLoop(store, { resource, includeInitialState: true }, controller.signal, {
+    onInitial: () => undefined,
+    onChange: () => undefined,
+    onError: () => { controller.abort(); throw new Error("error reporter failed"); },
+  });
+
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0]?.[0], "watch loop error handler failed");
+  assert.match(String(logged[0]?.[1]), /error reporter failed/);
+});

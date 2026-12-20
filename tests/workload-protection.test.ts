@@ -33,11 +33,13 @@ test("group deletion waits for active pods and composite children", async () => 
     assert.equal(root.status, 201, JSON.stringify(rootObject));
     assert.ok(rootObject.metadata.finalizers?.includes(compositePodGroupProtectionFinalizer));
     const group = await post(api + "podgroups", { apiVersion: "scheduling.k8s.io/v1alpha3", kind: "PodGroup",
-      metadata: { name: "leaf" }, spec: { parentCompositePodGroupName: "root", workloadRef: { workloadName: "w", templateName: "leaf" },
+      metadata: { name: "leaf", finalizers: ["example.io/retain"] }, spec: { parentCompositePodGroupName: "root",
+        workloadRef: { workloadName: "w", templateName: "leaf" },
         schedulingPolicy: { basic: {} } } });
     const groupObject = await group.json() as KubernetesObject;
     assert.equal(group.status, 201, JSON.stringify(groupObject));
     assert.ok(groupObject.metadata.finalizers?.includes(podGroupProtectionFinalizer));
+    assert.ok(groupObject.metadata.finalizers?.includes("example.io/retain"));
     const pod = await post("/api/v1/namespaces/default/pods", { apiVersion: "v1", kind: "Pod", metadata: { name: "worker" },
       spec: { schedulingGroup: { podGroupName: "leaf" }, containers: [{ name: "worker", image: "worker" }] } });
     assert.equal(pod.status, 201, await pod.text());
@@ -50,6 +52,13 @@ test("group deletion waits for active pods and composite children", async () => 
     assert.ok((await server.store.get(composites, "default", "root"))?.metadata.deletionTimestamp);
     const current = (await server.store.get(pods, "default", "worker"))!;
     await server.store.update(pods, { ...current, status: { phase: "Succeeded" } }, current.metadata.resourceVersion);
+    await waitUntil(async () => {
+      const remaining = (await server.store.get(groups, "default", "leaf"))?.metadata.finalizers ?? [];
+      return remaining.length === 1 && remaining[0] === "example.io/retain";
+    });
+    const retained = (await server.store.get(groups, "default", "leaf"))!;
+    await server.updateObjectFromGarbageCollector(groups, { ...retained,
+      metadata: { ...retained.metadata, finalizers: [] } });
     await waitUntil(async () => await server.store.get(groups, "default", "leaf") === undefined &&
       await server.store.get(composites, "default", "root") === undefined);
   } finally { controller.abort(); await running; await server.close(); await server.store.close?.(); }

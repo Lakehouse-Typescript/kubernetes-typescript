@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { request as httpRequest } from "node:http";
 import { PassThrough } from "node:stream";
 import type { Duplex } from "node:stream";
@@ -50,6 +50,66 @@ test("node streaming target validates node data and selects a usable address and
   server.nodeStreamPort = 7443;
   const overridden = await server.nodeStreamTarget("worker-a", ["portForward", "default", "pod"], "");
   assert.equal(overridden.port, "7443");
+});
+
+test("HEAD Pod log requests release their seat and close the upstream without streaming", async () => {
+  const upstream = new PassThrough();
+  let released = 0, ended = 0;
+  let responseCode = 0;
+  let responseHeaders: Record<string, string> | undefined;
+  const response = {
+    destroyed: false,
+    writeHead(code: number, headers: Record<string, string>) { responseCode = code; responseHeaders = headers; },
+    end() { ended++; },
+  } as unknown as ServerResponse;
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    async openPodLogStream() { return upstream; },
+  }) as unknown as {
+    handlePodLogs(response: ServerResponse, url: URL, route: object, method: string, releaseRequestSeat: () => void): Promise<void>;
+  };
+
+  await server.handlePodLogs(response, new URL("http://kubernetes.default/api/v1/namespaces/default/pods/web/log"), {}, "HEAD", () => released++);
+  assert.equal(released, 1);
+  assert.equal(responseCode, 200);
+  assert.deepEqual(responseHeaders, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" });
+  assert.equal(ended, 1);
+  assert.equal(upstream.destroyed, true);
+});
+
+test("Pod log streaming stops quietly after disconnects and preserves pre-header errors", async () => {
+  const createServer = (upstream: PassThrough) => Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    async openPodLogStream() { return upstream; },
+  }) as unknown as {
+    handlePodLogs(response: ServerResponse, url: URL, route: object, method: string, releaseRequestSeat: () => void): Promise<void>;
+  };
+  const url = new URL("http://kubernetes.default/api/v1/namespaces/default/pods/web/log");
+  const disconnectedUpstream = new PassThrough();
+  const disconnected = {
+    destroyed: false,
+    headersSent: false,
+    writeHead() { this.destroyed = true; throw new Error("client disconnected"); },
+    destroy() { this.destroyed = true; },
+  } as unknown as ServerResponse;
+  await createServer(disconnectedUpstream).handlePodLogs(disconnected, url, {}, "GET", () => {});
+
+  const destroyCalls: unknown[] = [];
+  const committed = {
+    destroyed: false,
+    headersSent: false,
+    writeHead() { this.headersSent = true; },
+    destroy(error?: Error) { destroyCalls.push(error); },
+  } as unknown as ServerResponse;
+  await createServer(new PassThrough()).handlePodLogs(committed, url, {}, "GET", () => {});
+  assert.equal(destroyCalls.length, 1);
+
+  const headerFailure = new Error("response headers failed");
+  const uncommitted = {
+    destroyed: false,
+    headersSent: false,
+    writeHead() { throw headerFailure; },
+    destroy() {},
+  } as unknown as ServerResponse;
+  await assert.rejects(createServer(new PassThrough()).handlePodLogs(uncommitted, url, {}, "GET", () => {}), headerFailure);
 });
 
 test("API streaming upgrades return shutdown and malformed-URL errors cleanly", async () => {
@@ -260,4 +320,35 @@ test("Pod streaming validates route and Pod state before selecting a container",
 
   await assert.rejects(invoke({ ...route, subresource: "portforward" }), /stop after target selection/);
   assert.deepEqual(selectedTarget, ["portForward", "default", "web", "pod-uid"]);
+});
+
+test("Pod connect admission rejects invalid routes, methods, and dry-run requests", async () => {
+  const server = Object.create(KubeApiServer.prototype) as unknown as {
+    admitPodConnect(request: { method?: string }, url: URL, route: unknown, user: unknown): Promise<URL>;
+    admitProxyConnect(request: { method?: string }, route: unknown, user: unknown): Promise<unknown>;
+    openPodLogStream(url: URL, route: unknown, client: Duplex): Promise<unknown>;
+  };
+  const user = { username: "admin", groups: ["system:masters"], extra: {} };
+  const route = { resource: { group: "", plural: "pods", kind: "Pod" }, namespace: "default", name: "web", subresource: "exec" };
+  const request = { method: "GET" };
+
+  await assert.rejects(server.admitPodConnect(request, new URL("http://kubernetes.default"), {}, user), /streaming endpoint not found/);
+  await assert.rejects(server.admitPodConnect(request, new URL("http://kubernetes.default"), {
+    ...route, resource: { group: "apps", plural: "pods", kind: "Pod" },
+  }, user), /streaming endpoint not found/);
+  await assert.rejects(server.admitPodConnect(request, new URL("http://kubernetes.default"), {
+    ...route, subresource: "proxy",
+  }, user), /streaming endpoint not found/);
+  await assert.rejects(server.admitPodConnect(request, new URL("http://kubernetes.default"), { ...route, name: undefined }, user),
+    /namespaced Pod path/);
+  await assert.rejects(server.admitPodConnect({ method: "PUT" }, new URL("http://kubernetes.default"), route, user),
+    /Pod streaming accepts GET and POST/);
+  await assert.rejects(server.admitPodConnect(request, new URL("http://kubernetes.default?dryRun=All"), route, user),
+    /dryRun is not supported/);
+
+  await assert.rejects(server.admitProxyConnect(request, {
+    resource: { group: "apps", plural: "deployments", kind: "Deployment" }, subresource: "proxy",
+  }, user), /proxy subresource not found/);
+  await assert.rejects(server.openPodLogStream(new URL("http://kubernetes.default"), {}, new PassThrough()),
+    /Pod logs require a namespaced Pod path/);
 });

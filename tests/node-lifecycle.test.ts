@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { addDefaultTolerations, nodeNotReady, nodeUnreachable } from "../src/cluster/default-tolerations.js";
@@ -36,6 +37,12 @@ test("default tolerations preserve explicit and wildcard choices", () => {
   p.spec!.tolerations = [{ operator: "Exists" }];
   addDefaultTolerations(pods, p);
   assert.equal((p.spec!.tolerations as unknown[]).length, 1);
+  const missingSpec: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "bare" } };
+  addDefaultTolerations(pods, missingSpec);
+  assert.deepEqual(missingSpec.spec?.tolerations, [
+    { key: nodeNotReady, operator: "Exists", effect: "NoExecute", tolerationSeconds: 300 },
+    { key: nodeUnreachable, operator: "Exists", effect: "NoExecute", tolerationSeconds: 300 },
+  ]);
 });
 
 test("heartbeat and Lease changes keep nodes healthy and stale nodes become unreachable", async () => {
@@ -83,6 +90,28 @@ test("a cluster-wide disruption removes automatic eviction taints and recovery r
   await controller.reconcile();
   assert.equal(taints(await store.get(nodes, undefined, "b"), "NoExecute").length, 0);
   assert.equal(taints(await store.get(nodes, undefined, "b"), "NoSchedule").length, 1);
+});
+
+test("node lifecycle reconciliation retries conflicts while applying scheduling taints", async () => {
+  const store = new MemoryObjectStore();
+  const update = store.update.bind(store);
+  let conflictOnce = true;
+  store.update = async (resource, object, resourceVersion) => {
+    if (resource === nodes && conflictOnce) {
+      conflictOnce = false;
+      throw new ApiError("Conflict", "the node changed during reconciliation");
+    }
+    return update(resource, object, resourceVersion);
+  };
+  const controller = new NodeLifecycleController(store, registry, { now: () => 100_000 });
+  try {
+    await store.create(nodes, { ...node("worker", "True", "a"), spec: { unschedulable: true } });
+    await controller.reconcile();
+    assert.equal(conflictOnce, false);
+    await controller.reconcile();
+    assert.ok(taints(await store.get(nodes, undefined, "worker"), "NoSchedule")
+      .some((taint) => (taint as { key: string }).key === "node.kubernetes.io/unschedulable"));
+  } finally { await store.close(); }
 });
 
 test("zone disruption pauses eviction in small zones and rate limits normal zones", async () => {

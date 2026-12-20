@@ -47,6 +47,20 @@ test("CSI topology requirements validate selected nodes and deduplicate immediat
   } finally { await store.close(); }
 });
 
+test("CSI snapshot restore reports missing snapshot APIs", async () => {
+  const store = new MemoryObjectStore();
+  const manager = new CsiControllerManager(store, new ResourceRegistry([])) as unknown as {
+    resolveSnapshotVolumeSource(claim: KubernetesObject, source: { namespace: string; name: string }, driver: string): Promise<unknown>;
+  };
+  try {
+    await assert.rejects(manager.resolveSnapshotVolumeSource({ apiVersion: "v1", kind: "PersistentVolumeClaim",
+      metadata: { name: "restore", namespace: "ns" }, spec: {} }, { namespace: "ns", name: "daily" }, "example.csi.test"),
+    /VolumeSnapshot and VolumeSnapshotContent APIs must be registered/);
+  } finally {
+    await store.close();
+  }
+});
+
 test("CSI restores snapshots with selected topology and cleans up invalid allocations", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore(), driver = "example.csi.test";
   const snapshotGroup = "snapshot.storage.k8s.io";
@@ -137,6 +151,49 @@ test("CSI restores snapshots with selected topology and cleans up invalid alloca
     { namespace: "ns", name: "snap" }, driver), /smaller than the snapshot/);
     await assert.rejects(internal.resolveSnapshotVolumeSource({ ...claim("block", true),
       spec: { ...claim("block", true).spec, volumeMode: "Block" } }, { namespace: "ns", name: "snap" }, driver), /volumeMode/);
+    const resolveSnapshot = (name: string, namespace = "ns") => internal.resolveSnapshotVolumeSource(
+      claim("copy", true), { namespace, name }, driver,
+    );
+    assert.equal(await resolveSnapshot("missing"), undefined);
+    await assert.rejects(resolveSnapshot("missing", "other"), /cross-namespace VolumeSnapshot/);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "deleting", namespace: "ns", uid: "deleting-uid", deletionTimestamp: new Date().toISOString() },
+      status: { readyToUse: true, boundVolumeSnapshotContentName: "deleting-content" } });
+    await assert.rejects(resolveSnapshot("deleting"), /is being deleted/);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "pending", namespace: "ns", uid: "pending-uid" }, status: { readyToUse: false } });
+    assert.equal(await resolveSnapshot("pending"), undefined);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "unbound", namespace: "ns", uid: "unbound-uid" }, status: { readyToUse: true } });
+    assert.equal(await resolveSnapshot("unbound"), undefined);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "lost", namespace: "ns", uid: "lost-uid" },
+      status: { readyToUse: true, boundVolumeSnapshotContentName: "missing-content" } });
+    assert.equal(await resolveSnapshot("lost"), undefined);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "content-pending", namespace: "ns", uid: "content-pending-uid" },
+      status: { readyToUse: true, boundVolumeSnapshotContentName: "content-pending" } });
+    await store.create(contents, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshotContent",
+      metadata: { name: "content-pending" }, spec: { driver, volumeSnapshotRef: {
+        name: "content-pending", namespace: "ns", uid: "content-pending-uid",
+      } }, status: { readyToUse: false } });
+    assert.equal(await resolveSnapshot("content-pending"), undefined);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "handle-pending", namespace: "ns", uid: "handle-pending-uid" },
+      status: { readyToUse: true, boundVolumeSnapshotContentName: "handle-pending" } });
+    await store.create(contents, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshotContent",
+      metadata: { name: "handle-pending" }, spec: { driver, volumeSnapshotRef: {
+        name: "handle-pending", namespace: "ns", uid: "handle-pending-uid",
+      } }, status: { readyToUse: true } });
+    assert.equal(await resolveSnapshot("handle-pending"), undefined);
+    await store.create(snapshots, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "wrong-reference", namespace: "ns", uid: "wrong-reference-uid" },
+      status: { readyToUse: true, boundVolumeSnapshotContentName: "wrong-reference" } });
+    await store.create(contents, { apiVersion: snapshotGroup + "/v1", kind: "VolumeSnapshotContent",
+      metadata: { name: "wrong-reference" }, spec: { driver, volumeSnapshotRef: {
+        name: "other", namespace: "ns", uid: "wrong-reference-uid",
+      } }, status: { readyToUse: true, snapshotHandle: "wrong-reference-handle" } });
+    await assert.rejects(resolveSnapshot("wrong-reference"), /is not bound to VolumeSnapshot/);
     await store.update(contents, { ...content, spec: { ...content.spec, driver: "other.csi.test" } });
     await assert.rejects(internal.resolveSnapshotVolumeSource(claim("copy", true), { namespace: "ns", name: "snap" }, driver), /CSI driver/);
     invalidTopology = true;

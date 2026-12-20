@@ -62,6 +62,56 @@ test("NFS mounts honor options, reuse mounts and unmount only their own paths", 
   }
 });
 
+test("NFS mount failures roll back partial mounts and cleanup respects path boundaries", {
+  skip: process.platform !== "linux",
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nfs-rollback-"));
+  const target = join(directory, "volumes", "with space");
+  const calls: Array<{ command: string; args: string[] }> = [];
+  let reportMounted = false;
+  const mounter = new NfsVolumeMounter({
+    mountInfo: async () => reportMounted
+      ? `1 0 0:1 / ${target.replace(/ /g, "\\040")} rw - nfs4 server:/export rw\n` +
+        `2 0 0:1 / ${join(directory, "volumes-extra")} rw - nfs server:/export rw\n` +
+        `3 0 0:1 / ${join(directory, "volumes", "foreign")} rw - tmpfs none rw\n` +
+        "malformed mount entry"
+      : "malformed mount entry",
+    run: async (command, args) => {
+      calls.push({ command, args });
+      if (command === "mount") {
+        reportMounted = true;
+        throw new Error("mount reported failure after attaching the filesystem");
+      }
+      if (command === "umount") reportMounted = false;
+    },
+  });
+  try {
+    await assert.rejects(mounter.mount({ server: "storage", path: "/export" }, target, [], false), /after attaching/);
+    assert.deepEqual(calls, [
+      { command: "mount", args: ["-t", "nfs", "--", "storage:/export", target] },
+      { command: "umount", args: [target] },
+    ]);
+    assert.deepEqual(await mounter.mountedTargetsWithin(join(directory, "volumes")), []);
+    await assert.rejects(mounter.mount({ server: "bad host", path: "/export" }, target, [], false), /requires a server/);
+    await assert.rejects(mounter.mount({ server: "2001:db8::zz", path: "/export" }, target, [], false), /requires a server/);
+    await assert.rejects(mounter.mount({ server: "storage", path: "/export" }, "relative", [], false), /requires a server/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("NFS operations reject native mounts on non-Linux platforms", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...descriptor, value: "darwin" });
+  try {
+    const mounter = new NfsVolumeMounter({ mountInfo: async () => "", run: async () => {} });
+    await assert.rejects(mounter.mount({ server: "storage", path: "/export" }, "/mnt/data", [], false), /require Linux/);
+    assert.deepEqual(await mounter.mountedTargetsWithin("/mnt"), []);
+  } finally {
+    Object.defineProperty(process, "platform", descriptor);
+  }
+});
+
 test("Pod volumes resolve inline NFS and bound NFS claims", { skip: process.platform !== "linux" }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "nfs-pod-"));
   const { calls, mounter } = fakeMounts();

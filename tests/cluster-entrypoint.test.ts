@@ -75,6 +75,52 @@ test("cluster entrypoint starts and shuts down with an in-memory store", { timeo
   }
 });
 
+test("cluster entrypoint starts elected controllers with configured lease identity", { timeout: 90_000 }, async () => {
+  const port = await availablePort();
+  const process = start({ KUBERNETES_STORAGE_BACKEND: "memory", KUBERNETES_API_BIND: "127.0.0.1",
+    KUBERNETES_API_PORT: String(port), KUBERNETES_API_TOKEN: "local-test-token",
+    KUBERNETES_SCHEDULER_SECURE_PORT: "0", KUBERNETES_CONTROLLER_MANAGER_SECURE_PORT: "0",
+    KUBERNETES_LEADER_ELECTION: "true", KUBERNETES_LEADER_ELECTION_NAMESPACE: "election-tests",
+    KUBERNETES_LEADER_ELECTION_IDENTITY: "entrypoint-test", KUBERNETES_LEADER_ELECTION_LEASE_DURATION_SECONDS: "5",
+    KUBERNETES_LEADER_ELECTION_RENEW_DEADLINE_SECONDS: "3", KUBERNETES_LEADER_ELECTION_RETRY_PERIOD_SECONDS: "1",
+    KUBERNETES_STORAGE_VERSION_MIGRATOR: "false", KUBERNETES_SNAPSHOT_COMMON_CONTROLLER: "false",
+    KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS: "0", KUBERNETES_SHUTDOWN_WATCH_TERMINATION_GRACE_PERIOD_MS: "0" });
+  try {
+    const deadline = Date.now() + 60_000;
+    while (!process.output().includes("API server listening")) {
+      assert.equal(process.child.exitCode, null, process.output());
+      if (Date.now() > deadline) assert.fail("cluster did not start: " + process.output());
+      await delay(50);
+    }
+    const response = await fetch(`http://127.0.0.1:${port}/version`, { headers: { authorization: "Bearer local-test-token" } });
+    assert.equal(response.status, 200, await response.clone().text());
+  } finally {
+    process.child.kill("SIGTERM");
+    const force = setTimeout(() => process.child.kill("SIGKILL"), 8000);
+    try { assert.equal(await process.exit, 0, process.output()); } finally { clearTimeout(force); }
+  }
+});
+
+test("cluster entrypoint closes the API server when a component port is unavailable", { timeout: 90_000 }, async () => {
+  const apiPort = await availablePort();
+  const occupied = createServer();
+  await new Promise<void>((resolve, reject) => occupied.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const address = occupied.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const process = start({ KUBERNETES_STORAGE_BACKEND: "memory", KUBERNETES_API_BIND: "127.0.0.1",
+    KUBERNETES_API_PORT: String(apiPort), KUBERNETES_API_TOKEN: "local-test-token",
+    KUBERNETES_SCHEDULER_SECURE_PORT: String(address.port), KUBERNETES_CONTROLLER_MANAGER_SECURE_PORT: "0",
+    KUBERNETES_LEADER_ELECTION: "false" });
+  const force = setTimeout(() => process.child.kill("SIGKILL"), 30_000);
+  try {
+    assert.equal(await process.exit, 1, process.output());
+    assert.match(process.output(), /EADDRINUSE|address already in use/);
+  } finally {
+    clearTimeout(force);
+    await new Promise<void>((resolve, reject) => occupied.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test("cluster entrypoint reports invalid configuration", { timeout: 90_000 }, async () => {
   for (const [environment, message] of [
     [{ KUBERNETES_API_PORT: "invalid" }, /KUBERNETES_API_PORT must be/],

@@ -77,6 +77,70 @@ test("snapshot failure removes temporary files", async () => {
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("snapshot preflight validates TLS, timeout, member and revision settings", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "k8s-snapshot-"));
+  const path = join(dir, "snapshot.db");
+  const restore = { path, dataDirectory: join(dir, "restored"), name: "member", peerUrl: "http://127.0.0.1:2380",
+    revisionBump: "100" };
+  try {
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "http://127.0.0.1:2379", path, certificate: Buffer.from("cert") }),
+      /certificate and private key must be supplied together/);
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "http://127.0.0.1:2379", path,
+      certificate: Buffer.from("cert"), privateKey: Buffer.from("key") }), /TLS options require an HTTPS/);
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "http://127.0.0.1:2379", path, timeoutMs: 0 }),
+      /timeout must be a positive integer/);
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "http://127.0.0.1:2379", path, signal: AbortSignal.abort() }),
+      { name: "AbortError" });
+
+    await assert.rejects(restoreEtcdSnapshot({ ...restore, name: "bad/member" }), /invalid etcd member name/);
+    await assert.rejects(restoreEtcdSnapshot({ ...restore, peerUrl: "http://user@127.0.0.1:2380" }), /invalid etcd peer URL/);
+    for (const revisionBump of ["0", "01", "9223372036854775808"]) {
+      await assert.rejects(restoreEtcdSnapshot({ ...restore, revisionBump }), /revision bump must be a positive int64/);
+    }
+    await assert.rejects(restoreEtcdSnapshot({ ...restore, path: "" }), /snapshot and new data directory are required/);
+    await assert.rejects(restoreEtcdSnapshot({ ...restore, signal: AbortSignal.abort() }), { name: "AbortError" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("snapshot restore verifies the database and passes default cluster settings to etcdutl", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "k8s-snapshot-"));
+  const path = join(dir, "snapshot.db"), dataDirectory = join(dir, "restored");
+  const etcdutl = join(dir, "etcdutl"), argumentsPath = join(dir, "restore-arguments");
+  const peerUrl = "http://127.0.0.1:2380";
+  try {
+    const data = Buffer.alloc(512, 42);
+    const hash = createHash("sha256").update(data).digest();
+    await writeFile(path, Buffer.concat([data, hash]));
+    await writeFile(etcdutl, `#!/bin/sh\nif [ "$2" = "status" ]; then\n  printf '%s\\n' '{"revision":10}'\nelse\n  printf '%s\\n' "$@" > '${argumentsPath}'\nfi\n`, { mode: 0o700 });
+    const result = await restoreEtcdSnapshot({ path, dataDirectory, name: "member", peerUrl, revisionBump: "20", etcdutl });
+    assert.deepEqual(result, { bytes: data.length + hash.length, sha256: hash.toString("hex") });
+    const args = (await readFile(argumentsPath, "utf8")).trim().split("\n");
+    assert.deepEqual(args.slice(0, 7), ["snapshot", "restore", path, `--data-dir=${dataDirectory}`, "--name=member",
+      `--initial-advertise-peer-urls=${peerUrl}`, `--initial-cluster=member=${peerUrl}`]);
+    assert.match(args[7] ?? "", /^--initial-cluster-token=[0-9a-f-]{36}$/);
+    assert.deepEqual(args.slice(8), ["--bump-revision=20", "--mark-compacted"]);
+    assert.equal((await stat(dataDirectory)).isDirectory(), true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("snapshot restore reports invalid status output and etcdutl restore failures", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "k8s-snapshot-"));
+  const path = join(dir, "snapshot.db"), dataDirectory = join(dir, "restored"), etcdutl = join(dir, "etcdutl");
+  const options = { path, dataDirectory, name: "member", peerUrl: "http://127.0.0.1:2380", revisionBump: "1", etcdutl };
+  const writeTool = (revision: string, failRestore: boolean) => writeFile(etcdutl,
+    `#!/bin/sh\nif [ "$2" = "status" ]; then\n  printf '%s\\n' '${revision}'\nelse\n  printf '%s\\n' 'restore failed' >&2\n  ${failRestore ? "exit 2" : "exit 0"}\nfi\n`, { mode: 0o700 });
+  try {
+    const data = Buffer.alloc(512, 42);
+    await writeFile(path, Buffer.concat([data, createHash("sha256").update(data).digest()]));
+    await writeTool("{\"version\":\"3.0\"}", false);
+    await assert.rejects(restoreEtcdSnapshot(options), /snapshot revision and bump exceed/);
+    await assert.rejects(stat(dataDirectory), { code: "ENOENT" });
+    await writeTool("{\"revision\":10}", true);
+    await assert.rejects(restoreEtcdSnapshot(options), /etcdutl restore failed \(2\): restore failed/);
+    assert.equal((await stat(dataDirectory)).isDirectory(), true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 const binary = process.env.KUBERNETES_TEST_ETCD_BINARY;
 const etcdutl = process.env.KUBERNETES_TEST_ETCDUTL_BINARY;
 test("etcd snapshot restores Kubernetes objects into a fresh member", { skip: !binary || !etcdutl, timeout: 60_000 }, async () => {

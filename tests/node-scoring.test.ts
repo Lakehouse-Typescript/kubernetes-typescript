@@ -38,6 +38,8 @@ test("node image inventory sorts, deduplicates names, and honors the limit", () 
   assert.deepEqual(imagesForNodeStatus(images, 1), [{ names: ["app:latest", "app@sha256:abc"], sizeBytes: 100 }]);
   assert.equal(imagesForNodeStatus(images, -1).length, 2);
   assert.deepEqual(imagesForNodeStatus(images, 0), []);
+  assert.deepEqual(imagesForNodeStatus([{ id: "", repo_tags: [], repo_digests: [], size: "1" }], 1), []);
+  assert.throws(() => imagesForNodeStatus([], -2), /maximum node status images/);
 });
 
 test("feasible node limits use the upstream minimum and adaptive percentage", () => {

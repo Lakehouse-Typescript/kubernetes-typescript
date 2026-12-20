@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
+import type { ResourceDefinition } from "../src/api/resources.js";
+import type { KubernetesObject } from "../src/api/types.js";
+import { parseCustomResourceCondition } from "../src/server/admission-cel.js";
+import { validateCustomResourceCEL, validateCustomResourceCELSchema } from "../src/server/custom-resource-cel.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
 function definition(): Record<string, unknown> {
@@ -27,6 +32,50 @@ function definition(): Record<string, unknown> {
 function range(min: number, max: number, entries: Array<{ name: string; value: number }>): Record<string, unknown> {
   return { apiVersion: "example.com/v1", kind: "Range", metadata: { name: "sample", namespace: "default" }, spec: { min, max, entries } };
 }
+
+test("custom resource CEL cache evicts older compiled rules", () => {
+  for (let index = 0; index <= 512; index++) {
+    assert.equal(typeof parseCustomResourceCondition(`self >= ${index}`, "int", false), "function");
+  }
+});
+
+test("custom resource CEL schema validation reports malformed rule fields", () => {
+  const crd = definition() as { spec: { versions: Array<{ schema: { openAPIV3Schema: {
+    properties: { spec: Record<string, unknown> };
+  } } }> } };
+  crd.spec.versions[0]!.schema.openAPIV3Schema.properties.spec["x-kubernetes-validations"] = [
+    null,
+    { rule: 2 },
+    { rule: "self.min > 0", message: "" },
+    { rule: "self.min > 0\n" },
+    { rule: "self.min > 0", reason: "Unsupported" },
+    { rule: "self.min > 0", fieldPath: ".missing" },
+    { rule: "self.min > 0", optionalOldSelf: "true" },
+    { rule: "self.min", messageExpression: "1" },
+    { rule: "self.min >", messageExpression: 12 },
+  ];
+  assert.throws(() => validateCustomResourceCELSchema(crd as unknown as KubernetesObject), (error) => {
+    if (!(error instanceof ApiError)) return false;
+    const fields = error.details.causes?.map((cause) => cause.field) ?? [];
+    return fields.includes("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0]") &&
+      fields.includes("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[2].message") &&
+      fields.includes("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[5].fieldPath") &&
+      fields.includes("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[7].messageExpression");
+  });
+});
+
+test("custom resource CEL evaluates root metadata and additional-property rules", () => {
+  const schema = { type: "object", properties: {
+    spec: { type: "object", properties: { labels: { type: "object", additionalProperties: { type: "string",
+      "x-kubernetes-validations": [{ rule: 'self != ""' }] } } } },
+  }, allOf: [{ type: "object", "x-kubernetes-validations": [{ rule: 'self.metadata.name != ""' }] }] };
+  const resource = { kind: "Widget", customResourceDefinition: "widgets.example.com", openApiSchema: schema } as unknown as ResourceDefinition;
+  const value: KubernetesObject = { apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "sample" },
+    spec: { labels: { color: "blue" } } };
+  assert.doesNotThrow(() => validateCustomResourceCEL(resource, value));
+  assert.throws(() => validateCustomResourceCEL(resource, { ...value, spec: { labels: { empty: "" } } }), (error) =>
+    error instanceof ApiError && error.details.causes?.some((cause) => cause.field === 'spec.labels["empty"]') === true);
+});
 
 test("custom resource CEL validates schemas, writes, transitions and status", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });

@@ -52,4 +52,5 @@ test("hostname and host alias validation reports precise fields", () => {
     "spec.hostnameOverride", "spec.hostAliases[0].ip", "spec.hostAliases[0].hostnames[0]"]);
   assert.deepEqual(podHostnameCauses({ hostname: "web", subdomain: "service", hostnameOverride: "web.example",
     hostAliases: [{ ip: "fd00::2", hostnames: ["web.example"] }] }), []);
+  assert.deepEqual(podHostnameCauses({ hostAliases: [null] }).map((cause) => cause.field), ["spec.hostAliases[0]"]);
 });

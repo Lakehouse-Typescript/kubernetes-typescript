@@ -59,6 +59,62 @@ test("CSI volume health preserves recent observations and clears unsupported rep
   assert.equal(calls, 4);
 });
 
+test("runtime CSI report cache preserves incomplete samples and clears removed mounts", async (context) => {
+  let now = 100_000, calls = 0;
+  context.mock.method(Date, "now", () => now);
+  const previousStats = [{ name: "data", time: "2026-01-01T00:00:00Z", usedBytes: 42n }];
+  const cachedReports = { ...reports(undefined, true), stats: previousStats };
+  let fresh = { ...reports(undefined, true), stats: [], driverKnownNames: new Set<string>() };
+  const cache = new Map([ ["uid", { observedAt: 0, reports: cachedReports }] ]);
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    csiVolumeReportsByPod: cache,
+    volumeManager: { async csiVolumeReports() { calls++; return fresh; } },
+  }) as unknown as {
+    csiVolumeReports(current: KubernetesObject): Promise<CsiVolumeReports>;
+    csiVolumeReportsByPod: typeof cache;
+  };
+
+  const withoutIdentity = await runtime.csiVolumeReports({ apiVersion: "v1", kind: "Pod", metadata: { name: "orphan" } });
+  assert.equal(withoutIdentity.mountedNames.size, 0);
+  assert.equal(calls, 0);
+
+  assert.deepEqual((await runtime.csiVolumeReports(pod())).stats, previousStats);
+  assert.equal(calls, 1);
+  now += 60_001;
+  fresh = reports(undefined, true);
+  assert.deepEqual((await runtime.csiVolumeReports(pod())).stats, previousStats);
+  assert.equal(calls, 2);
+  now += 60_001;
+  fresh = { ...reports(undefined, true), stats: [], mountedNames: new Set() };
+  const removed = await runtime.csiVolumeReports(pod());
+  assert.equal(removed.mountedNames.size, 0);
+  assert.equal(runtime.csiVolumeReportsByPod.has("uid"), false);
+  assert.equal(calls, 3);
+});
+
+test("CSI report refresh skips inactive Pods and contains volume manager failures", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const current = pod();
+  const remote = { ...pod(), metadata: { ...pod().metadata, uid: "remote" }, spec: { ...pod().spec, nodeName: "other" } };
+  const deleting = { ...pod(), metadata: { ...pod().metadata, uid: "deleting", deletionTimestamp: "2026-01-01T00:00:00Z" } };
+  const terminal = { ...pod(), metadata: { ...pod().metadata, uid: "terminal" }, status: { phase: "Succeeded" } };
+  let calls = 0;
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node", activePods: new Map([["uid", current]]), reconciliations: new Map(),
+    csiVolumeReportsByPod: new Map(),
+    csiVolumeHealthEnabled: false,
+    volumeManager: { async csiVolumeReports() { calls++; throw new Error("CSI report unavailable"); } },
+    async writeStatus() { assert.fail("a failed report must leave status unchanged"); },
+  }) as unknown as PodRuntimeReconciler;
+  await runtime.refreshCsiVolumeReports([
+    { ...pod(), metadata: { ...pod().metadata, namespace: undefined } }, remote, deleting, terminal, current,
+  ]);
+  assert.equal(calls, 1);
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]?.[0]), /CSI volume report refresh failed for Pod ns\/web/);
+});
+
 test("resource health updates only matching active Pods and preserves allocation ownership", async () => {
   const current = pod(), stale = { ...pod(), metadata: { ...pod().metadata, uid: "old" } };
   let patches = 0;

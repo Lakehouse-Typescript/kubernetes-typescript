@@ -3,7 +3,8 @@ import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
-import { csiDriverForProvisioner, translateInTreeVolume, translatedPersistentVolume, translatedStorageClass } from "../src/storage/csi-migration.js";
+import { csiDriverForProvisioner, inlineMigrationVolume, translateInTreeVolume, translatedPersistentVolume,
+  translatedStorageClass } from "../src/storage/csi-migration.js";
 
 const registry = new ResourceRegistry();
 const pods = registry.getByPlural("pods")!, volumes = registry.getByPlural("persistentvolumes")!;
@@ -75,4 +76,92 @@ test("Migration translates PV topology and StorageClass parameters", () => {
   assert.equal(csiDriverForProvisioner("kubernetes.io/aws-ebs"), "ebs.csi.aws.com");
   assert.deepEqual(result.parameters, { "csi.storage.k8s.io/fstype": "xfs", iopsPerGB: "10", allowautoiopspergbincrease: "true" });
   assert.deepEqual(result.allowedTopologies, [{ matchLabelExpressions: [{ key: "topology.ebs.csi.aws.com/zone", values: ["us-east-1a"] }] }]);
+});
+
+test("StorageClass migration translates Azure zones and vSphere parameters", () => {
+  const azure = translatedStorageClass({ apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: "azure" },
+    provisioner: "kubernetes.io/azure-disk", allowedTopologies: [{ matchLabelExpressions: [
+      { key: "failure-domain.beta.kubernetes.io/zone", values: ["1", "east"] },
+    ] }] });
+  assert.deepEqual(azure.allowedTopologies, [{ matchLabelExpressions: [
+    { key: "topology.disk.csi.azure.com/zone", values: ["", "east"] },
+  ] }]);
+
+  const vsphere = translatedStorageClass({ apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: "vsphere" },
+    provisioner: "kubernetes.io/vsphere-volume", parameters: { datastore: "fast", diskFormat: "thin", fsType: "xfs" } });
+  assert.deepEqual(vsphere.parameters, {
+    "datastore-migrationparam": "fast", "diskformat-migrationparam": "thin", "csi.storage.k8s.io/fstype": "xfs",
+    csimigration: "true",
+  });
+
+  assert.throws(() => translatedStorageClass({ provisioner: "kubernetes.io/aws-ebs", parameters: { zone: "a", zones: "b" } }),
+    /both zone and zones/);
+  assert.throws(() => translatedStorageClass({ provisioner: "kubernetes.io/gce-pd", parameters: { zone: "a" },
+    allowedTopologies: [{ matchLabelExpressions: [] }] }), /both allowedTopologies and zone parameters/);
+
+  const portworx = translatedStorageClass({ provisioner: "kubernetes.io/portworx-volume", parameters: {
+    "openstorage.io/auth-secret-name": "storage-auth", "openstorage.io/auth-secret-namespace": "team",
+  } });
+  assert.equal((portworx.parameters as Record<string, string>)?.["csi.storage.k8s.io/provisioner-secret-name"], "storage-auth");
+  assert.equal((portworx.parameters as Record<string, string>)?.["csi.storage.k8s.io/node-stage-secret-namespace"], "team");
+});
+
+test("in-tree volume migration retains Azure File and Portworx secret references", () => {
+  const azureVolume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "file" },
+    spec: { claimRef: { namespace: "team" } } };
+  const file = translateInTreeVolume({ azureFile: { secretName: "azure-secret", shareName: "shared" } }, azureVolume)!;
+  assert.equal(file.csi.volumeHandle, "#azure-secret#shared#file#team");
+  assert.deepEqual(file.csi.nodeStageSecretRef, { name: "azure-secret", namespace: "team" });
+
+  const portworxVolume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "px", annotations: {
+    "openstorage.io/auth-secret-name": "storage-auth", "openstorage.io/auth-secret-namespace": "team",
+  } } };
+  const portworx = translateInTreeVolume({ portworxVolume: { volumeID: "disk" } }, portworxVolume)!;
+  for (const reference of ["controllerPublishSecretRef", "nodeStageSecretRef", "nodePublishSecretRef",
+    "controllerExpandSecretRef", "nodeExpandSecretRef"]) {
+    assert.deepEqual(portworx.csi[reference], { name: "storage-auth", namespace: "team" });
+  }
+  assert.throws(() => translateInTreeVolume({ awsElasticBlockStore: { volumeID: "aws://[" } }), /Invalid AWS EBS volume ID/);
+});
+
+test("in-tree volume topology migration replaces legacy zone and region keys", () => {
+  const gce: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "gce" }, spec: {
+    gcePersistentDisk: { pdName: "disk" }, nodeAffinity: { required: { nodeSelectorTerms: [{ matchExpressions: [
+      { key: "failure-domain.beta.kubernetes.io/zone", operator: "In", values: ["us-central1-a"] },
+      { key: "failure-domain.beta.kubernetes.io/region", operator: "In", values: ["us-central1"] },
+    ] }] } },
+  } };
+  const translatedGce = translatedPersistentVolume(gce)!;
+  assert.deepEqual((translatedGce.spec?.nodeAffinity as { required: { nodeSelectorTerms: Array<{ matchExpressions: unknown[] }> } })
+    .required.nodeSelectorTerms[0]?.matchExpressions, [
+    { key: "topology.gke.io/zone", operator: "In", values: ["us-central1-a"] },
+    { key: "topology.kubernetes.io/region", operator: "In", values: ["us-central1"] },
+  ]);
+
+  const vsphere: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "vsphere" }, spec: {
+    vsphereVolume: { volumePath: "[datastore] disk.vmdk" }, nodeAffinity: { required: { nodeSelectorTerms: [{ matchExpressions: [
+      { key: "topology.kubernetes.io/zone", operator: "In", values: ["zone-a"] },
+      { key: "topology.kubernetes.io/region", operator: "In", values: ["region-a"] },
+    ] }] } },
+  } };
+  const translatedVsphere = translatedPersistentVolume(vsphere)!;
+  assert.deepEqual((translatedVsphere.spec?.nodeAffinity as { required: { nodeSelectorTerms: Array<{ matchExpressions: unknown[] }> } })
+    .required.nodeSelectorTerms[0]?.matchExpressions, [
+    { key: "topology.csi.vmware.com/zone", operator: "In", values: ["zone-a"] },
+    { key: "topology.csi.vmware.com/region", operator: "In", values: ["region-a"] },
+  ]);
+
+  const labeledVsphere: KubernetesObject = { ...vsphere, metadata: { ...vsphere.metadata, labels: {
+    "topology.kubernetes.io/zone": "zone-b", "topology.kubernetes.io/region": "region-b",
+  } }, spec: { vsphereVolume: { volumePath: "[datastore] labeled.vmdk" } } };
+  const translatedLabeledVsphere = translatedPersistentVolume(labeledVsphere)!;
+  assert.deepEqual((translatedLabeledVsphere.spec?.nodeAffinity as { required: { nodeSelectorTerms: Array<{ matchExpressions: unknown[] }> } })
+    .required.nodeSelectorTerms[0]?.matchExpressions, [
+    { key: "topology.csi.vmware.com/zone", operator: "In", values: ["zone-b"] },
+    { key: "topology.csi.vmware.com/region", operator: "In", values: ["region-b"] },
+  ]);
+
+  const inline = inlineMigrationVolume({ azureFile: { secretName: "storage-secret", shareName: "shared" } },
+    { name: "inline-file", namespace: "team" });
+  assert.equal((inline?.spec?.csi as Record<string, unknown>).volumeHandle, "#storage-secret#shared#inline-file#team");
 });

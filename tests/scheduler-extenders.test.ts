@@ -36,6 +36,7 @@ test("scheduler extenders validate configuration and unique managed resources", 
 test("scheduler extenders filter, prioritize, bind and validate preemption responses", async () => {
   const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
   let invalid = false;
+  let invalidPreemption = false;
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array));
@@ -46,7 +47,7 @@ test("scheduler extenders filter, prioritize, bind and validate preemption respo
       "/filter": invalid ? { NodeNames: ["unknown"] } : { NodeNames: ["n1"], FailedAndUnresolvableNodes: { n2: "unavailable" } },
       "/score": [{ Host: "n1", Score: 7 }, { Host: "unknown", Score: 5 }, { Host: "n2", Score: 99 }],
       "/bind": {},
-      "/preempt": { NodeNameToMetaVictims: { n1: { Pods: [{ UID: invalid ? "missing" : "victim" }], NumPDBViolations: 1 } } },
+      "/preempt": { NodeNameToMetaVictims: { n1: { Pods: invalidPreemption ? "invalid" : [{ UID: invalid ? "missing" : "victim" }], NumPDBViolations: 1 } } },
     };
     response.setHeader("content-type", "application/json");
     response.end(JSON.stringify(result[path]));
@@ -75,9 +76,13 @@ test("scheduler extenders filter, prioritize, bind and validate preemption respo
     invalid = true;
     await assert.rejects(extenders.filter(workload, nodes), /unknown or duplicate node/);
     await assert.rejects(extenders.preempt(workload, victims, [victim]), /invalid preemption victim/);
+    invalidPreemption = true;
+    await assert.rejects(extenders.preempt(workload, victims, [victim]), /invalid preemption victims/);
     const ignorable = new SchedulerExtenders([{ ...config[0]!, ignorable: true }], (error) => errors.push(error));
     assert.deepEqual((await ignorable.filter(workload, nodes)).nodes, nodes);
     assert.equal(errors.length, 1);
+    assert.deepEqual(await ignorable.preempt(workload, victims, [victim]), victims);
+    assert.equal(errors.length, 2);
     const unrelated = { ...workload, spec: { containers: [{ name: "app" }] } };
     const count = requests.length;
     assert.deepEqual((await extenders.filter(unrelated, nodes)).nodes, nodes);

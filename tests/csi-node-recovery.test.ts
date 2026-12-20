@@ -133,11 +133,12 @@ test("orphan recovery finds old local Pod volumes while preserving active and un
   const active = "22222222222222222222222222222222";
   const recent = "33333333-3333-3333-3333-333333333333";
   try {
+    const manager = new PodVolumeManager({} as KubernetesApiClient, root, {} as CsiNodePluginManager, "node");
+    assert.deepEqual(await manager.orphanedPodVolumeUids(new Set()), []);
     for (const uid of [old, active, recent, "unrelated"]) {
       await mkdir(join(root, uid, "volumes"), { recursive: true });
       if (uid !== recent) await utimes(join(root, uid), new Date(0), new Date(0));
     }
-    const manager = new PodVolumeManager({} as KubernetesApiClient, root, {} as CsiNodePluginManager, "node");
     assert.deepEqual(await manager.orphanedPodVolumeUids(new Set([active])), [old]);
     await manager.cleanupPod(old);
     assert.deepEqual(await manager.orphanedPodVolumeUids(new Set([active])), []);

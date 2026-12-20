@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ResourceRegistry } from "../src/api/resources.js";
+import { ApiError } from "../src/api/errors.js";
+import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
@@ -11,6 +12,7 @@ interface AdmissionAccess {
   };
   callAdmissionWebhook(...args: unknown[]): Promise<unknown>;
   admissionConditionsMatch(...args: unknown[]): Promise<boolean>;
+  runAdmissionWebhooks(...args: unknown[]): Promise<unknown>;
 }
 
 const registry = new ResourceRegistry();
@@ -142,6 +144,55 @@ test("admission webhook match conditions distinguish false and invalid results",
     await assert.rejects(matches([{ expression: "1" }]), /must evaluate to a boolean/);
     await assert.rejects(matches([{ name: "broken", expression: "unknownFunction(" }]), /match condition evaluation failed/);
     await assert.rejects(matches(Array.from({ length: 65 }, () => ({ expression: "true" }))), /more than 64 match conditions/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("admission webhook policy handles condition failures, dry runs, and CONNECT selectors", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  const pods = registry.getByPlural("pods", "", "v1")!;
+  assert.ok(configurations);
+  const routeFor = (resource: ResourceDefinition, subresource?: string) => ({ group: resource.group, version: resource.version,
+    resource, namespace: "default", name: "app", ...(subresource === undefined ? {} : { subresource }) });
+  const createConfiguration = (name: string, webhook: Record<string, unknown>) => server.controllerStore.create(configurations, {
+    apiVersion: configurations.apiVersion, kind: configurations.kind, metadata: { name }, webhooks: [webhook],
+  });
+  const removeConfiguration = (name: string) => server.controllerStore.delete(configurations, undefined, name);
+  const run = (resource: ResourceDefinition, operation: string, object: KubernetesObject | undefined, dryRun = false,
+    subresource?: string) => access.runAdmissionWebhooks("mutatingwebhookconfigurations", resource,
+    routeFor(resource, subresource), operation, object, undefined, user, dryRun, undefined, []);
+  const webhook = (name: string, overrides: Record<string, unknown> = {}) => ({
+    name: name + ".example.test", clientConfig: { url: "https://example.test/review" }, admissionReviewVersions: ["v1"],
+    sideEffects: "None", failurePolicy: "Fail", rules: [{ apiGroups: [""], apiVersions: ["v1"],
+      operations: ["CREATE"], resources: ["configmaps"] }], ...overrides,
+  });
+  try {
+    await createConfiguration("ignore-failure", webhook("ignore", { failurePolicy: "Ignore" }));
+    access.admissionConditionsMatch = async () => { throw "condition evaluation failed"; };
+    assert.equal(await run(configMaps, "CREATE", object), object);
+    await removeConfiguration("ignore-failure");
+
+    await createConfiguration("fail-closed", webhook("fail"));
+    await assert.rejects(run(configMaps, "CREATE", object), (error: unknown) => error instanceof ApiError &&
+      error.reason === "InternalError" && /fail.example.test failed: condition evaluation failed/.test(error.message));
+    await removeConfiguration("fail-closed");
+
+    access.admissionConditionsMatch = async () => true;
+    await createConfiguration("dry-run-side-effects", webhook("side-effects", { sideEffects: "Some" }));
+    await assert.rejects(run(configMaps, "CREATE", object, true), (error: unknown) => error instanceof ApiError &&
+      error.reason === "BadRequest" && /sideEffects/.test(error.message));
+    await removeConfiguration("dry-run-side-effects");
+
+    await createConfiguration("connect-selector", {
+      name: "connect.example.test", clientConfig: { url: "https://example.test/review" }, admissionReviewVersions: ["v1"],
+      sideEffects: "None", failurePolicy: "Fail", objectSelector: { matchLabels: { app: "selected" } },
+      rules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CONNECT"], resources: ["pods/exec"] }],
+    });
+    const connectOptions = { apiVersion: "v1", kind: "PodExecOptions", metadata: {}, command: ["true"] };
+    assert.equal(await run(pods, "CONNECT", connectOptions, false, "exec"), connectOptions);
   } finally {
     await server.close();
   }

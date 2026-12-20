@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import { nodeDisablesResizePreemption, podResizeDeferred } from "../src/cluster/pod-resize.js";
 import {
   mergePodResizeFields, replacePodEphemeralContainers, validateMirrorPodUpdate,
   validatePodEphemeralContainersOnCreate, validatePodEphemeralContainersUpdate,
@@ -22,6 +23,12 @@ function causes(action: () => void): string[] {
   }
   assert.fail("expected an invalid Pod");
 }
+
+test("resize scheduling helpers read deferred status and node policy", () => {
+  assert.equal(podResizeDeferred({ ...pod(), status: {} }), false);
+  assert.equal(podResizeDeferred({ ...pod(), status: { conditions: [{ type: "PodResizePending", reason: "Deferred" }] } }), true);
+  assert.equal(nodeDisablesResizePreemption({ ...pod(), spec: { podPreemptionPolicy: { disableResizePreemption: ["owner"] } } }), true);
+});
 
 test("ephemeral container updates preserve existing entries and mirror Pods remain managed by their node", () => {
   const old = pod();
@@ -83,4 +90,14 @@ test("resize reports invalid quantities, removed resources, policy errors and un
   next.spec!.os = { name: "windows" };
   const unsupported = causes(() => validatePodResize(next, old));
   for (const field of ["", "spec.os", "spec.containers[0].resizePolicy", "status.containerStatuses.resources"]) assert.ok(unsupported.includes(field), field);
+});
+
+test("resize rejects a change to the Pod QoS class", () => {
+  const old = pod();
+  delete old.spec!.initContainers;
+  const next = structuredClone(old);
+  (next.spec!.containers as Array<Record<string, unknown>>)[0]!.resources = {
+    requests: { cpu: "2", memory: "2Gi" }, limits: { cpu: "2", memory: "2Gi" },
+  };
+  assert.deepEqual(causes(() => validatePodResize(next, old)), ["spec"]);
 });

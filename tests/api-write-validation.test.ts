@@ -39,6 +39,9 @@ test("RBAC validates policy rules, binding subjects and aggregation selectors", 
   const invalidFields = rbacCauses(invalid).map((cause) => cause.field);
   for (const field of ["roleRef.apiGroup", "roleRef.kind", "roleRef.name", "subjects[0].name", "subjects[0].apiGroup",
     "subjects[0].namespace", "subjects[1].apiGroup", "subjects[2].kind"]) assert.ok(invalidFields.includes(field), field);
+  const invalidName = object("Role");
+  invalidName.metadata.name = "invalid/name";
+  assert.deepEqual(rbacCauses(invalidName).map((cause) => cause.field), ["metadata.name"]);
   const aggregate = object("ClusterRole", { aggregationRule: { clusterRoleSelectors: [{ matchLabels: { team: "bad value" } }] } });
   assert.ok(rbacCauses(aggregate).some((cause) => cause.field === "aggregationRule.clusterRoleSelectors[0].matchLabels"));
   assert.deepEqual(rbacCauses(aggregate, aggregate), []);
@@ -59,6 +62,10 @@ test("Event validation distinguishes legacy events, new events and series update
   assert.throws(() => validateEventWrite(core, object("Event", { involvedObject: { namespace: "other" } })),
     hasField("involvedObject.namespace"));
   assert.doesNotThrow(() => validateEventWrite(core, object("Event", { involvedObject: { namespace: "ns" } })));
+  assert.throws(() => validateEventWrite(core, object("Event", { eventTime: "2026-01-01T00:00:00Z",
+    involvedObject: {}, reportingComponent: "kubelet", message: "x".repeat(1025) })), (error) =>
+    error instanceof ApiError && error.details.causes?.some((cause) => cause.field === "involvedObject.namespace") === true &&
+      error.details.causes.some((cause) => cause.field === "message") === true);
 });
 
 test("custom selectable fields use schema types and report duplicate and unsupported paths", () => {
@@ -73,6 +80,9 @@ test("custom selectable fields use schema types and report duplicate and unsuppo
   assert.deepEqual(fields, ["spec.color", "spec.enabled", "spec.count", "spec.nested.key"]);
   assert.deepEqual(causes.map((cause) => cause.reason), ["FieldValueDuplicate", "FieldValueInvalid", "FieldValueInvalid",
     "FieldValueInvalid", "FieldValueRequired"]);
+  const malformedCauses: StatusCause[] = [];
+  assert.deepEqual(customResourceSelectableFields("spec.color", schema, "fields", malformedCauses), []);
+  assert.deepEqual(malformedCauses.map((cause) => cause.reason), ["FieldValueInvalid"]);
 });
 
 test("HPA tolerance follows the feature gate across API versions", () => {

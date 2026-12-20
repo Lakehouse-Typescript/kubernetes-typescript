@@ -34,6 +34,9 @@ test("environment files read quoted and multiline values across line endings", l
     assert.equal(await readEnvFile(root, "vars", "EMPTY"), "");
     assert.equal(await readEnvFile(root, "vars", "LAST"), "tail");
     assert.equal(await readEnvFile(root, "vars", "MISSING"), "");
+    await writeFile(join(root, "vars"), "OTHER= 'ignored'\nMATCH='value'\n");
+    assert.equal(await readEnvFile(root, "vars", "OTHER"), "");
+    assert.equal(await readEnvFile(root, "vars", "MATCH"), "value");
     await mkdir(join(root, "directory"));
     await assert.rejects(readEnvFile(root, "directory", "NAME"), /regular file/);
     await writeFile(join(root, "bad"), "NAME='value' trailing\n");

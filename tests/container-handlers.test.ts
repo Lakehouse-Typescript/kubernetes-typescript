@@ -92,6 +92,20 @@ test("Container handler feature gates drop new fields and preserve fields alread
     invalid("spec.containers[0].readinessProbe.grpc.mode"));
 });
 
+test("Linux stop signals accept real-time signal offsets and reject out-of-range forms", () => {
+  const enabled = new ResourceRegistry(undefined, { containerStopSignals: true }).getByPlural("pods")!;
+  for (const stopSignal of ["SIGRTMIN+1", "SIGRTMIN+15", "SIGRTMAX-1", "SIGRTMAX-14"]) {
+    assert.doesNotThrow(() => normalizeObject({ metadata: { name: "app" }, spec: { os: { name: "linux" }, containers: [{
+      name: "app", image: "app", lifecycle: { stopSignal },
+    }] } }, enabled, "ns"), stopSignal);
+  }
+  for (const stopSignal of ["SIGRTMIN+0", "SIGRTMIN+16", "SIGRTMIN+01", "SIGRTMAX-0", "SIGRTMAX-15", "SIGRTMAX+1"]) {
+    assert.throws(() => normalizeObject({ metadata: { name: "app" }, spec: { os: { name: "linux" }, containers: [{
+      name: "app", image: "app", lifecycle: { stopSignal },
+    }] } }, enabled, "ns"), invalid("spec.containers[0].lifecycle.stopSignal"), stopSignal);
+  }
+});
+
 test("HTTP probe protocols follow feature gates in workload templates", () => {
   const input = { metadata: { name: "app" }, spec: { selector: { matchLabels: { app: "app" } },
     template: { metadata: { labels: { app: "app" } }, spec: { containers: [{ name: "app", image: "app",

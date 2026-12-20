@@ -339,6 +339,36 @@ test("HTTP apply and strategic patches preserve ownership and merge data", async
   }
 });
 
+test("server-side apply validates field managers and request object identity", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const address = (server as unknown as { server: { address(): { port: number } } }).server.address();
+  const path = "/api/v1/namespaces/default/configmaps/app";
+  const validBody = { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app" }, data: { value: "one" } };
+  try {
+    const missingManager = await sendBody(address.port, "PATCH", path, "admin-token", "application/apply-patch+yaml", validBody);
+    assert.equal(missingManager.status, 400);
+    assert.match(missingManager.body, /fieldManager/);
+
+    const invalidForce = await sendBody(address.port, "PATCH", path + "?fieldManager=test&force=maybe", "admin-token",
+      "application/apply-patch+yaml", validBody);
+    assert.equal(invalidForce.status, 400);
+    assert.match(invalidForce.body, /force must be true or false/);
+
+    const mismatchedName = await sendBody(address.port, "PATCH", path + "?fieldManager=test", "admin-token",
+      "application/apply-patch+yaml", { ...validBody, metadata: { name: "other" } });
+    assert.equal(mismatchedName.status, 400);
+    assert.match(mismatchedName.body, /metadata.name must match/);
+
+    const mismatchedNamespace = await sendBody(address.port, "PATCH", path + "?fieldManager=test", "admin-token",
+      "application/apply-patch+yaml", { ...validBody, metadata: { name: "app", namespace: "other" } });
+    assert.equal(mismatchedNamespace.status, 400);
+    assert.match(mismatchedNamespace.body, /metadata.namespace must match/);
+  } finally {
+    await server.close();
+  }
+});
+
 test("ordinary writes transfer field ownership for later apply requests", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   await server.listen();
@@ -1037,4 +1067,107 @@ test("stale custom resources remain readable after their schema tightens", async
   } finally {
     await server.close();
   }
+});
+
+test("graceful Pod deletion reschedules future deadlines and transient delete failures", async (context) => {
+  const registry = new ResourceRegistry();
+  const resource = registry.getByPlural("pods", "", "v1");
+  assert.ok(resource);
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+
+  async function run(options: {
+    pod?: KubernetesObject;
+    deadline?: number;
+    error?: unknown;
+    shutDownAfterError?: boolean;
+  } = {}): Promise<{ scheduled: number[]; deletes: number }> {
+    const scheduled: number[] = [];
+    let deletes = 0;
+    const state = { shuttingDown: false };
+    const pod = options.pod ?? {
+      apiVersion: "v1", kind: "Pod",
+      metadata: { name: "web", namespace: "default", uid: "pod-uid", deletionTimestamp: "2026-12-20T00:00:00.000Z" },
+    } satisfies KubernetesObject;
+    const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+      ...state,
+      registry: { getByPlural: () => resource },
+      store: { async get() { return pod; } },
+      podDeletionDeadline: () => options.deadline ?? Date.now(),
+      schedulePodDeletion(_current: KubernetesObject, retryDelayMs = 0) { scheduled.push(retryDelayMs); },
+      async deleteStoredObject(this: { shuttingDown: boolean }) {
+        deletes++;
+        if (options.shutDownAfterError) this.shuttingDown = true;
+        if (options.error !== undefined) throw options.error;
+      },
+    }) as unknown as {
+      finishPodDeletion(namespace: string, name: string, uid: string, deletionTimestamp: string): Promise<void>;
+    };
+    await server.finishPodDeletion("default", "web", "pod-uid", "2026-12-20T00:00:00.000Z");
+    return { scheduled, deletes };
+  }
+
+  assert.deepEqual(await run({ deadline: Date.now() + 60_000 }), { scheduled: [0], deletes: 0 });
+  assert.deepEqual(await run({ pod: {
+    apiVersion: "v1", kind: "Pod",
+    metadata: { name: "web", namespace: "default", uid: "pod-uid", deletionTimestamp: "2026-12-20T00:00:00.000Z", finalizers: ["example.com/cleanup"] },
+  } }), { scheduled: [], deletes: 0 });
+
+  assert.deepEqual(await run({ error: new ApiError("NotFound", "already gone") }), { scheduled: [], deletes: 1 });
+  assert.deepEqual(await run({ error: new Error("temporary store failure") }), { scheduled: [1_000], deletes: 1 });
+  assert.deepEqual(await run({ error: new Error("shutdown race"), shutDownAfterError: true }), { scheduled: [], deletes: 1 });
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.[0], "graceful Pod deletion could not be completed");
+});
+
+test("delete grace validation handles Namespaces, malformed values, and dry runs", async () => {
+  const registry = new ResourceRegistry();
+  const pods = registry.getByPlural("pods", "", "v1");
+  const namespaces = registry.getByPlural("namespaces");
+  assert.ok(pods && namespaces);
+  const updates: KubernetesObject[] = [];
+  let deletes = 0;
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    store: {
+      async update(_resource: ResourceDefinition, object: KubernetesObject) { updates.push(object); return object; },
+    },
+    async deleteStoredObject() { deletes++; },
+    schedulePodDeletion() { throw new Error("dry runs must not schedule Pod deletion"); },
+  }) as unknown as {
+    requestStoredDeletion(resource: ResourceDefinition, namespace: string | undefined, name: string, current: KubernetesObject,
+      options: unknown, policy: "Orphan" | "Foreground" | undefined, dryRun: boolean): Promise<unknown>;
+  };
+
+  const namespace = await server.requestStoredDeletion(namespaces, undefined, "demo", {
+    apiVersion: "v1", kind: "Namespace", metadata: { name: "demo" }, spec: { finalizers: ["kubernetes"] }, status: "malformed",
+  }, {}, undefined, true) as { pending: boolean; object: KubernetesObject };
+  assert.equal(namespace.pending, true);
+  assert.deepEqual(namespace.object.status, { phase: "Terminating" });
+  assert.equal(updates.length, 0);
+
+  await assert.rejects(server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+  }, { gracePeriodSeconds: "soon" }, undefined, true), /gracePeriodSeconds must be a non-negative integer/);
+  await assert.rejects(server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+  }, { gracePeriodSeconds: -1 }, undefined, true), /gracePeriodSeconds must be a non-negative integer/);
+
+  const malformedExistingGrace = await server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod",
+    metadata: { name: "web", namespace: "default", deletionTimestamp: "2026-12-20T00:00:00.000Z", deletionGracePeriodSeconds: "bad" },
+    spec: { nodeName: "worker" }, status: { phase: "Running" },
+  }, {}, undefined, true) as { pending: boolean };
+  assert.equal(malformedExistingGrace.pending, false);
+
+  const configuredGrace = await server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+    spec: { nodeName: "worker", terminationGracePeriodSeconds: 10 }, status: { phase: "Running" },
+  }, {}, undefined, true) as { pending: boolean };
+  assert.equal(configuredGrace.pending, false);
+  const defaultGrace = await server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+    spec: { nodeName: "worker", terminationGracePeriodSeconds: "malformed" }, status: { phase: "Running" },
+  }, {}, undefined, true) as { pending: boolean };
+  assert.equal(defaultGrace.pending, false);
+  assert.equal(deletes, 0);
 });

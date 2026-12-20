@@ -63,8 +63,14 @@ test("trust bundle validation checks signer prefixes and unique CA certificates"
   validateClusterTrustBundle(bundle("roots"));
   validateClusterTrustBundle(bundle("example.com:signer:roots", "example.com/signer"));
   assert.throws(() => validateClusterTrustBundle(bundle("wrong", "example.com/signer")), ApiError);
+  assert.throws(() => validateClusterTrustBundle(bundle("invalid:roots", "invalid")), (error) =>
+    error instanceof ApiError && error.details.causes?.some((cause) => cause.field === "spec.signerName") === true);
   assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: { trustBundle: certificate + certificate } }), ApiError);
   assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: { trustBundle: "invalid" } }), ApiError);
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: {
+    trustBundle: "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+  } }), (error) => error instanceof ApiError && error.details.causes?.some((cause) =>
+    cause.field === "spec.trustBundle" && cause.message === "certificate does not parse as X.509") === true);
   assert.equal(normalizeTrustBundles([certificate, certificate]), normalizeTrustBundles([certificate]));
 });
 

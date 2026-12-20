@@ -17,5 +17,6 @@ test("invalid object responses include the name and field errors", () => {
   const status = invalid("Widget", "example", causes).toStatus();
   assert.equal(status.message, 'Widget "example" is invalid: spec.name: is required');
   assert.deepEqual(status.details?.causes, causes);
+  assert.equal(invalid("Widget", undefined, []).message, 'Widget "" is invalid');
   assert.equal(invalid("Widget", "example", causes, "custom message").message, "custom message");
 });

@@ -49,6 +49,8 @@ test("failed scheduling wakes for the resources and node changes its plugins use
     taints: modified(oldNode, { ...oldNode, spec: { taints: [{ key: "busy", effect: "NoSchedule" }] } }),
     capacity: modified(oldNode, { ...oldNode, status: { ...oldNode.status, allocatable: { cpu: "8" } } }),
     features: modified(oldNode, { ...oldNode, status: { ...oldNode.status, declaredFeatures: ["feature"] } }),
+    unschedulable: modified(oldNode, { ...oldNode, spec: { ...oldNode.spec, unschedulable: true } }),
+    unchanged: modified(oldNode, structuredClone(oldNode)),
   };
   for (const [plugin, relevant] of [
     ["NodeAffinity", "labels"], ["TaintToleration", "taints"], ["NodeResourcesFit", "capacity"],
@@ -60,6 +62,9 @@ test("failed scheduling wakes for the resources and node changes its plugins use
       assert.equal(schedulingEventMayHelp(context(plugin), "nodes", change), expected, `${plugin}: ${kind}`);
     }
   }
+  assert.equal(schedulingEventMayHelp(context("NodeUnschedulable"), "nodes", changes.unschedulable), true);
+  assert.equal(schedulingEventMayHelp(context("NodeUnschedulable"), "nodes", changes.unchanged), false);
+  assert.equal(schedulingEventMayHelp(context("DynamicResources"), "nodes", changes.unchanged), true);
   const assigned = pod("other", { nodeName: "node" });
   const unassigned = pod("other");
   assert.equal(schedulingEventMayHelp(context("NodeResourcesFit"), "pods", modified(unassigned, unassigned)), false);

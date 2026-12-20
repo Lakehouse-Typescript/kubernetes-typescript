@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { NamespacedReconcileQueue } from "../src/cluster/namespaced-reconcile-queue.js";
 import { ApiError } from "../src/api/errors.js";
+import type { StoreChange } from "../src/storage/object-store.js";
 
 test("a synchronous requeue waits for the current reconciliation", async () => {
   const stop = new AbortController();
@@ -51,4 +52,44 @@ test("conflicts retry quietly while other errors are reported", { timeout: 5000 
   } finally {
     stop.abort();
   }
+});
+
+test("queue survives a throwing error callback", async (context) => {
+  const stop = new AbortController();
+  const logged: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });
+  const queue = new NamespacedReconcileQueue(stop.signal, async () => { throw new Error("reconciliation failed"); }, () => {
+    stop.abort();
+    throw new Error("error callback failed");
+  });
+
+  await queue.request("default");
+
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0]?.[0], "controller error handler failed");
+  assert.match(String(logged[0]?.[1]), /error callback failed/);
+});
+
+test("queue collects namespaces from initial and individual watch changes", async () => {
+  const stop = new AbortController();
+  const reconciled: Array<string | undefined> = [];
+  const queue = new NamespacedReconcileQueue(stop.signal, async (namespace) => { reconciled.push(namespace); }, () => {});
+  const change = (namespace: string | undefined, name: string): StoreChange => ({
+    type: "ADDED", revision: name, object: { apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace } },
+  });
+
+  queue.requestInitial([change("default", "one"), change("kube-system", "two")]);
+  queue.requestChange(change(undefined, "cluster-scoped"));
+  await queue.settled();
+
+  assert.deepEqual(reconciled, [undefined]);
+});
+
+test("queue ignores requests after cancellation", async () => {
+  const stop = new AbortController();
+  stop.abort();
+  const reconciled: Array<string | undefined> = [];
+  const queue = new NamespacedReconcileQueue(stop.signal, async (namespace) => { reconciled.push(namespace); }, () => {});
+  await queue.request("default");
+  assert.deepEqual(reconciled, []);
 });

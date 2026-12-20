@@ -127,3 +127,12 @@ test("legacy storage encryption validates keys and retains readable rotations", 
   assert.equal(rotated.requiresMigration(current, secretContext), false);
   assert.deepEqual(rotated.decode(plain, secretContext), plain);
 });
+
+test("legacy storage encryption rejects malformed AES-GCM parameters", () => {
+  const transformer = new AesGcmStorageTransformer([{ id: "active", key: Buffer.alloc(32, 9) }]);
+  const envelope = {
+    format: "kubernetes-typescript-storage/v1", keyId: "active", iv: Buffer.alloc(11).toString("base64"),
+    ciphertext: "", tag: Buffer.alloc(16).toString("base64"),
+  };
+  assert.throws(() => transformer.decode(Buffer.from(JSON.stringify(envelope)), secretContext), /invalid AES-GCM parameters/);
+});

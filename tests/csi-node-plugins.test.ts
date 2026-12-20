@@ -166,6 +166,29 @@ test("CSI plugin manager closes when its external signal aborts", async () => {
   }
 });
 
+test("CSI scans log directory failures and keep scheduled retries contained", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-csi-scan-error-"));
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const manager = new CsiNodePluginManager({} as KubernetesApiClient, "node", join(directory, "missing"));
+  const internals = manager as unknown as {
+    scan(signal?: AbortSignal): Promise<void>;
+    scheduleScan(signal?: AbortSignal): void;
+  };
+  try {
+    await internals.scan.call(manager);
+    assert.equal(errors[0]?.[0], "CSI plugin registration scan failed");
+    assert.match(String(errors[0]?.[1]), /ENOENT/);
+    internals.scan = () => Promise.reject(new Error("unexpected scan failure"));
+    internals.scheduleScan.call(manager);
+    await waitFor(() => errors.length === 2);
+    assert.match(String(errors[1]?.[1]), /unexpected scan failure/);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("CSI registration rejects invalid plugin identities and endpoints", async (context) => {
   context.mock.method(console, "error", () => undefined);
   const cases: Array<{ options: MockCsiPluginOptions; notified: boolean }> = [

@@ -71,3 +71,50 @@ test("CSI node expansion completes or reports retryable and permanent failures",
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 });
+
+test("CSI node expansion keeps the completed capacity when status responses omit status", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-csi-expand-cache-"));
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name: "data", namespace: "team", uid: "claim-uid", resourceVersion: "1" },
+    spec: { volumeName: "disk" }, status: { capacity: { storage: "1Gi" }, allocatedResourceStatuses: { storage: "NodeResizePending" } } };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "disk" },
+    spec: { capacity: { storage: "2Gi" }, accessModes: ["ReadWriteOnce"],
+      claimRef: { name: "data", namespace: "team", uid: "claim-uid" }, csi: { driver: "storage.example", volumeHandle: "handle" } } };
+  const expansions: Record<string, unknown>[] = [];
+  const patches: Record<string, unknown>[] = [];
+  const api = {
+    async get(path: string) {
+      if (path.includes("/csidrivers/")) return { spec: { attachRequired: false } };
+      if (path.includes("/persistentvolumeclaims/")) return structuredClone(claim);
+      if (path.includes("/persistentvolumes/")) return volume;
+      throw new Error("Unexpected path " + path);
+    },
+    async patchStatus(_path: string, _version: string, patch: Record<string, unknown>) {
+      patches.push(patch);
+      return { metadata: { resourceVersion: String(patches.length + 1) } };
+    },
+  } as unknown as KubernetesApiClient;
+  const driver = {
+    supports: (capability: string) => capability === "STAGE_UNSTAGE_VOLUME" || capability === "EXPAND_VOLUME",
+    async call(method: string, request: Record<string, unknown>) {
+      if (method === "NodeExpandVolume") expansions.push(request);
+      if (method === "NodePublishVolume") await mkdir(String(request.target_path), { recursive: true });
+      if (method === "NodeUnpublishVolume") await rmdir(String(request.target_path));
+      if (method === "NodeUnstageVolume") await rmdir(String(request.staging_target_path));
+      return {};
+    },
+  };
+  const manager = new PodVolumeManager(api, join(directory, "pods"), { getDriver: () => driver } as unknown as CsiNodePluginManager, "node");
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "team", uid: "pod-uid" },
+    spec: { containers: [{ name: "app" }], volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] } };
+  try {
+    await manager.prepare(pod);
+    await manager.prepare(pod);
+    assert.equal(expansions.length, 1);
+    assert.equal(patches.length, 3);
+    assert.deepEqual(patches[0]?.allocatedResourceStatuses, { storage: "NodeResizeInProgress" });
+    assert.deepEqual(patches[1]?.capacity, { storage: "2147483648" });
+    assert.deepEqual(patches[2]?.capacity, { storage: "2147483648" });
+    await manager.cleanupPod("pod-uid");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

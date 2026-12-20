@@ -636,3 +636,92 @@ test("DNS local CNAMEs preserve targets for denied clients and stub domains use 
     assert.equal(forwarded.length, 1);
   } finally { server.close(); }
 });
+
+test("DNS lookup covers infrastructure records, service boundaries, and local CNAME chains", async () => {
+  const api = { async list() { return { items: [] }; } } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1", "::1"], podMode: "verified" });
+  const internal = server as unknown as {
+    lookup(question: { name: string; type: number }): { responseCode: number; answers: Array<{ type: number; value: unknown }> } | undefined;
+    resolveCname(packet: Buffer, question: { name: string; type: number }, initial: Array<{ type: number; value: unknown }>, allowed: boolean): Promise<Array<{ type: number; value: unknown }>>;
+    handleMessage(packet: Buffer, overTcp: boolean, remoteAddress: string | undefined): Promise<Buffer | undefined>;
+    services: Map<string, KubernetesObject>;
+    forward(packet: Buffer, overTcp: boolean, resolvers?: Array<{ address: string; family: number }>): Promise<Buffer>;
+    forwardTcp(packet: Buffer, address: string, port?: number, timeoutMs?: number): Promise<Buffer>;
+  };
+  const lookup = (name: string, type: number) => internal.lookup({ name, type });
+  internal.services.set("ns/web", { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "ns" },
+    spec: { clusterIP: "10.96.0.10", ports: [{ name: "http", protocol: "TCP", port: 80 }] } });
+  internal.services.set("ns/headless", { apiVersion: "v1", kind: "Service", metadata: { name: "headless", namespace: "ns" },
+    spec: { clusterIP: "None" } });
+  internal.services.set("ns/external", { apiVersion: "v1", kind: "Service", metadata: { name: "external", namespace: "ns" },
+    spec: { type: "ExternalName", externalName: "alias.ns.svc.cluster.local" } });
+  internal.services.set("ns/alias", { apiVersion: "v1", kind: "Service", metadata: { name: "alias", namespace: "ns" },
+    spec: { type: "ExternalName", externalName: "target.ns.svc.cluster.local" } });
+  internal.services.set("ns/target", { apiVersion: "v1", kind: "Service", metadata: { name: "target", namespace: "ns" },
+    spec: { clusterIP: "10.96.0.99" } });
+
+  const soa = lookup("cluster.local", 6)?.answers[0]?.value as { zone: string; serial: number };
+  assert.equal(soa.zone, "cluster.local");
+  assert.ok(Number.isInteger(soa.serial));
+  assert.deepEqual(lookup("cluster.local", 2)?.answers[0]?.value, "ns.dns.cluster.local");
+  assert.deepEqual(lookup("ns.dns.cluster.local", 28)?.answers.map((answer) => answer.value), ["::1"]);
+  assert.deepEqual(lookup("dns-version.cluster.local", 16)?.answers.map((answer) => answer.value), ["1.1.0"]);
+  assert.equal(lookup("missing.ns.svc.cluster.local", 1)?.responseCode, 3);
+  assert.equal(lookup("headless.ns.svc.cluster.local", 1)?.responseCode, 3);
+  assert.equal(lookup("external.ns.svc.cluster.local", 1)?.answers[0]?.type, 5);
+  assert.equal(lookup("ghost.web.ns.svc.cluster.local", 1)?.responseCode, 3);
+  assert.deepEqual(lookup("_missing._tcp.web.ns.svc.cluster.local", 33)?.answers, []);
+
+  const reverse = await internal.handleMessage(namedQuery("10.0.96.10.in-addr.arpa", 12), false, "192.0.2.1");
+  assert.ok(reverse);
+
+  const name = "external.ns.svc.cluster.local";
+  const question = { name, type: 1 };
+  const initial = lookup(name, 1)?.answers ?? [];
+  const resolved = await internal.resolveCname(namedQuery(name, 1), question, initial, true);
+  assert.deepEqual(resolved.map((answer) => answer.value), ["alias.ns.svc.cluster.local", "target.ns.svc.cluster.local", "10.96.0.99"]);
+
+  const forwarded: string[] = [];
+  internal.forwardTcp = async (packet, address) => {
+    forwarded.push(address);
+    const response = Buffer.from(packet);
+    response.writeUInt16BE(0x8180, 2);
+    return response;
+  };
+  const response = await internal.forward(query(), true, [{ address: "192.0.2.53", family: 4 }]);
+  assert.deepEqual(forwarded, ["192.0.2.53"]);
+  assert.equal(response.readUInt16BE(2), 0x8180);
+});
+
+test("DNS forwarding sends IPv6 upstream requests over an IPv6 socket", async (context) => {
+  const upstream = createSocket({ type: "udp6", ipv6Only: true });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      upstream.once("error", reject);
+      upstream.bind(0, "::1", resolve);
+    });
+  } catch {
+    try { upstream.close(); } catch { /* The socket may not have bound. */ }
+    context.skip("IPv6 loopback is unavailable");
+    return;
+  }
+  const address = upstream.address();
+  upstream.on("message", (packet, remote) => {
+    const response = Buffer.from(packet);
+    response.writeUInt16BE(0x8180, 2);
+    upstream.send(response, remote.port, remote.address);
+  });
+  const api = { async list() { return { items: [] }; } } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["::1"] });
+  const internal = server as unknown as {
+    forwardUdp(packet: Buffer, resolver: { address: string; family: number; port?: number }): Promise<Buffer>;
+  };
+  try {
+    assert.ok(address.address.includes(":"));
+    const response = await internal.forwardUdp(query(), { address: "::1", family: 6, port: address.port });
+    assert.equal(response.readUInt16BE(2), 0x8180);
+  } finally {
+    server.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});

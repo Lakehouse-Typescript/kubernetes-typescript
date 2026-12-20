@@ -51,6 +51,28 @@ test("repeated Pod warnings update one Event and recover after it expires", asyn
   const length = calls.length;
   await recorder.warning(pod, "Failed", "Cancelled", AbortSignal.abort());
   assert.equal(calls.length, length);
+  const queuedAbort = new AbortController();
+  const queuedWarning = recorder.warning(pod, "Cancelled", "Cancelled before sending", queuedAbort.signal);
+  queuedAbort.abort();
+  await queuedWarning;
+  assert.equal(calls.length, length);
+});
+
+test("Pod Event recorder evicts the oldest cached Event name", async () => {
+  let creates = 0;
+  let patches = 0;
+  const api = {
+    async create() { creates += 1; return { metadata: { name: `event-${creates}` } }; },
+    async patch() { patches += 1; return {}; },
+  } as unknown as KubernetesApiClient;
+  const recorder = new PodEventRecorder(api, "worker");
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid: "uid" } };
+
+  for (let index = 0; index < 4_097; index += 1) await recorder.warning(pod, `Reason-${index}`, "event");
+  await recorder.warning(pod, "Reason-0", "event");
+
+  assert.equal(creates, 4_098);
+  assert.equal(patches, 0);
 });
 
 test("node credentials can update the same Event through the API", async () => {

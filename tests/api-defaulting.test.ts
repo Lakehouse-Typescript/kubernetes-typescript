@@ -45,4 +45,7 @@ test("autoscaler defaults preserve explicit scaling policies and version behavio
   defaultHorizontalPodAutoscaler(explicit);
   assert.deepEqual(explicit.spec?.metrics, [{ type: "External" }]);
   assert.equal((explicit.spec?.behavior as { scaleUp: unknown }).scaleUp, "invalid");
+  const missingSpec = object("autoscaling/v2", "HorizontalPodAutoscaler");
+  defaultHorizontalPodAutoscaler(missingSpec);
+  assert.equal(missingSpec.spec, undefined);
 });

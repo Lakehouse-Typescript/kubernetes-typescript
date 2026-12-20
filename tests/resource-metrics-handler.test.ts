@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
+import { createServer as createSecureServer } from "node:https";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { ResourceMetricsHandler } from "../src/server/resource-metrics-handler.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+
+const opensslAvailable = spawnSync("openssl", ["version"], { stdio: "ignore" }).status === 0;
 
 test("resource metrics aggregate node samples, cache requests and filter Pod containers", async (context) => {
   let now = Date.now();
@@ -68,6 +76,43 @@ test("resource metrics aggregate node samples, cache requests and filter Pod con
   } finally {
     await store.close();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("resource metrics fetch node summaries over verified HTTPS", { skip: !opensslAvailable }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "resource-metrics-tls-"));
+  const certificatePath = join(directory, "server.crt"), keyPath = join(directory, "server.key");
+  await promisify(execFile)("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+    "-keyout", keyPath, "-out", certificatePath, "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"]);
+  const certificate = await readFile(certificatePath);
+  const server = createSecureServer({ cert: certificate, key: await readFile(keyPath) }, (_request, response) => {
+    response.end(JSON.stringify({ node: { startTime: "2023-01-01T00:00:00Z",
+      cpu: { time: "2024-01-01T00:00:00Z", usageCoreNanoSeconds: "1000000000", usageNanoCores: "25" },
+      memory: { time: "2024-01-01T00:00:00Z", workingSetBytes: "128" } }, pods: [] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const node: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "tls-node" },
+    status: { addresses: [{ type: "InternalIP", address: "localhost" }] } };
+  const options = { store, registry, nodeStreamScheme: "https" as const, nodeStreamPort: address.port,
+    nodeStreamPreferredAddressTypes: ["InternalIP"], sendJson: () => undefined };
+  const fetchSummary = (handler: ResourceMetricsHandler) => (handler as unknown as {
+    fetchNodeStatsSummary(value: KubernetesObject): Promise<Record<string, unknown>>;
+  }).fetchNodeStatsSummary(node);
+  try {
+    const namelessNode = { apiVersion: "v1", kind: "Node", metadata: {}, status: {} } as KubernetesObject;
+    await assert.rejects((new ResourceMetricsHandler(options) as unknown as {
+      fetchNodeStatsSummary(value: KubernetesObject): Promise<Record<string, unknown>>;
+    }).fetchNodeStatsSummary(namelessNode), /Node\s+has no usable address for metrics/);
+    await assert.rejects(fetchSummary(new ResourceMetricsHandler(options)), /metrics are unavailable/);
+    const summary = await fetchSummary(new ResourceMetricsHandler({ ...options, nodeStreamTlsCa: certificate }));
+    assert.ok(summary.node);
+  } finally {
+    await store.close();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

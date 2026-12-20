@@ -2,13 +2,60 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import protobuf from "protobufjs";
 import { decodeKubernetesProtobuf } from "../src/api/kubernetes-protobuf.js";
-import { projectPartialMetadata } from "../src/api/partial-metadata.js";
+import { negotiateResponseRepresentation, projectPartialMetadata } from "../src/api/partial-metadata.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
 test("projects custom objects whose data includes items or a Status kind", () => {
   const value = { apiVersion: "example.com/v1", kind: "Status", metadata: { name: "example" }, items: ["private"] };
   assert.deepEqual(projectPartialMetadata(value, { format: "json", version: "v1", kind: "PartialObjectMetadata" }),
     { apiVersion: "meta.k8s.io/v1", kind: "PartialObjectMetadata", metadata: { name: "example" } });
+});
+
+test("response negotiation follows media, version, stream, quality and feature support", () => {
+  const negotiate = (accept: string | undefined, list = false, watch = false, supportsProtobuf = true, supportsTable = true) =>
+    negotiateResponseRepresentation(accept, list, watch, supportsProtobuf, supportsTable);
+  assert.equal(negotiate(undefined), undefined);
+  assert.equal(negotiate("application/json"), undefined);
+  assert.deepEqual(negotiate("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"),
+    { format: "json", version: "v1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/json;feature;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"),
+    { format: "json", version: "v1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1beta1"),
+    { format: "protobuf", version: "v1beta1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/*;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"),
+    { format: "json", version: "v1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1", true),
+    { format: "json", version: "v1", kind: "PartialObjectMetadataList" });
+  assert.deepEqual(negotiate("application/json;stream=watch;as=PartialObjectMetadata;g=meta.k8s.io;v=v1", false, true),
+    { format: "json", version: "v1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/json;as=Table;g=meta.k8s.io;v=v1"),
+    { format: "json", version: "v1", kind: "Table" });
+  assert.deepEqual(negotiate("application/json;as=Table;g=meta.k8s.io;v=v1beta1"),
+    { format: "json", version: "v1beta1", kind: "Table" });
+  assert.deepEqual(negotiate("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1;q=0.2, " +
+    "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1beta1;q=0.8"),
+  { format: "json", version: "v1beta1", kind: "PartialObjectMetadata" });
+  assert.deepEqual(negotiate("application/vnd.kubernetes.protobuf;as=Unknown;g=meta.k8s.io;v=v1, application/json"), { format: "json" });
+  assert.throws(() => negotiate("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1;stream=watch"),
+    /requested response representation is not available/);
+  assert.throws(() => negotiate("application/vnd.kubernetes.protobuf,application/json;as=Unknown;g=meta.k8s.io;v=v1", false, false, false),
+    /requested response representation is not available/);
+  assert.throws(() => negotiate("application/json;as=Table;g=meta.k8s.io;v=v2"), /requested response representation is not available/);
+  assert.throws(() => negotiate("text/plain;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"),
+    /requested response representation is not available/);
+  assert.throws(() => negotiate("application/json;as=Table;g=other;v=v1", false, false, true, true),
+    /requested response representation is not available/);
+  assert.throws(() => negotiate("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1;q=0"),
+    /requested response representation is not available/);
+  assert.throws(() => negotiate("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1;q=1.1"),
+    /requested response representation is not available/);
+});
+
+test("partial metadata projection preserves non-list values when list contents are malformed", () => {
+  const value = { apiVersion: "v1", kind: "ConfigMapList", metadata: {}, items: "invalid" };
+  assert.equal(projectPartialMetadata(value, { format: "json", version: "v1", kind: "PartialObjectMetadataList" }), value);
+  const status = { apiVersion: "v1", kind: "Status", metadata: {} };
+  assert.equal(projectPartialMetadata(status, { format: "json", version: "v1", kind: "PartialObjectMetadata" }), status);
 });
 
 test("serves metadata-only objects, lists, patches and watches in JSON and Protobuf", { timeout: 20_000 }, async () => {

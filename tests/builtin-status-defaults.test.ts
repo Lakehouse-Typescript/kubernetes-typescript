@@ -16,6 +16,7 @@ test("built-in status defaults follow the versioned API and return independent c
   assert.deepEqual(initialBuiltinStatus(registry.getByPlural("daemonsets", "apps", "v1")!), {
     currentNumberScheduled: 0, numberMisscheduled: 0, desiredNumberScheduled: 0, numberReady: 0,
   });
+  assert.equal(initialBuiltinStatus({ ...service, apiVersion: "example.com/v1", kind: "CustomStatus" }), undefined);
   assert.equal(initialBuiltinStatus({ ...service, customResourceDefinition: "services.example.com" }), undefined);
   assert.equal(initialBuiltinStatus(registry.getByPlural("configmaps", "", "v1")!), undefined);
 });

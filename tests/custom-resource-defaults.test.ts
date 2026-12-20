@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defaultCustomResource } from "../src/api/custom-resource-defaults.js";
+import { defaultCustomResource, pruneCustomResource } from "../src/api/custom-resource-defaults.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
 test("custom resource defaults recurse through objects, arrays and maps without changing stored values", () => {
@@ -14,6 +14,22 @@ test("custom resource defaults recurse through objects, arrays and maps without 
     spec: { entries: [{ value: "A" }, { value: "A" }], map: { one: { value: "A" } }, nullable: null },
   });
   assert.deepEqual(value.spec.entries, [{}, { value: null }]);
+});
+
+test("custom resource pruning honors preserved fields and removes undeclared fields", () => {
+  const value = { apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "item", extra: true },
+    spec: { color: "blue", plugin: { mode: "fast" }, entries: [{ color: "green", internal: true }] },
+    status: { phase: "Ready", internal: true } };
+  const schema = { type: "object", properties: {
+    spec: { type: "object", properties: { color: { type: "string" }, entries: { type: "array", items: {
+      type: "object", properties: { color: { type: "string" } },
+    } } }, "x-kubernetes-preserve-unknown-fields": true },
+    status: { type: "object", properties: { phase: { type: "string" } } },
+  } };
+  assert.deepEqual(pruneCustomResource(value, schema), {
+    apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "item", extra: true },
+    spec: { color: "blue", plugin: { mode: "fast" }, entries: [{ color: "green" }] }, status: { phase: "Ready" },
+  });
 });
 
 test("CRD schema changes default existing resources on read and preserve previously stored defaults", async () => {

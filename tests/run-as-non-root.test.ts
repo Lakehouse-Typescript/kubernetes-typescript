@@ -16,6 +16,9 @@ test("Linux non-root verification follows the effective user and image identity"
   assert.equal(verify({ runAsNonRoot: false }, "0"), undefined);
   assert.match(verify({ ...security, runAsUser: 0 }, "1000") ?? "", /runAsUser breaks non-root policy/);
   assert.equal(verify({ ...security, runAsUser: 1000 }, "0"), undefined);
+  for (const runAsUser of ["1000", -1, 1.5, 2_147_483_648]) {
+    assert.match(verify({ ...security, runAsUser }, "1000") ?? "", /invalid runAsUser/);
+  }
   assert.match(verify(security, "0") ?? "", /image will run as root/);
   assert.match(verify(security, null) ?? "", /image will run as root/);
   assert.match(verify(security, null, "app") ?? "", /non-numeric user \(app\)/);

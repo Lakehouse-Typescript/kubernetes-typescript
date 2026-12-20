@@ -16,7 +16,7 @@ test("aggregated API requests remove caller credentials and replace remote ident
     username: "user03",
     uid: "uid-123",
     groups: ["team-a", "system:authenticated"],
-    extra: { scope: ["metrics:read"] },
+    extra: { scope: ["metrics:read"], "": ["ignored"] },
   }, true);
 
   assert.equal(headers.host, "metrics.internal");
@@ -27,6 +27,7 @@ test("aggregated API requests remove caller credentials and replace remote ident
   assert.deepEqual(headers["x-remote-group"], ["team-a", "system:authenticated"]);
   assert.equal(headers["x-remote-uid"], "uid-123");
   assert.deepEqual(headers["x-remote-extra-scope"], ["metrics:read"]);
+  assert.equal(headers["x-remote-extra-"], undefined);
   assert.equal(headers["impersonate-user"], undefined);
   assert.equal(headers["x-trace-secret"], undefined);
 });

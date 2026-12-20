@@ -164,3 +164,64 @@ test("CSI attachment recovery handles source races, completed attaches, and canc
     assert.equal((await store.get(attachments, undefined, "cancelled"))?.status?.attachError, undefined);
   } finally { await store.close(); }
 });
+
+test("CSI detach completion clears only its finalizer and deletes completed attachments", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const attachments = registry.getByPlural("volumeattachments", "storage.k8s.io", "v1")!;
+  const driver = "example.csi.test";
+  const manager = new CsiControllerManager(store, registry);
+  const internal = manager as unknown as {
+    finishDetach(resource: ResourceDefinition, attachment: KubernetesObject, driver: string): Promise<void>;
+  };
+  try {
+    await internal.finishDetach(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "missing" } }, driver);
+
+    const retained = await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "retained", finalizers: ["external-attacher/example-csi-test", "example.com/cleanup"] },
+      status: { attached: true, attachmentMetadata: { device: "one" }, attachError: { message: "old attach" },
+        detachError: { message: "old detach" } } });
+    await internal.finishDetach(attachments, retained, driver);
+    const updated = await store.get(attachments, undefined, "retained");
+    assert.deepEqual(updated?.metadata.finalizers, ["example.com/cleanup"]);
+    assert.deepEqual(updated?.status, { attached: false });
+
+    const deleting = await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "deleting", deletionTimestamp: "2026-12-20T00:00:00.000Z",
+        finalizers: ["external-attacher/example-csi-test"] }, status: { attached: false } });
+    await internal.finishDetach(attachments, deleting, driver);
+    assert.equal(await store.get(attachments, undefined, "deleting"), undefined);
+
+    const alreadyDone = await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "already-done", deletionTimestamp: "2026-12-20T00:00:00.000Z" }, status: { attached: false } });
+    await internal.finishDetach(attachments, alreadyDone, driver);
+    assert.equal(await store.get(attachments, undefined, "already-done"), undefined);
+  } finally { await store.close(); }
+});
+
+test("CSI attachment deletion removes finalizer-free objects and marks protected ones", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const attachments = registry.getByPlural("volumeattachments", "storage.k8s.io", "v1")!;
+  const manager = new CsiControllerManager(store, registry);
+  const internal = manager as unknown as {
+    requestAttachmentDeletion(resource: ResourceDefinition, attachment: KubernetesObject): Promise<void>;
+  };
+  try {
+    await internal.requestAttachmentDeletion(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "missing" } });
+    for (const name of ["without-finalizers", "already-terminating"]) {
+      await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+        metadata: { name, ...(name === "already-terminating" ? { deletionTimestamp: "2026-12-20T00:00:00.000Z" } : {}) } });
+      await internal.requestAttachmentDeletion(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+        metadata: { name } });
+      assert.equal(await store.get(attachments, undefined, name), undefined);
+    }
+    await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "protected", finalizers: ["external-attacher/example-csi-test"] } });
+    await internal.requestAttachmentDeletion(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "protected" } });
+    const protectedAttachment = await store.get(attachments, undefined, "protected");
+    assert.ok(protectedAttachment?.metadata.deletionTimestamp);
+    assert.deepEqual(protectedAttachment?.metadata.finalizers, ["external-attacher/example-csi-test"]);
+  } finally { await store.close(); }
+});

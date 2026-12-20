@@ -26,6 +26,28 @@ async function fixture(options: ConstructorParameters<typeof HorizontalPodAutosc
     reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void>;
     recordFailure(resource: ResourceDefinition, object: KubernetesObject, error: unknown): Promise<void>;
     refreshSelectors(objects: KubernetesObject[]): Promise<void>;
+    calculateMetric(
+      metric: Record<string, unknown>,
+      pods: KubernetesObject[],
+      podMetrics: Map<string, KubernetesObject>,
+      currentReplicas: number,
+      statusReplicas: number,
+      namespace: string,
+      selectorText: string,
+      tolerances: {
+        up: { numerator: bigint; denominator: bigint };
+        down: { numerator: bigint; denominator: bigint };
+      },
+    ): Promise<unknown>;
+    tolerancesForBehavior(value: unknown): {
+      up: { numerator: bigint; denominator: bigint };
+      down: { numerator: bigint; denominator: bigint };
+    };
+    scalingPolicies(rules: Record<string, unknown>, direction: "up" | "down"): Array<{
+      type: "Pods" | "Percent";
+      value: number;
+      periodSeconds: number;
+    }>;
   };
   await store.create(deployments, { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "web", namespace: "test" },
     spec: { replicas: 2, selector: { matchLabels: { app: "web" } } }, status: { replicas: 2 } });
@@ -583,5 +605,160 @@ test("autoscaling supports aggregated scale and object-metric resources", async 
     assert.equal(updates[0]?.spec?.replicas, 4);
     assert.ok(paths[0]?.includes("widgets.example.com/observed/requests"));
     assert.ok(paths[0]?.includes("metricLabelSelector=zone+in+%28east%2Cwest%29"));
+  } finally { await f.store.close(); }
+});
+
+test("HPA behavior validation covers tolerance and policy defaults", async () => {
+  const invalidStore = new MemoryObjectStore();
+  try {
+    assert.throws(() => new HorizontalPodAutoscalerController(invalidStore, new ResourceRegistry(), {
+      tolerance: "not-a-quantity",
+    }), /autoscaler tolerance must be a nonnegative quantity/);
+  } finally { await invalidStore.close(); }
+
+  const f = await fixture();
+  try {
+    assert.deepEqual(f.internal.scalingPolicies({}, "up"), [
+      { type: "Percent", value: 100, periodSeconds: 15 },
+      { type: "Pods", value: 4, periodSeconds: 15 },
+    ]);
+    assert.deepEqual(f.internal.scalingPolicies({}, "down"), [
+      { type: "Percent", value: 100, periodSeconds: 15 },
+    ]);
+    assert.throws(() => f.internal.scalingPolicies({ policies: [{ type: "Nodes", value: 1, periodSeconds: 15 }] }, "up"),
+      /behavior policies require/);
+    assert.throws(() => f.internal.scalingPolicies({ policies: [{ type: "Pods", value: -1, periodSeconds: 15 }] }, "up"),
+      /behavior policies require/);
+    assert.throws(() => f.internal.scalingPolicies({ policies: [{ type: "Pods", value: 1, periodSeconds: 0 }] }, "down"),
+      /behavior policies require/);
+    assert.throws(() => f.internal.scalingPolicies({ selectPolicy: "First" }, "up"), /selectPolicy must be Max, Min, or Disabled/);
+    assert.throws(() => f.internal.tolerancesForBehavior({ scaleUp: { tolerance: "invalid" } }),
+      /scaleUp tolerance must be nonnegative/);
+  } finally { await f.store.close(); }
+
+  const fixedTolerance = await fixture({ configurableTolerance: false, tolerance: 0.1 });
+  try {
+    assert.deepEqual(fixedTolerance.internal.tolerancesForBehavior({ scaleUp: { tolerance: "invalid" } }), {
+      up: { numerator: 1n, denominator: 10n },
+      down: { numerator: 1n, denominator: 10n },
+    });
+  } finally { await fixedTolerance.store.close(); }
+});
+
+test("HPA metric calculators reject malformed sources, samples and targets", async () => {
+  let response: unknown = { items: [{ describedObject: { name: "web-0" }, value: "20" }] };
+  const f = await fixture({ onMetricApiRequest: async () => response });
+  try {
+    const pods = (await f.store.list(f.pods, "test")).items;
+    const podMetrics = new Map(pods.map((pod) => ["test/" + pod.metadata.name, {
+      apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: pod.metadata,
+      containers: [{ name: "app", usage: { cpu: "200m" } }],
+    } satisfies KubernetesObject]));
+    const memoryMetrics = new Map([...podMetrics].map(([key, metrics]) => [key, {
+      ...metrics, containers: [{ name: "app", usage: { memory: "200Mi" } }],
+    }]));
+    const tolerances = {
+      up: { numerator: 0n, denominator: 1n },
+      down: { numerator: 0n, denominator: 1n },
+    };
+    const calculate = (metric: Record<string, unknown>, selectedPods = pods, samples = podMetrics) =>
+      f.internal.calculateMetric(metric, selectedPods, samples, 2, 2, "test", "app=web", tolerances);
+
+    assert.equal(await calculate({ type: "Unknown", unknown: {} }), undefined);
+    assert.equal(await calculate({ type: "Resource" }), undefined);
+    await assert.rejects(calculate({ type: "Resource", resource: { name: "cpu" } }), /requires name and target/);
+    await assert.rejects(calculate({ type: "ContainerResource", containerResource: {
+      name: "cpu", target: { type: "Utilization", averageUtilization: 80 },
+    } }), /requires a container name/);
+    await assert.rejects(calculate({ type: "Resource", resource: {
+      name: "cpu", target: { type: "Utilization", averageUtilization: 0 },
+    } }), /requires a positive averageUtilization/);
+    await assert.rejects(calculate({ type: "Resource", resource: {
+      name: "cpu", target: { type: "AverageValue", averageValue: "0" },
+    } }), /averageValue target must be a positive quantity/);
+    await assert.rejects(calculate({ type: "Resource", resource: {
+      name: "memory", target: { type: "Utilization", averageUtilization: 80 },
+    } }, pods, memoryMetrics), /missing memory request/);
+    await assert.rejects(calculate({ type: "Resource", resource: {
+      name: "cpu", target: { type: "AverageValue", averageValue: "10m" },
+    } }, pods, new Map()), /metrics are unavailable/);
+    await assert.rejects(calculate({ type: "Resource", resource: {
+      name: "cpu", target: { type: "AverageValue", averageValue: "10m" },
+    } }, []), /no Pods match/);
+
+    await assert.rejects(calculate({ type: "Pods", pods: { metric: {}, target: {} } }), /requires a metric name/);
+    await assert.rejects(calculate({ type: "Pods", pods: {
+      metric: { name: "requests" }, target: { averageValue: "10" },
+    } }, []), /no Pods match/);
+    response = { items: [{ describedObject: {}, value: "20" }] };
+    await assert.rejects(calculate({ type: "Pods", pods: {
+      metric: { name: "requests" }, target: { averageValue: "10" },
+    } }), /without a valid name or quantity/);
+    response = { items: [] };
+    await assert.rejects(calculate({ type: "Pods", pods: {
+      metric: { name: "requests" }, target: { averageValue: "10" },
+    } }), /returned no values/);
+    response = { items: [{ describedObject: { name: "web-0" }, value: "20" }] };
+    await assert.rejects(calculate({ type: "Pods", pods: {
+      metric: { name: "requests" }, target: { averageValue: "0" },
+    } }), /averageValue target must be a positive quantity/);
+
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Unregistered", name: "web-0" },
+      target: { type: "Value", value: "10" },
+    } }), /does not identify a registered API resource/);
+    response = { items: [] };
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "AverageValue", averageValue: "10" },
+    } }), /must return exactly one Object metric/);
+    response = { value: "20" };
+    const namespaceMetric = await calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "AverageValue", averageValue: "10" },
+    } });
+    assert.ok(namespaceMetric);
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "AverageValue", averageValue: "0" },
+    } }), /Object metric target must be a positive quantity/);
+
+    await assert.rejects(calculate({ type: "External", external: {
+      metric: { name: "queue" }, target: {},
+    } }), /requires a metric name and Value or AverageValue target/);
+    response = { items: [] };
+    await assert.rejects(calculate({ type: "External", external: {
+      metric: { name: "queue" }, target: { type: "Value", value: "10" },
+    } }), /returned no values/);
+    response = { items: [{ value: "bad" }] };
+    await assert.rejects(calculate({ type: "External", external: {
+      metric: { name: "queue" }, target: { type: "Value", value: "10" },
+    } }), /invalid quantity/);
+    response = { items: [{ value: "20" }] };
+    await assert.rejects(calculate({ type: "External", external: {
+      metric: { name: "queue" }, target: { type: "Value", value: "0" },
+    } }), /External metric target must be a positive quantity/);
+  } finally { await f.store.close(); }
+});
+
+test("HPA reconciliation validates the scale target identity and replica bounds", async () => {
+  const f = await fixture();
+  try {
+    const autoscaler = await f.createAutoscaler();
+    await assert.rejects(f.internal.reconcileOne(f.autoscalers, {
+      ...autoscaler, metadata: { ...autoscaler.metadata, namespace: undefined },
+    }), /requires metadata.namespace/);
+    await assert.rejects(f.internal.reconcileOne(f.autoscalers, {
+      ...autoscaler, spec: { ...autoscaler.spec, scaleTargetRef: { apiVersion: "v1", kind: "Pod", name: "web" } },
+    }), /does not identify a registered scale resource/);
+    await assert.rejects(f.internal.reconcileOne(f.autoscalers, {
+      ...autoscaler, spec: { ...autoscaler.spec, maxReplicas: 0 },
+    }), /requires 0 <= minReplicas <= maxReplicas/);
+    await assert.rejects(f.internal.reconcileOne(f.autoscalers, {
+      ...autoscaler, spec: { ...autoscaler.spec, minReplicas: 11, maxReplicas: 10 },
+    }), /requires 0 <= minReplicas <= maxReplicas/);
+    await assert.rejects(f.internal.reconcileOne(f.autoscalers, {
+      ...autoscaler, spec: { ...autoscaler.spec, minReplicas: 0, metrics: [{ type: "Resource" }] },
+    }), /minReplicas: 0 requires an Object or External metric source/);
   } finally { await f.store.close(); }
 });

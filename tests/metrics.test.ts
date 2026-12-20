@@ -26,5 +26,7 @@ test("HTTP metrics include active requests, counters, and duration totals", () =
 test("HTTP metric labels cannot inject Prometheus lines", () => {
   const metrics = new ControlPlaneMetrics();
   metrics.observeRequest("GET\nmalicious", 200, 0);
+  metrics.observeRequest("GET", 99, 0);
   assert.match(metrics.render(0), /method="OTHER"/);
+  assert.match(metrics.render(0), /method="GET",code="500"/);
 });

@@ -24,6 +24,8 @@ test("Node and Pod addresses use one canonical address per family in node order"
 test("Host-network Pod addresses retain the primary and add the second family", () => {
   const node = ["192.0.2.1", "2001:db8::1"];
   assert.deepEqual(hostNetworkPodIps({}, node), node);
+  assert.deepEqual(hostNetworkPodIps({ podIP: "invalid", podIPs: [{ ip: "192.0.2.9" }, {}, { ip: "2001:db8::9" }] }, node),
+    ["192.0.2.9", "2001:db8::9"]);
   assert.deepEqual(hostNetworkPodIps({ podIP: "192.0.2.9", podIPs: [{ ip: "192.0.2.9" }] }, node),
     ["192.0.2.9", "2001:db8::1"]);
   assert.deepEqual(hostNetworkPodIps({ podIP: "2001:db8::9", podIPs: [{ ip: "2001:db8::9" }, { ip: "192.0.2.9" }] }, node),

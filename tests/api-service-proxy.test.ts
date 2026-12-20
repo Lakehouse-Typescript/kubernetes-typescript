@@ -409,6 +409,10 @@ test("legacy discovery preserves subresources and checks scope", () => {
   assert.equal(resources?.[0]?.scope, "Namespaced");
   assert.deepEqual(resources?.[0]?.subresources, [{ subresource: "status", verbs: ["update"],
     responseKind: { group: "", version: "", kind: "Widget" } }]);
+  assert.deepEqual(legacyResourcesToDiscovery([{ name: "widgets/status", namespaced: true }]), [{
+    resource: "widgets", scope: "Namespaced", responseKind: { group: "", version: "", kind: "" },
+    subresources: [{ subresource: "status", verbs: [], responseKind: { group: "", version: "", kind: "" } }],
+  }]);
   assert.equal(legacyResourcesToDiscovery([{ name: "widgets", namespaced: true }, { name: "widgets/status" }]), undefined);
   assert.equal(remoteVersionDiscovery({ kind: "APIGroupDiscoveryList", items: [] }, "example.com", "v1"), undefined);
 });

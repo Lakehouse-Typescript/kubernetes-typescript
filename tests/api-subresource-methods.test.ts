@@ -35,3 +35,27 @@ test("resource subresources accept their supported methods and require the right
   rejects("finalize", pods, "PUT", "MethodNotAllowed");
   rejects("eviction", namespaces, "POST", "MethodNotAllowed");
 });
+
+test("resource subresource dispatch validates upgrade routes, proxy methods, and token issuance", async () => {
+  const registry = new ResourceRegistry();
+  const pods = registry.getByPlural("pods")!;
+  const services = registry.getByPlural("services")!;
+  const accounts = registry.getByPlural("serviceaccounts")!;
+  const server = Object.create(KubeApiServer.prototype) as {
+    handleResourceSubresource(...args: unknown[]): Promise<unknown>;
+  };
+  const invoke = (resource: ResourceDefinition, subresource: string | undefined, method: string) =>
+    server.handleResourceSubresource({}, {}, new URL("http://kubernetes.default"), {
+      namespace: "ns", name: "object", ...(subresource === undefined ? {} : { subresource }),
+    }, resource, { username: "user", groups: [] }, method, false, "Strict", () => {});
+
+  assert.equal(await invoke(pods, undefined, "GET"), false);
+  await assert.rejects(invoke(pods, "unknown", "GET"), (error: unknown) => error instanceof ApiError && error.reason === "NotFound");
+  await assert.rejects(invoke(services, "proxy", "TRACE"), (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
+  await assert.rejects(invoke(pods, "exec", "PATCH"), (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
+  await assert.rejects(invoke(pods, "exec", "GET"), (error: unknown) => error instanceof ApiError &&
+    error.reason === "BadRequest" && /connection upgrade/.test(error.message));
+  assert.ok(accounts.subresources?.includes("token"));
+  await assert.rejects(invoke(accounts, "token", "POST"), (error: unknown) => error instanceof ApiError &&
+    error.reason === "NotFound" && /issuance is not configured/.test(error.message));
+});

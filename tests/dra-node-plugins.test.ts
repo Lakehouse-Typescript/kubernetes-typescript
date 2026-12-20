@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,224 @@ test("DRA rejects invalid checkpoints and unreserved claims before preparing dev
     await assert.rejects(manager.start(), /invalid JSON/);
     await assert.rejects(manager.preparePod(pod("other-pod")), /not reserved/);
     await assert.rejects(manager.preparePod({ ...pod("pod-1"), metadata: { name: "pod" } }), /Pod identity/);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA state files reject malformed claims and driver records", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-state-shapes-"));
+  const driver = { name: "gpu.example.com", skipPrepare: false, skipUnprepare: false, attempted: true, prepared: true, devices: [] };
+  const savedClaim = { namespace: "team", name: "claim", uid: "claim-uid", podUids: ["pod-1"], drivers: [driver] };
+  const cases: Array<[unknown, RegExp]> = [
+    [{ version: 2, claims: [] }, /unsupported format/],
+    [{ version: 1, claims: [{}] }, /invalid ResourceClaim entry/],
+    [{ version: 1, claims: [{ ...savedClaim, podUids: [4] }] }, /invalid Pod reference/],
+    [{ version: 1, claims: [{ ...savedClaim, drivers: [{}] }] }, /invalid driver entry/],
+    [{ version: 1, claims: [{ ...savedClaim, drivers: [{ ...driver, devices: [null] }] }] }, /invalid prepared device data/],
+    [{ version: 1, claims: [savedClaim, savedClaim] }, /duplicate ResourceClaims/],
+  ];
+  try {
+    for (const [index, [value, message]] of cases.entries()) {
+      const statePath = join(directory, `state-${index}.json`);
+      await writeFile(statePath, JSON.stringify(value));
+      const manager = new DRANodePluginManager({} as KubernetesApiClient, join(directory, `registration-${index}`), statePath);
+      try { await assert.rejects(manager.start(), message); }
+      finally { manager.close(); }
+    }
+    const unreadablePath = join(directory, "unreadable");
+    await mkdir(unreadablePath);
+    const unreadable = new DRANodePluginManager({} as KubernetesApiClient, join(directory, "registration-unreadable"), unreadablePath);
+    try { await assert.rejects(unreadable.start(), { code: "EISDIR" }); }
+    finally { unreadable.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("DRA maps extended claim requests and retries unprepare when a driver disappears", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-extended-"));
+  const api = new KubernetesApiClient("http://localhost", "token");
+  const claimValue: KubernetesObject = { apiVersion: "resource.k8s.io/v1", kind: "ResourceClaim",
+    metadata: { name: "extended", namespace: "team", uid: "extended-uid" },
+    status: { reservedFor: [{ resource: "pods", uid: "pod-1" }], allocation: { devices: { results: [
+      { driver: "gpu.example.com", pool: "pool", device: "gpu-1", request: "fast" },
+    ] } } } };
+  let currentClaim = claimValue;
+  context.mock.method(api, "get", async <T>(): Promise<T> => currentClaim as T);
+  const device = { pool_name: "pool", device_name: "gpu-1", request_names: ["fast"],
+    cdi_device_ids: ["gpu.example.com/device=1"], share_id: "shared" };
+  let failUnprepare = false;
+  const plugin = { async call(method: string) {
+    if (method === "NodePrepareResources") return { claims: { "extended-uid": { devices: [device] } } };
+    if (failUnprepare) throw new Error("driver unavailable");
+    return { claims: { "extended-uid": {} } };
+  } };
+  let activePlugin: typeof plugin | undefined = plugin;
+  const manager = new DRANodePluginManager(api, join(directory, "registration"), join(directory, "state.json"));
+  Object.assign(manager, { getPlugin: () => activePlugin });
+  const workload: KubernetesObject = { ...pod("pod-1"), spec: {}, status: { extendedResourceClaimStatus: {
+    resourceClaimName: "extended", requestMappings: [{ containerName: "worker", requestName: "fast" }],
+  } } };
+  try {
+    await manager.start();
+    await manager.preparePod(workload);
+    const worker = { name: "worker" };
+    assert.deepEqual(manager.containerDevices(workload, worker), [{ name: "gpu.example.com/device=1" }]);
+    assert.deepEqual(manager.dynamicResources(workload, worker), [{ claim_name: "extended", claim_namespace: "team",
+      claim_resources: [{ driver_name: "gpu.example.com", pool_name: "pool", device_name: "gpu-1", share_id: "shared",
+        cdi_devices: [{ name: "gpu.example.com/device=1" }] }] }]);
+
+    currentClaim = { ...claimValue, metadata: { ...claimValue.metadata, uid: "replacement-uid" } };
+    await assert.rejects(manager.preparePod(workload), /was replaced while its devices are prepared/);
+    currentClaim = claimValue;
+    activePlugin = undefined;
+    await assert.rejects(manager.unpreparePod("pod-1"), /is not registered while/);
+    activePlugin = plugin;
+    failUnprepare = true;
+    const log = context.mock.method(console, "error", () => undefined);
+    await manager.reconcileActivePods(new Set());
+    assert.equal(log.mock.callCount(), 1);
+    failUnprepare = false;
+    await manager.unpreparePod("pod-1");
+    assert.deepEqual((JSON.parse(await readFile(join(directory, "state.json"), "utf8")) as { claims: unknown[] }).claims, []);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA removes temporary checkpoint files when state replacement fails", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-checkpoint-"));
+  const statePath = join(directory, "state.json");
+  const manager = new DRANodePluginManager({} as KubernetesApiClient, join(directory, "registration"), statePath);
+  try {
+    await manager.start();
+    await mkdir(statePath);
+    const persist = (manager as unknown as { persistState(): Promise<void> }).persistState.bind(manager);
+    await assert.rejects(persist());
+    assert.equal((await readdir(directory)).some((entry) => entry.startsWith("state.json.") && entry.endsWith(".tmp")), false);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA retries socket scans and forgets removed registrations", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-scan-"));
+  const registrationDirectory = join(directory, "registration");
+  const manager = new DRANodePluginManager({} as KubernetesApiClient, registrationDirectory, join(directory, "state.json"));
+  const internal = manager as unknown as {
+    scheduleScan(signal?: AbortSignal): void;
+    scan(signal?: AbortSignal): Promise<void>;
+    scanDirectory(signal?: AbortSignal): Promise<void>;
+    scanTask?: Promise<void>;
+    sockets: Map<string, { signature: string; driverName: string; endpoint: string }>;
+    ignoredSockets: Map<string, string>;
+    plugins: Map<string, Map<string, { close(): void }>>;
+  };
+  const log = context.mock.method(console, "error", () => undefined);
+  try {
+    internal.scheduleScan();
+    const scheduled = internal.scanTask;
+    assert.ok(scheduled);
+    internal.scheduleScan();
+    await scheduled;
+    assert.equal(log.mock.callCount(), 1);
+    await internal.scan();
+    assert.equal(log.mock.callCount(), 2);
+    const aborted = new AbortController();
+    aborted.abort();
+    internal.scheduleScan(aborted.signal);
+    assert.equal(internal.scanTask, undefined);
+
+    await mkdir(registrationDirectory);
+    let closed = 0;
+    const socket = join(registrationDirectory, "removed.sock");
+    internal.sockets.set(socket, { signature: "old", driverName: "gpu.example.com", endpoint: socket });
+    internal.ignoredSockets.set(join(registrationDirectory, "ignored.sock"), "old");
+    internal.plugins.set("gpu.example.com", new Map([[socket, { close: () => { closed++; } }]]));
+    await internal.scanDirectory();
+    assert.equal(closed, 1);
+    assert.equal(internal.sockets.size, 0);
+    assert.equal(internal.ignoredSockets.size, 0);
+    assert.equal(internal.plugins.size, 0);
+  } finally {
+    manager.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA registration reports a plugin that fails to identify itself", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-registration-error-"));
+  const registrationDirectory = join(directory, "registration");
+  await mkdir(registrationDirectory);
+  const endpoint = "unix://" + join(registrationDirectory, "plugin.sock");
+  const server = new grpc.Server();
+  const notifications: boolean[] = [];
+  server.addService(registration, {
+    getInfo: (_call, callback) => callback(new Error("registration handshake failed")),
+    notifyRegistrationStatus: (call, callback) => {
+      notifications.push(call.request.plugin_registered as boolean);
+      callback(null, {});
+    },
+  });
+  const manager = new DRANodePluginManager({} as KubernetesApiClient, registrationDirectory, join(directory, "state.json"));
+  const log = context.mock.method(console, "error", () => undefined);
+  try {
+    await new Promise<void>((resolve, reject) => server.bindAsync(endpoint, grpc.ServerCredentials.createInsecure(),
+      (error) => error ? reject(error) : resolve()));
+    await manager.start();
+    assert.deepEqual(notifications, [false]);
+    assert.equal(log.mock.callCount(), 1);
+  } finally {
+    manager.close();
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA ignores registration sockets that advertise another plugin kind", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-ignored-"));
+  const registrationDirectory = join(directory, "registration");
+  await mkdir(registrationDirectory);
+  const socketPath = join(registrationDirectory, "other.sock");
+  const endpoint = "unix://" + socketPath;
+  const server = new grpc.Server();
+  let notifications = 0;
+  server.addService(registration, {
+    getInfo: (_call, callback) => callback(null, { type: "OtherPlugin", name: "other.example.com", endpoint }),
+    notifyRegistrationStatus: (_call, callback) => { notifications++; callback(null, {}); },
+  });
+  const manager = new DRANodePluginManager({} as KubernetesApiClient, registrationDirectory, join(directory, "state.json"));
+  const ignoredSockets = (manager as unknown as { ignoredSockets: Map<string, string> }).ignoredSockets;
+  try {
+    await new Promise<void>((resolve, reject) => server.bindAsync(endpoint, grpc.ServerCredentials.createInsecure(),
+      (error) => error ? reject(error) : resolve()));
+    await manager.start();
+    assert.equal(ignoredSockets.has(socketPath), true);
+    await (manager as unknown as { scanDirectory(): Promise<void> }).scanDirectory();
+    assert.equal(notifications, 0);
+  } finally {
+    manager.close();
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DRA rejects devices with missing node details and claims without prepared CDI data", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-dra-device-errors-"));
+  const api = new KubernetesApiClient("http://localhost", "token");
+  context.mock.method(api, "get", async <T>(): Promise<T> => claim() as T);
+  const manager = new DRANodePluginManager(api, join(directory, "registration"), join(directory, "state.json"));
+  const invalidPlugin = { async call() {
+    return { claims: { "claim-uid": { devices: [{ request_names: ["fast", 1], pool_name: "pool", device_name: "gpu-1", cdi_device_ids: [] }] } } };
+  } };
+  Object.assign(manager, { getPlugin: () => invalidPlugin });
+  try {
+    await manager.start();
+    const container = { resources: { claims: [{ name: "gpu", request: "fast" }] } };
+    assert.throws(() => manager.containerDevices(pod("pod-1"), container), /has not been prepared/);
+    await assert.rejects(manager.preparePod(pod("pod-1")), /invalid device data/);
   } finally {
     manager.close();
     await rm(directory, { recursive: true, force: true });

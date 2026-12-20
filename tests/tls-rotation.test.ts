@@ -179,12 +179,44 @@ test("API TLS rotation updates serving certificates and both client trust bundle
 
     const reloader = new TlsFileReloader({ certificate: certPath, key: keyPath, clientCa: clientPath, requestHeaderCa: headerPath });
     const before = reloader.current.fingerprint;
+    assert.equal(reloader.reload(() => assert.fail("unchanged TLS must not be published")), false);
+    for (const interval of [0, -1, 1.5, 2_147_483_648]) {
+      assert.throws(() => new TlsFileReloader({ certificate: certPath, key: keyPath }, interval), /positive timer interval/);
+    }
     const authentication = new RequestAuthenticator({ clientCaFile: clientPath, requestHeader: { clientCaFile: headerPath } });
     assert.throws(() => authentication.validateCertificateAuthorities(reloader.current.clientCa, reloader.current.clientCa), /overlap/);
     await copyFile(servingA.key, keyPath);
     assert.throws(() => reloader.reload(() => assert.fail("invalid TLS must not be published")));
     assert.equal(reloader.current.fingerprint, before);
     await copyFile(servingB.key, keyPath);
+
+    const timerCertificatePath = join(directory, "timer.crt"), timerKeyPath = join(directory, "timer.key");
+    await Promise.all([copyFile(servingB.cert, timerCertificatePath), copyFile(servingB.key, timerKeyPath)]);
+    const timerReloader = new TlsFileReloader({ certificate: timerCertificatePath, key: timerKeyPath }, 10);
+    await copyFile(servingA.key, timerKeyPath);
+    const originalConsoleError = console.error;
+    const reloadErrors: unknown[][] = [];
+    let appliedFingerprint = "";
+    console.error = (...args: unknown[]) => { reloadErrors.push(args); };
+    try {
+      timerReloader.start((configuration) => { appliedFingerprint = configuration.fingerprint; });
+      assert.throws(() => timerReloader.start(() => {}), /already running/);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(reloadErrors.length, 1, "identical reload errors should be logged once");
+      timerReloader.stop();
+      await Promise.all([copyFile(servingA.cert, timerCertificatePath), copyFile(servingA.key, timerKeyPath)]);
+      timerReloader.start((configuration) => { appliedFingerprint = configuration.fingerprint; });
+      for (let attempt = 0; appliedFingerprint === "" && attempt < 20; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.notEqual(appliedFingerprint, "");
+      assert.equal(timerReloader.current.fingerprint, appliedFingerprint);
+      timerReloader.stop();
+      timerReloader.stop();
+    } finally {
+      timerReloader.stop();
+      console.error = originalConsoleError;
+    }
   } finally {
     connection?.destroy();
     nodeStats?.close();

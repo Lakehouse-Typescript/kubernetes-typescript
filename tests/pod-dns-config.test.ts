@@ -53,6 +53,10 @@ test("Pod DNS validation checks policy, nameservers, searches and option names",
     searches: ["bad..example"], options: [{ name: "" }] } }, "spec.template.spec");
   assert.deepEqual(causes.map((cause) => cause.field), ["spec.template.spec.dnsPolicy", "spec.template.spec.dnsConfig.nameservers",
     "spec.template.spec.dnsConfig.nameservers[0]", "spec.template.spec.dnsConfig.searches[0]", "spec.template.spec.dnsConfig.options[0].name"]);
+  const emptyNameservers = podDnsCauses({ dnsPolicy: "None", dnsConfig: { nameservers: [] } });
+  assert.equal(emptyNameservers[0]?.reason, "FieldValueRequired");
+  const longSearch = podDnsCauses({ dnsConfig: { searches: ["a".repeat(2049)] } });
+  assert.ok(longSearch.some((cause) => cause.field === "spec.dnsConfig.searches" && /2048/.test(cause.message)));
 });
 
 test("Pod and workload templates validate DNS settings at their own paths", () => {

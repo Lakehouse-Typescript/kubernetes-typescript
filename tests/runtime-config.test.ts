@@ -16,6 +16,8 @@ test("runtime API selection validates keys and applies specific overrides", () =
   assert.throws(() => new RuntimeApiConfig("apps/v99=true", catalog.list()), /unknown/);
   assert.throws(() => new RuntimeApiConfig("apps/v1=maybe", catalog.list()), /invalid/);
   const defaults = new RuntimeApiConfig(undefined, catalog.list());
+  assert.equal(defaults.emulationVersion, "1.37");
+  assert.equal(new RuntimeApiConfig(undefined, catalog.list(), { emulationVersion: "1.36" }).emulationVersion, "1.36");
   assert.equal(defaults.enabled(catalog.getByPlural("resourceclaims", "resource.k8s.io", "v1")!), true);
   assert.equal(defaults.enabled(catalog.getByPlural("resourceclaims", "resource.k8s.io", "v1beta1")!), false);
   assert.equal(defaults.enabled(catalog.getByPlural("leasecandidates", "coordination.k8s.io", "v1alpha2")!), false);
