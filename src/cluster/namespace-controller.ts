@@ -24,6 +24,10 @@ function namespacedResources(resources: ResourceDefinition[]): ResourceDefinitio
   return [...result.values()].sort((left, right) => storageKey(left).localeCompare(storageKey(right)));
 }
 
+function resourceLabel(resource: { plural: string; group: string }): string {
+  return resource.group === "" ? resource.plural : resource.plural + "." + resource.group;
+}
+
 type NamespaceConditionValue = {
   type: string;
   status: "True" | "False";
@@ -127,7 +131,7 @@ function collectRemainingContent(
   remainingFinalizers: Map<string, number>,
 ): void {
   if (objects.length === 0) return;
-  remainingResources.set(resource.plural + "." + resource.group, objects.length);
+  remainingResources.set(resourceLabel(resource), objects.length);
   for (const object of objects) {
     const finalizers = Array.isArray(object.metadata.finalizers)
       ? new Set(object.metadata.finalizers.filter((finalizer): finalizer is string => typeof finalizer === "string"))
@@ -340,10 +344,10 @@ export class NamespaceController {
               const objects = (await this.store.list(resource, name)).items;
               collectRemainingContent(resource, objects, remainingResources, remainingFinalizers);
               if (objects.length > 0 && !hasContentFinalizers(objects)) {
-                deletionErrors.add("unexpected " + resource.plural + "." + resource.group + " remaining in namespace " + name);
+                deletionErrors.add("unexpected " + resourceLabel(resource) + " remaining in namespace " + name);
               }
             } catch (error) {
-              deletionErrors.add("failed to list " + resource.plural + " in namespace " + name + ": " + errorMessage(error));
+              deletionErrors.add("failed to list " + resourceLabel(resource) + " in namespace " + name + ": " + errorMessage(error));
             }
           }
           if (this.resourceClient !== undefined) {
@@ -352,10 +356,10 @@ export class NamespaceController {
                 const objects = await this.resourceClient.listNamespacedResource(resource, name);
                 collectRemainingContent(resource, objects, remainingResources, remainingFinalizers);
                 if (objects.length > 0 && !hasContentFinalizers(objects)) {
-                  deletionErrors.add("unexpected " + resource.plural + "." + resource.group + " remaining in namespace " + name);
+                  deletionErrors.add("unexpected " + resourceLabel(resource) + " remaining in namespace " + name);
                 }
               } catch (error) {
-                deletionErrors.add("failed to list " + resource.plural + "." + resource.group + " in namespace " + name + ": " + errorMessage(error));
+                deletionErrors.add("failed to list " + resourceLabel(resource) + " in namespace " + name + ": " + errorMessage(error));
               }
             }
           }
@@ -417,7 +421,7 @@ export class NamespaceController {
         await this.deleteObject(resource, object, "Background");
       } catch (error) {
         if (error instanceof ApiError && error.reason === "NotFound") continue;
-        errors.add("failed to delete " + resource.plural + " " + namespace + "/" + name + ": " + errorMessage(error));
+        errors.add("failed to delete " + resourceLabel(resource) + " " + namespace + "/" + name + ": " + errorMessage(error));
       }
     }
   }
@@ -431,12 +435,12 @@ export class NamespaceController {
         try {
           await this.resourceClient.deleteNamespacedResource(resource, namespace, object);
         } catch (error) {
-          errors.add("failed to delete " + resource.plural + "." + resource.group + " " + namespace + "/" +
+          errors.add("failed to delete " + resourceLabel(resource) + " " + namespace + "/" +
             String(object.metadata.name) + ": " + errorMessage(error));
         }
       }
     } catch (error) {
-      errors.add("failed to delete " + resource.plural + "." + resource.group + " in namespace " + namespace + ": " + errorMessage(error));
+      errors.add("failed to delete " + resourceLabel(resource) + " in namespace " + namespace + ": " + errorMessage(error));
     }
   }
 

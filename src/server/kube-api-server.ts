@@ -1,7 +1,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { compareListCursor, ExpiredListContinuation, ListContinuationTokens, type ListCursor } from "./list-continuation.js";
 import { isIP, Socket } from "node:net";
-import { networkInterfaces } from "node:os";
+import os from "node:os";
 import { createServer, IncomingMessage, request as requestHttp, type Server, type ServerResponse } from "node:http";
 import { createServer as createSecureServer, request as requestHttps } from "node:https";
 import { pipeline } from "node:stream/promises";
@@ -1359,11 +1359,12 @@ export class KubeApiServer {
       const address = this.server.address();
       if (address === null || typeof address === "string") throw new Error("API server has no TCP address");
       const boundAddress = address.address;
-      const externalAddress = Object.values(networkInterfaces()).flatMap((entries) => entries ?? [])
-        .filter((entry) => !entry.internal && (!("scopeid" in entry) || entry.scopeid === 0))
-        .sort((left, right) => Number(right.family === "IPv4") - Number(left.family === "IPv4"))[0]?.address;
       const advertiseAddress = this.advertiseAddress ??
-        (["0.0.0.0", "::"].includes(boundAddress) ? externalAddress : boundAddress);
+        (["0.0.0.0", "::"].includes(boundAddress)
+          ? Object.values(os.networkInterfaces()).flatMap((entries) => entries ?? [])
+            .filter((entry) => !entry.internal && (!("scopeid" in entry) || entry.scopeid === 0))
+            .sort((left, right) => Number(right.family === "IPv4") - Number(left.family === "IPv4"))[0]?.address
+          : boundAddress);
       if (advertiseAddress === undefined) throw new Error("set an API advertise address for a wildcard listener");
       this.kubernetesServiceEndpoints = new KubernetesServiceEndpoints(
         this.backingStore, this.registry, advertiseAddress, this.advertisePort ?? address.port,

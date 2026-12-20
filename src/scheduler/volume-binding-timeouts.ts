@@ -26,7 +26,10 @@ export class VolumeBindingTimeouts {
   retain(pods: Set<string>): void {
     let changed = false;
     for (const pod of this.attempts.keys()) {
-      if (!pods.has(pod)) changed = this.attempts.delete(pod) || changed;
+      if (!pods.has(pod)) {
+        this.attempts.delete(pod);
+        changed = true;
+      }
     }
     if (changed) this.arm();
   }

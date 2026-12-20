@@ -2,7 +2,7 @@ export function goQuote(value: string): string {
   const escapes: Record<string, string> = { "\x07": "\\a", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\\": "\\\\", '"': '\\"' };
   let result = '"';
   for (const character of value) {
-    const code = character.codePointAt(0) ?? 0;
+    const code = character.codePointAt(0)!;
     const escape = escapes[character];
     if (escape !== undefined) result += escape;
     else if (character === " " || /[\p{L}\p{M}\p{N}\p{P}\p{S}]/u.test(character)) result += character;

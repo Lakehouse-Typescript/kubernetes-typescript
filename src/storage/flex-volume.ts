@@ -3,7 +3,7 @@ import { access, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { posix, win32 } from "node:path";
 import { promisify } from "node:util";
-import crossSpawn from "cross-spawn";
+import { spawn as crossSpawn } from "cross-spawn";
 import { record } from "../api/json.js";
 
 const execute = promisify(execFile);
