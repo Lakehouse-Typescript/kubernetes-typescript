@@ -13,10 +13,10 @@
     "node": ">=22"
   },
   "bin": {
-    "kubernetes-typescript": "./bin/kubernetes-typescript.js",
-    "kubernetes-typescript-node": "./bin/kubernetes-typescript-node.js",
-    "kubernetes-typescript-proxy": "./bin/kubernetes-typescript-proxy.js",
-    "kubernetes-typescript-backup": "./bin/kubernetes-typescript-backup.js"
+    "kubernetes-typescript": "bin/kubernetes-typescript.js",
+    "kubernetes-typescript-node": "bin/kubernetes-typescript-node.js",
+    "kubernetes-typescript-proxy": "bin/kubernetes-typescript-proxy.js",
+    "kubernetes-typescript-backup": "bin/kubernetes-typescript-backup.js"
   },
   "files": [
     "bin",
