@@ -41,7 +41,7 @@ else if (mode === "missing-username") { response.auth = { "registry.example.test
 else if (mode === "shared-token") { response.auth["registry.example.test/team"].password = request.serviceAccountToken; process.stdout.write(JSON.stringify(response)); }
 else if (mode === "nonzero") process.exitCode = 7;
 else if (mode === "large") process.stdout.write("x".repeat(10 * 1024 * 1024 + 1));
-else if (mode === "delay") setTimeout(() => process.stdout.write(JSON.stringify(response)), 1000);
+else if (mode === "delay") setTimeout(() => process.stdout.write(JSON.stringify(response)), 10_000);
 else process.stdout.write(JSON.stringify(response));
 `);
   await chmod(executable, 0o755);
