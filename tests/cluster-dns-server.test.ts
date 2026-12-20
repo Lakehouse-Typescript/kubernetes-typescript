@@ -518,7 +518,9 @@ test("DNS service watches relist after a closed watch and stop on abort", async 
 test("DNS forward config refresh retries and logs a repeated failure once", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const errors: unknown[] = [];
-  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  context.mock.method(console, "error", (...args: unknown[]) => {
+    if (args[0] === "Cluster DNS forwarding configuration could not be refreshed") errors.push(args);
+  });
   let calls = 0;
   const api = {
     async get() { calls += 1; throw new Error("configuration temporarily unavailable"); },

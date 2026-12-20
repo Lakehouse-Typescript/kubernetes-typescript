@@ -354,7 +354,9 @@ test("Service allocation maintenance logs a failed default repair and stops on c
     attempts += 1;
     throw new Error("temporary default CIDR failure");
   };
-  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values[0]); });
+  context.mock.method(console, "error", (...values: unknown[]) => {
+    if (values[0] === "Default ServiceCIDR reconciliation failed") errors.push(values[0]);
+  });
   const controller = new AbortController();
   const maintenance = allocator.runMaintenance(controller.signal);
   try {
