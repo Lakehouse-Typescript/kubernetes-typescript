@@ -45,10 +45,11 @@ test("preemption ranks nodes by budget violations, priority, victim count and st
     ], selector: { matchExpressions: [{ key: "app", operator: "In", values: ["protected", "already-disrupted"] }] },
     disruptedVictim: "already-disrupted", selected: "b" },
     { victims: [
-      { name: "first", node: "a", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
-      { name: "second", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
-    ], selector: { matchExpressions: [{ key: "app", operator: "In", values: ["first", "second"] }] },
-    disruptionsAllowed: 1, selected: "a" },
+      { name: "first", node: "a", cpu: "2", priority: 10, start: "2025-01-01T00:00:00Z" },
+      { name: "second", node: "a", cpu: "2", priority: 10, start: "2025-01-01T00:00:00Z" },
+      { name: "single", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
+    ], selector: { matchExpressions: [{ key: "app", operator: "In", values: ["first", "second", "single"] }] },
+    disruptionsAllowed: 1, selected: "b" },
   ];
   for (const scenario of scenarios) {
     const registry = new ResourceRegistry(), store = new MemoryObjectStore();
