@@ -1,5 +1,25 @@
 # Architecture
 
+On this page
+
+- [API request cost estimates](#api-request-cost-estimates)
+- [Aggregated API schemas](#aggregated-api-schemas)
+- [Volume protection and cloning](#volume-protection-and-cloning)
+- [API TLS rotation](#api-tls-rotation)
+- [Certificate signing requests](#certificate-signing-requests)
+- [Pod certificate projection](#pod-certificate-projection)
+- [Pod connection admission](#pod-connection-admission)
+- [Core API proxies](#core-api-proxies)
+- [Pod DNS configuration](#pod-dns-configuration)
+- [Mutating admission policies](#mutating-admission-policies)
+- [Pod Security Admission](#pod-security-admission)
+- [Component model](#component-model)
+- [API server](#api-server)
+- [Built-in status defaults](#built-in-status-defaults)
+- [Storage and resource versions](#storage-and-resource-versions)
+- [Reconciliation](#reconciliation)
+- [Upstream contract](#upstream-contract)
+
 ## API request cost estimates
 
 API Priority and Fairness estimates list and watch initialization costs from the resource count and average serialized object size. Storage samples up to 32 objects and caches the size estimate for 30 seconds. Cached lists use the upstream memory cap, while direct storage lists account for their requested limit and selectors. Set `SizeBasedListCostEstimate=false` in `KUBERNETES_FEATURE_GATES` to use the object count estimator.

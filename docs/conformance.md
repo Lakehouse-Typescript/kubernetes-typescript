@@ -1,5 +1,45 @@
 # Compatibility verification
 
+On this page
+
+- [Isolated control-plane checks](#isolated-control-plane-checks)
+- [Real CRI smoke check](#real-cri-smoke-check)
+- [Isolated cluster check](#isolated-cluster-check)
+- [Isolated two-node check](#isolated-two-node-check)
+- [StatefulSet storage and adoption](#statefulset-storage-and-adoption)
+- [Workload revision hashes](#workload-revision-hashes)
+- [API lifecycle and watches](#api-lifecycle-and-watches)
+- [Storage API lifecycle](#storage-api-lifecycle)
+- [DNS and Service transitions](#dns-and-service-transitions)
+- [Disruption budgets and eviction](#disruption-budgets-and-eviction)
+- [Admission and conversion webhooks](#admission-and-conversion-webhooks)
+- [Node lifecycle and environment](#node-lifecycle-and-environment)
+- [Scheduler events](#scheduler-events)
+- [Variable expansion and subPaths](#variable-expansion-and-subpaths)
+- [Downward API volumes](#downward-api-volumes)
+- [API discovery and admission](#api-discovery-and-admission)
+- [Service routing and affinity](#service-routing-and-affinity)
+- [Certificate and trust projections](#certificate-and-trust-projections)
+- [Workload lifecycle and retention](#workload-lifecycle-and-retention)
+- [Garbage collection and admission](#garbage-collection-and-admission)
+- [Indexed Jobs](#indexed-jobs)
+- [Node lifecycle and API operations](#node-lifecycle-and-api-operations)
+- [Kubectl commands](#kubectl-commands)
+- [Node API resources](#node-api-resources)
+- [Storage projections and subpaths](#storage-projections-and-subpaths)
+- [Application controllers and node count](#application-controllers-and-node-count)
+- [Pod networking](#pod-networking)
+- [DNS and API proxying](#dns-and-api-proxying)
+- [Live cluster checks](#live-cluster-checks)
+- [Init containers and history compaction](#init-containers-and-history-compaction)
+- [EmptyDir volumes](#emptydir-volumes)
+- [Pod generation and ephemeral containers](#pod-generation-and-ephemeral-containers)
+- [Node lifecycle and probes](#node-lifecycle-and-probes)
+- [StatefulSet scaling](#statefulset-scaling)
+- [Taint eviction](#taint-eviction)
+- [Service endpoint latency](#service-endpoint-latency)
+- [Upstream conformance suite](#upstream-conformance-suite)
+
 The API server's `/version` response accepts `KUBERNETES_GIT_COMMIT`, `KUBERNETES_GIT_TREE_STATE`, and `KUBERNETES_BUILD_DATE` for build provenance. The commit defaults to an all-zero object ID and the tree state to `unknown` for source trees without supplied build metadata.
 
 ## Isolated control-plane checks
