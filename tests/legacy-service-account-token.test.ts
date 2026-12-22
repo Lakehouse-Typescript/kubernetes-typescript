@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
 import {
   legacyTokenInvalidSinceLabel, legacyTokenLastUsedLabel, serviceAccountNameAnnotation,
   serviceAccountTokenSecretType, serviceAccountUidAnnotation,
@@ -136,4 +137,57 @@ test("legacy token cleanup preserves manual, mounted, recently used and untracke
   await cleaner.evaluate();
   assert.ok(await store.get(secrets, "ns", "mark"));
   assert.equal(parseUtcDate("2026-02-31"), undefined);
+});
+
+test("legacy token cleanup validates intervals, skips incomplete candidates, and tolerates write races", async () => {
+  const registry = new ResourceRegistry();
+  assert.throws(() => new LegacyTokenCleaner(new MemoryObjectStore(), registry, async () => {}, 0), /cleanup interval/);
+  assert.throws(() => new LegacyTokenCleaner(new MemoryObjectStore(), registry, async () => {}, 1000, 0), /cleanup interval/);
+  await new LegacyTokenCleaner(new MemoryObjectStore(), new ResourceRegistry([]), async () => {}).evaluate();
+
+  const now = Date.parse("2026-12-15T12:00:00Z"), period = 30 * 86_400_000;
+  for (const failure of [new ApiError("Conflict", "concurrent token cleanup"),
+    new ApiError("NotFound", "token disappeared"), new Error("token write failed")]) {
+    const store = new MemoryObjectStore();
+    const maps = registry.getByPlural("configmaps")!, secrets = registry.getByPlural("secrets")!;
+    const accounts = registry.getByPlural("serviceaccounts")!;
+    await store.create(maps, { apiVersion: "v1", kind: "ConfigMap",
+      metadata: { name: legacyTokenTrackingConfigMap, namespace: "kube-system" }, data: { since: "2026-01-01" } });
+    await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: "ns", uid: "account" },
+      secrets: [{ name: "candidate" }] });
+    const makeSecret = (name: string, creationTimestamp?: string, annotate = true): KubernetesObject => ({
+      apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+      metadata: { name, namespace: "ns", ...(creationTimestamp === undefined ? {} : { creationTimestamp }),
+        ...(annotate ? { annotations: { [serviceAccountNameAnnotation]: "default", [serviceAccountUidAnnotation]: "account" } } : {}) },
+    });
+    await store.create(secrets, makeSecret("no-timestamp"));
+    await store.create(secrets, makeSecret("recent", "2026-12-01T00:00:00Z"));
+    await store.create(secrets, makeSecret("no-account", "2026-01-01T00:00:00Z", false));
+    await store.create(secrets, makeSecret("candidate", "2026-01-01T00:00:00Z"));
+    store.update = async () => { throw failure; };
+    const cleaner = new LegacyTokenCleaner(store, registry, async () => {}, period, 1000, () => now);
+    if (failure instanceof ApiError) await cleaner.evaluate();
+    else await assert.rejects(cleaner.evaluate(), /token write failed/);
+    await store.close();
+  }
+});
+
+test("legacy token cleanup runner reports failures and stops when cancelled", async () => {
+  const store = new MemoryObjectStore();
+  store.get = async () => { throw new Error("tracking store unavailable"); };
+  const stop = new AbortController();
+  const originalError = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...values: unknown[]) => { logged.push(values); };
+  try {
+    const cleaner = new LegacyTokenCleaner(store, new ResourceRegistry(), async () => {}, 1000, 60_000);
+    const running = cleaner.run(stop.signal);
+    setImmediate(() => stop.abort());
+    await running;
+  } finally {
+    console.error = originalError;
+    await store.close();
+  }
+  assert.equal(logged.length, 1);
+  assert.match(String(logged[0]?.[0]), /legacy token cleanup failed/);
 });

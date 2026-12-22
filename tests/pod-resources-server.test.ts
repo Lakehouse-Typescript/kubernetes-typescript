@@ -96,3 +96,49 @@ test("PodResources serves current and legacy resource views over gRPC", async ()
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("PodResources supplies empty defaults for absent managers and malformed Pod fields", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-resources-defaults-"));
+  const stop = new AbortController();
+  const pods: KubernetesObject[] = [
+    { apiVersion: "v1", kind: "Pod", metadata: {}, spec: "invalid" },
+    { apiVersion: "v1", kind: "Pod", metadata: { name: "" }, spec: { containers: [{}] } },
+  ];
+  let failure: unknown;
+  const devices = { containerDevices: () => [], allocatableDevices: () => [] } as unknown as DeviceManager;
+  const dra = { dynamicResources: () => [] } as unknown as DRANodePluginManager;
+  const server = new PodResourcesServer(directory, () => {
+    if (failure !== undefined) throw failure;
+    return pods;
+  }, undefined, undefined, devices, dra);
+  const clients: Client[] = [];
+  try {
+    await server.start(stop.signal);
+    const definition = protoLoader.loadSync(fileURLToPath(new URL("../upstream/v1.37/kubelet-podresources/v1/api.proto", import.meta.url)),
+      { keepCase: true, longs: String, enums: String, defaults: true, arrays: true, objects: true });
+    const loaded = grpc.loadPackageDefinition(definition) as unknown as Record<string, { PodResourcesLister: grpc.ServiceClientConstructor }>;
+    const client = new loaded.v1!.PodResourcesLister("unix://" + join(directory, "kubelet.sock"), grpc.credentials.createInsecure()) as Client;
+    clients.push(client);
+
+    const listed = (await call(client, "list")).pod_resources as Message[];
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0]?.name, "");
+    assert.equal(listed[0]?.namespace, "default");
+    assert.deepEqual(listed[0]?.containers, []);
+    const container = ((listed[1]?.containers as Message[])[0]);
+    assert.equal(container?.name, "");
+    assert.deepEqual(container?.cpu_ids, []);
+    assert.deepEqual(container?.memory, []);
+    assert.deepEqual(container?.dynamic_resources, []);
+    assert.deepEqual((await call(client, "get", { pod_name: "", pod_namespace: "default" })).pod_resources, listed[1]);
+    assert.deepEqual(await call(client, "getAllocatableResources"), { devices: [], cpu_ids: [], memory: [] });
+
+    failure = "non-error Pod source failure";
+    await assert.rejects(call(client, "list"), /non-error Pod source failure/);
+  } finally {
+    for (const client of clients) client.close();
+    stop.abort();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

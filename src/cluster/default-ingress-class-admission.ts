@@ -22,8 +22,9 @@ export class DefaultIngressClassAdmission {
       Object.hasOwn(ingress.metadata.annotations ?? {}, "kubernetes.io/ingress.class")) return;
     const classes = this.registry.getByPlural("ingressclasses", "networking.k8s.io", "v1");
     if (classes === undefined) return;
-    const defaults = (await this.store.list(classes)).items.filter((item) =>
-      item.metadata.annotations?.["ingressclass.kubernetes.io/is-default-class"] === "true" &&
+    const defaults = (await this.store.list(classes)).items.filter((item): item is KubernetesObject & {
+      metadata: KubernetesObject["metadata"] & { name: string };
+    } => item.metadata.annotations?.["ingressclass.kubernetes.io/is-default-class"] === "true" &&
       typeof item.metadata.name === "string");
     defaults.sort((left, right) => {
       const a = creationTime(left.metadata.creationTimestamp), b = creationTime(right.metadata.creationTimestamp);
@@ -32,7 +33,7 @@ export class DefaultIngressClassAdmission {
         if (b === undefined) return -1;
         return a > b ? -1 : 1;
       }
-      const leftName = left.metadata.name ?? "", rightName = right.metadata.name ?? "";
+      const leftName = left.metadata.name, rightName = right.metadata.name;
       return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
     });
     const name = defaults[0]?.metadata.name;

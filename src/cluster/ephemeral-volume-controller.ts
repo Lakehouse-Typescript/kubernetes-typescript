@@ -49,7 +49,7 @@ export class EphemeralVolumeController {
     const byName = new Map(claimList.items.map((claim) => [claim.metadata.namespace + "/" + claim.metadata.name, claim]));
     for (const pod of podList.items) {
       const ns = pod.metadata.namespace, podName = pod.metadata.name, uid = pod.metadata.uid;
-      if (ns === undefined || podName === undefined || uid === undefined || pod.metadata.deletionTimestamp !== undefined) continue;
+      if (!ns || !podName || !uid || pod.metadata.deletionTimestamp !== undefined) continue;
       for (const volume of records(pod.spec?.volumes)) {
         const ephemeral = record(volume.ephemeral);
         if (ephemeral === undefined) continue;

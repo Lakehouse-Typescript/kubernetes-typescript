@@ -417,6 +417,35 @@ test("legacy discovery preserves subresources and checks scope", () => {
   assert.equal(remoteVersionDiscovery({ kind: "APIGroupDiscoveryList", items: [] }, "example.com", "v1"), undefined);
 });
 
+test("aggregated discovery conversion validates malformed inputs and preserves optional metadata", () => {
+  assert.equal(legacyResourcesToDiscovery({}), undefined);
+  assert.equal(legacyResourcesToDiscovery([null]), undefined);
+  assert.equal(legacyResourcesToDiscovery([{ name: 7 }]), undefined);
+  assert.deepEqual(legacyResourcesToDiscovery([
+    { name: "widgets", namespaced: false, group: "example.com", version: "v1", kind: "Widget", verbs: ["list"],
+      singularName: "widget", shortNames: ["w"], categories: ["all"] },
+    { name: "widgets/status", group: "example.com", version: "v1", kind: "Widget", verbs: ["update"] },
+    { name: "widgets/scale", group: "autoscaling", version: "v1", kind: "Scale" },
+  ]), [{ resource: "widgets", scope: "Cluster", responseKind: { group: "example.com", version: "v1", kind: "Widget" },
+    verbs: ["list"], singularResource: "widget", shortNames: ["w"], categories: ["all"], subresources: [
+      { subresource: "status", verbs: ["update"], responseKind: { group: "example.com", version: "v1", kind: "Widget" } },
+      { subresource: "scale", verbs: [], responseKind: { group: "autoscaling", version: "v1", kind: "Scale" } },
+    ] }]);
+
+  for (const value of [null, {}, { kind: "Other", items: [] }, { kind: "APIGroupDiscoveryList", items: {} }]) {
+    assert.equal(remoteVersionDiscovery(value, "example.com", "v1"), undefined);
+  }
+  const unmatched = { kind: "APIGroupDiscoveryList", items: [null, {},
+    { metadata: { name: "other.com" }, versions: [] },
+    { metadata: { name: "example.com" }, versions: {} },
+    { metadata: { name: "example.com" }, versions: [null, { version: "v2" }, { version: "v1", resources: {} }] },
+  ] };
+  assert.equal(remoteVersionDiscovery(unmatched, "example.com", "v1"), undefined);
+  assert.deepEqual(remoteVersionDiscovery({ kind: "APIGroupDiscoveryList", items: [
+    { metadata: { name: "example.com" }, versions: [{ version: "v1" }] },
+  ] }, "example.com", "v1"), { version: "v1", resources: [] });
+});
+
 test("remote discovery falls back to legacy and retains stale resources after failure", async (context) => {
   const registry = new ResourceRegistry();
   const services = registry.getByPlural("apiservices", "apiregistration.k8s.io", "v1")!;

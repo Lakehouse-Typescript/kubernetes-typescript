@@ -56,8 +56,10 @@ test("API label hints preserve list representations and combined selectors", { t
     await server.listen();
     const url = `http://127.0.0.1:${server.address!.port}/api/v1/namespaces/default/pods`;
     const labelSelector = "app in (0,1),!missing";
-    const query = new URLSearchParams({ labelSelector });
-    const combined = new URLSearchParams({ labelSelector, fieldSelector: "spec.nodeName=node-a" });
+    const resourceVersion = await store.currentRevision();
+    const query = new URLSearchParams({ labelSelector, resourceVersion, resourceVersionMatch: "Exact" });
+    const combined = new URLSearchParams({ labelSelector, fieldSelector: "spec.nodeName=node-a", resourceVersion,
+      resourceVersionMatch: "Exact" });
     const accepts = ["application/json", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1",
       "application/vnd.kubernetes.protobuf", "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"];
     for (const accept of accepts) {

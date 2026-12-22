@@ -9,9 +9,10 @@ const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name:
 const container = { resources: { requests: { memory: "256Mi" }, limits: { memory: "512Mi" } } };
 const resources = { memory_limit_in_bytes: "536870912", unified: { "memory.high": "123" } };
 
-function swap(behavior: "NoSwap" | "LimitedSwap", version: 1 | 2, available = true): NodeSwap {
+function swap(behavior: "NoSwap" | "LimitedSwap", version: 1 | 2, available = true,
+  memoryBytes = 1_073_741_824n, swapBytes = 536_870_912n): NodeSwap {
   return Object.assign(Object.create(NodeSwap.prototype) as object, {
-    behavior, controller: { version, available }, memoryBytes: 1_073_741_824n, swapBytes: 536_870_912n,
+    behavior, controller: { version, available }, memoryBytes, swapBytes,
   }) as NodeSwap;
 }
 
@@ -34,6 +35,22 @@ test("node swap settings respect cgroup version, QoS and critical Pods", () => {
   ]) assert.equal(limited.containerResources(critical, container, "Burstable", resources).unified?.["memory.swap.max"], "0");
   assert.equal(limited.containerResources(pod, { resources: { requests: { memory: "256Mi" }, limits: { memory: "256Mi" } } },
     "Burstable", resources).unified?.["memory.swap.max"], "0");
+  assert.equal(limited.containerResources({ ...pod, metadata: { ...pod.metadata,
+    annotations: { "kubernetes.io/config.mirror": "mirror-hash" } } }, container, "Burstable", resources)
+    .unified?.["memory.swap.max"], "0");
+  assert.equal(limited.containerResources({ ...pod, metadata: { ...pod.metadata,
+    annotations: { "kubernetes.io/config.source": "apiserver" } } }, container, "Burstable", resources)
+    .unified?.["memory.swap.max"], "134217728");
+  assert.equal(swap("NoSwap", 1).containerResources(pod, container, "Burstable", {}).memory_swap_limit_in_bytes, "0");
+  assert.equal(limited.containerResources(pod, {}, "Burstable", {}).unified?.["memory.swap.max"], "0");
+  assert.equal(limited.containerResources(pod, { resources: { requests: { memory: "invalid" }, limits: { memory: "512Mi" } } },
+    "Burstable", {}).unified?.["memory.swap.max"], "0");
+  assert.equal(limited.containerResources(pod, { resources: { requests: { memory: "256Mi" }, limits: { memory: "invalid" } } },
+    "Burstable", {}).unified?.["memory.swap.max"], "134217728");
+  assert.equal(limited.containerResources(pod, { resources: { requests: { memory: "2Gi" }, limits: { memory: "4Gi" } } },
+    "Burstable", {}).unified?.["memory.swap.max"], "0");
+  assert.equal(swap("LimitedSwap", 2, true, 0n, 536_870_912n).containerResources(pod, container, "Burstable", {})
+    .unified?.["memory.swap.max"], "0");
 });
 
 test("node swap discovers the host configuration without changing it", async (context) => {

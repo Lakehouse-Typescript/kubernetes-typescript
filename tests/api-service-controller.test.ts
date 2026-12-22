@@ -1,68 +1,217 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
-import { ApiServiceAvailabilityController } from "../src/cluster/api-service-controller.js";
+import { ApiServiceAvailabilityController, type ApiServiceProbeResult } from "../src/cluster/api-service-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import type { ObjectStore } from "../src/storage/object-store.js";
 
-test("APIService availability retries conflicts and preserves transition times", async () => {
-  class ConflictStore extends MemoryObjectStore {
-    conflict = false;
-    override async update(resource: ResourceDefinition, object: KubernetesObject, version?: string): Promise<KubernetesObject> {
-      if (this.conflict) { this.conflict = false; throw new ApiError("Conflict", "changed"); }
-      return super.update(resource, object, version);
-    }
-  }
-  const registry = new ResourceRegistry(), store = new ConflictStore();
-  const resource = registry.getByPlural("apiservices", "apiregistration.k8s.io", "v1")!;
-  const apiService = await store.create(resource, { apiVersion: "apiregistration.k8s.io/v1", kind: "APIService",
-    metadata: { name: "v1.example.com" }, spec: { group: "example.com", version: "v1" },
-    status: { conditions: [{ type: "Other", status: "True" }] } });
-  const controller = new ApiServiceAvailabilityController(store, registry, async () => ({ available: true, reason: "Passed", message: "ready" }));
-  const reconcile = (controller as unknown as { reconcileStatus(resource: ResourceDefinition, service: KubernetesObject,
-    result: { available: boolean; reason: string; message: string }): Promise<void> }).reconcileStatus.bind(controller);
-  const result = { available: true, reason: "Passed", message: "ready" };
-  try {
-    store.conflict = true;
-    await reconcile(resource, apiService, result);
-    const current = (await store.get(resource, undefined, "v1.example.com"))!;
-    const conditions = current.status?.conditions as Array<{ type: string; status: string; lastTransitionTime?: string }>;
-    assert.equal(conditions[0]?.type, "Other");
-    assert.equal(conditions[1]?.status, "True");
-    await reconcile(resource, current, { ...result, message: "still ready" });
-    const updated = (await store.get(resource, undefined, "v1.example.com"))!;
-    assert.equal((updated.status?.conditions as typeof conditions)[1]?.lastTransitionTime, conditions[1]?.lastTransitionTime);
-    await store.update(resource, { ...updated, spec: { group: "changed.example.com", version: "v1" } });
-    await reconcile(resource, updated, { available: false, reason: "Failed", message: "old result" });
-    assert.equal((await store.get(resource, undefined, "v1.example.com"))?.status?.conditions instanceof Array, true);
-    assert.equal((await store.get(resource, undefined, "v1.example.com"))?.metadata.resourceVersion, String(Number(updated.metadata.resourceVersion) + 1));
-  } finally { await store.close(); }
+const registry = new ResourceRegistry();
+const apiServices = registry.getByPlural("apiservices", "apiregistration.k8s.io", "v1")!;
+
+function apiService(overrides: Partial<KubernetesObject> = {}): KubernetesObject {
+  return { apiVersion: "apiregistration.k8s.io/v1", kind: "APIService",
+    metadata: { name: "v1.example.test", resourceVersion: "1" }, spec: { service: { name: "backend" } }, ...overrides };
+}
+
+function internal(controller: ApiServiceAvailabilityController) {
+  return controller as unknown as {
+    reconcileStatus(resource: ResourceDefinition, object: KubernetesObject, result: ApiServiceProbeResult): Promise<void>;
+  };
+}
+
+test("APIService status preserves stable transitions and skips unchanged or replaced objects", async () => {
+  let current = apiService({ status: { conditions: [{ type: "Available", status: "True",
+    lastTransitionTime: "2025-01-01T00:00:00Z", reason: "Available", message: "ready" }] } });
+  let updates = 0;
+  const store = {
+    async update(_resource: ResourceDefinition, value: KubernetesObject, expectedResourceVersion?: string) {
+      if (expectedResourceVersion !== current.metadata.resourceVersion) throw new ApiError("Conflict", "stale APIService");
+      updates++;
+      current = value;
+      return current;
+    },
+    async get() { return current; },
+  } as unknown as ObjectStore;
+  const controller = new ApiServiceAvailabilityController(store, registry, async () => ({ available: true, reason: "Available", message: "ready" }));
+  const reconcile = internal(controller).reconcileStatus.bind(controller as never);
+
+  await reconcile(apiServices, apiService({ metadata: { name: "" } }), { available: false, reason: "Missing", message: "missing" });
+  await reconcile(apiServices, current, { available: true, reason: "Available", message: "ready" });
+  assert.equal(updates, 0);
+
+  await reconcile(apiServices, current, { available: true, reason: "Ready", message: "new message" });
+  assert.equal(updates, 1);
+  assert.equal(((current.status?.conditions as Array<Record<string, unknown>>)[0])?.lastTransitionTime, "2025-01-01T00:00:00Z");
+  assert.equal(((current.status?.conditions as Array<Record<string, unknown>>)[0])?.reason, "Ready");
+
+  current = { ...current, metadata: { ...current.metadata, resourceVersion: "2" }, spec: { service: { name: "replacement" } } };
+  const before = updates;
+  await reconcile(apiServices, apiService(), { available: false, reason: "Failed", message: "failed" });
+  assert.equal(updates, before);
 });
 
-test("APIService probes publish failures and recover on resync", async () => {
-  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
-  const resource = registry.getByPlural("apiservices", "apiregistration.k8s.io", "v1")!;
-  await store.create(resource, { apiVersion: "apiregistration.k8s.io/v1", kind: "APIService", metadata: { name: "v1.example.com" }, spec: {} });
-  let probes = 0;
-  const errors: unknown[] = [];
-  const running = new ApiServiceAvailabilityController(store, registry, async () => {
-    if (probes++ === 0) throw new Error("discovery unavailable");
-    return { available: true, reason: "Passed", message: "ready" };
-  }, { resyncIntervalMs: 20, onError: (error) => errors.push(error) }).run(stop.signal);
-  const waitFor = async (status: string) => {
-    const deadline = Date.now() + 5000;
-    while (true) {
-      const conditions = (await store.get(resource, undefined, "v1.example.com"))?.status?.conditions as Array<{ status: string }> | undefined;
-      if (conditions?.[0]?.status === status) return;
-      if (Date.now() > deadline) assert.fail("APIService status did not converge");
-      await delay(5);
-    }
-  };
+test("APIService status retries conflicts and reports exhausted or unrelated write errors", async () => {
+  let current = apiService({ status: { conditions: [null, { type: "Other", status: "True" }] } });
+  let attempts = 0;
+  let mode: "conflict-once" | "conflict-always" | "other" = "conflict-once";
+  const store = {
+    async get() { return current; },
+    async update(_resource: ResourceDefinition, value: KubernetesObject) {
+      attempts++;
+      if (mode === "other") throw new Error("write failed");
+      if (mode === "conflict-always" || attempts === 1) throw new ApiError("Conflict", "concurrent status update");
+      current = value;
+      return current;
+    },
+  } as unknown as ObjectStore;
+  const controller = new ApiServiceAvailabilityController(store, registry, async () => ({ available: false, reason: "ProbeFailed", message: "unavailable" }));
+  const reconcile = internal(controller).reconcileStatus.bind(controller as never);
+
+  await reconcile(apiServices, current, { available: false, reason: "ProbeFailed", message: "unavailable" });
+  assert.equal(attempts, 2);
+  assert.equal((current.status?.conditions as unknown[]).length, 3);
+
+  attempts = 0;
+  mode = "conflict-always";
+  await reconcile(apiServices, current, { available: true, reason: "Ready", message: "ready" });
+  assert.equal(attempts, 3);
+
+  attempts = 0;
+  mode = "other";
+  await assert.rejects(reconcile(apiServices, current, { available: true, reason: "Ready", message: "ready" }), /write failed/);
+  assert.equal(attempts, 1);
+});
+
+test("APIService controller handles missing APIs, probe failures and cancellation", async () => {
+  const noApis = new ApiServiceAvailabilityController(new MemoryObjectStore(), new ResourceRegistry([]), async () => ({
+    available: true, reason: "Available", message: "ready",
+  }));
+  await noApis.run(new AbortController().signal);
+
+  const store = new MemoryObjectStore();
+  const stop = new AbortController();
+  const object = apiService({ metadata: { name: "v1.failure.test" } });
   try {
-    await waitFor("False");
-    await waitFor("True");
-    assert.equal(errors.length, 1);
-  } finally { stop.abort(); await running; await store.close(); }
+    await store.create(apiServices, object);
+    const controller = new ApiServiceAvailabilityController(store, registry, async () => { throw "discovery unavailable"; }, {
+      resyncIntervalMs: 60_000,
+      onError: () => setImmediate(() => stop.abort()),
+    });
+    await controller.run(stop.signal);
+    const updated = await store.get(apiServices, undefined, "v1.failure.test");
+    const condition = (updated?.status?.conditions as Array<Record<string, unknown>>)?.find((item) => item.type === "Available");
+    assert.equal(condition?.reason, "FailedDiscoveryCheck");
+    assert.equal(condition?.message, "APIService discovery check failed");
+  } finally {
+    stop.abort();
+    await store.close();
+  }
+});
+
+test("APIService controller reports status and list errors, then stops cleanly on cancellation", async () => {
+  const object = apiService({ metadata: { name: "v1.errors.test" } });
+  const statusStop = new AbortController();
+  const statusErrors: unknown[] = [];
+  const statusStore = {
+    async list() { return { items: [object], resourceVersion: "1" }; },
+    async update() { throw new Error("status write failed"); },
+  } as unknown as ObjectStore;
+  const statusController = new ApiServiceAvailabilityController(statusStore, registry,
+    async () => ({ available: true, reason: "Available", message: "ready" }), {
+      onError: (error) => { statusErrors.push(error); statusStop.abort(); },
+    });
+  await statusController.run(statusStop.signal);
+  assert.equal(statusErrors.length, 1);
+  assert.match(String(statusErrors[0]), /status write failed/);
+
+  const listStop = new AbortController();
+  const listErrors: unknown[] = [];
+  const listStore = {
+    async list() { throw new Error("list failed"); },
+  } as unknown as ObjectStore;
+  const listController = new ApiServiceAvailabilityController(listStore, registry,
+    async () => ({ available: true, reason: "Available", message: "ready" }), {
+      onError: (error) => { listErrors.push(error); listStop.abort(); },
+    });
+  await listController.run(listStop.signal);
+  assert.equal(listErrors.length, 1);
+  assert.match(String(listErrors[0]), /list failed/);
+
+  const cancelledStop = new AbortController();
+  const cancelledErrors: unknown[] = [];
+  const cancelledStore = {
+    async list() { cancelledStop.abort(); throw new Error("cancelled list"); },
+  } as unknown as ObjectStore;
+  const cancelledController = new ApiServiceAvailabilityController(cancelledStore, registry,
+    async () => ({ available: true, reason: "Available", message: "ready" }), {
+      onError: (error) => cancelledErrors.push(error),
+    });
+  await cancelledController.run(cancelledStop.signal);
+  assert.deepEqual(cancelledErrors, []);
+});
+
+test("APIService controller skips later batches and suppresses probe errors after cancellation", async () => {
+  const stopAfterProbe = new AbortController();
+  const objects = Array.from({ length: 9 }, (_, index) => apiService({
+    metadata: { name: `v1.batch-${index}.test` },
+  }));
+  let probes = 0;
+  const store = { async list() { return { items: objects, resourceVersion: "1" }; } } as unknown as ObjectStore;
+  const controller = new ApiServiceAvailabilityController(store, registry, async () => {
+    probes++;
+    stopAfterProbe.abort();
+    return { available: true, reason: "Available", message: "ready" };
+  });
+  await controller.run(stopAfterProbe.signal);
+  assert.equal(probes, 8);
+
+  const stopBeforeProbeError = new AbortController();
+  const probeErrors: unknown[] = [];
+  const errorStore = { async list() { return { items: [apiService()], resourceVersion: "1" }; } } as unknown as ObjectStore;
+  const errorController = new ApiServiceAvailabilityController(errorStore, registry, async () => {
+    stopBeforeProbeError.abort();
+    throw new Error("probe stopped");
+  }, { onError: (error) => probeErrors.push(error) });
+  await errorController.run(stopBeforeProbeError.signal);
+  assert.deepEqual(probeErrors, []);
+
+  const stopAfterError = new AbortController();
+  const reportedProbeErrors: unknown[] = [];
+  const reportedController = new ApiServiceAvailabilityController(errorStore, registry, async () => {
+    throw new Error("discovery failed");
+  }, { onError: (error) => { reportedProbeErrors.push(error); stopAfterError.abort(); } });
+  await reportedController.run(stopAfterError.signal);
+  assert.equal(reportedProbeErrors.length, 1);
+  assert.match(String(reportedProbeErrors[0]), /discovery failed/);
+});
+
+test("APIService controller uses the default error handler when listing fails", async () => {
+  const stop = new AbortController();
+  const originalError = console.error;
+  const logged: unknown[][] = [];
+  let lists = 0;
+  console.error = (...values: unknown[]) => { logged.push(values); };
+  try {
+    const store = {
+      async list() {
+        lists++;
+        if (lists === 1) {
+          setImmediate(() => stop.abort());
+          throw new Error("default list failure");
+        }
+        return { items: [], resourceVersion: "1" };
+      },
+    } as unknown as ObjectStore;
+    const controller = new ApiServiceAvailabilityController(store, registry, async () => ({
+      available: true, reason: "Available", message: "ready",
+    }));
+    await controller.run(stop.signal);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(logged.length, 1);
+  assert.match(String(logged[0]?.[0]), /APIService availability reconciliation failed/);
+  assert.match(String(logged[0]?.[1]), /default list failure/);
 });
