@@ -74,3 +74,56 @@ test("resource claim watches reconcile templates added after a Pod", async () =>
     assert.deepEqual(errors, []);
   } finally { stop.abort(); await running; await store.close(); }
 });
+
+test("resource claim reconciliation exits when APIs are missing and skips incomplete owners", async () => {
+  const store = new MemoryObjectStore();
+  const unavailable = new ResourceClaimController(store, new ResourceRegistry([]));
+  await unavailable.run(new AbortController().signal);
+  await (unavailable as unknown as { reconcileOnce(namespace?: string): Promise<void> }).reconcileOnce("ns");
+
+  const fullRegistry = new ResourceRegistry();
+  const pods = fullRegistry.getByPlural("pods")!, claims = fullRegistry.getByPlural("resourceclaims", "resource.k8s.io", "v1")!;
+  const templates = fullRegistry.getByPlural("resourceclaimtemplates", "resource.k8s.io", "v1")!;
+  const partialRegistry = new ResourceRegistry([pods, claims, templates]);
+  const groupResource = fullRegistry.getByPlural("podgroups", "scheduling.k8s.io", "v1beta1")!;
+  const podGroups = await store.create(groupResource, { apiVersion: groupResource.apiVersion, kind: groupResource.kind,
+    metadata: { name: "group", namespace: "ns", uid: "group" },
+    spec: { resourceClaims: [null, {}, { name: 7, resourceClaimTemplateName: "template" },
+      { name: "missing", resourceClaimTemplateName: "absent" }] } });
+  await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "no-uid", namespace: "ns", uid: "" },
+    spec: { resourceClaims: [{ name: "device", resourceClaimTemplateName: "template" }] } });
+  await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "deleting", namespace: "ns", uid: "pod", deletionTimestamp: "2026-12-01T00:00:00Z" },
+    spec: { resourceClaims: [{ name: "device", resourceClaimTemplateName: "template" }] } });
+  await new ResourceClaimController(store, partialRegistry).reconcileOnce("ns");
+  assert.equal((await store.list(claims, "ns")).items.length, 0);
+  assert.equal((await store.get(groupResource, "ns", podGroups.metadata.name!))?.status, undefined);
+  await store.close();
+});
+
+test("resource claim allocation caps generated-name retries and reports create failures", async () => {
+  class CollisionStore extends MemoryObjectStore {
+    attempts = 0;
+    override async create(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject> {
+      if (resource.plural === "resourceclaims") {
+        this.attempts++;
+        throw new ApiError("AlreadyExists", "generated claim name collided");
+      }
+      return super.create(resource, object);
+    }
+  }
+  const registry = new ResourceRegistry(), store = new CollisionStore();
+  const pods = registry.getByPlural("pods")!, claims = registry.getByPlural("resourceclaims", "resource.k8s.io", "v1")!;
+  const templates = registry.getByPlural("resourceclaimtemplates", "resource.k8s.io", "v1")!;
+  await store.create(templates, { apiVersion: templates.apiVersion, kind: templates.kind,
+    metadata: { name: "device", namespace: "ns" }, spec: { spec: { devices: { requests: [] } } } });
+  await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "pod", namespace: "ns", uid: "pod" },
+    spec: { resourceClaims: [{ name: "device", resourceClaimTemplateName: "device" }] } });
+  const errors: unknown[] = [];
+  const controller = new ResourceClaimController(store, registry, { onError: (error) => errors.push(error) });
+  await (controller as unknown as { reconcileOnce(namespace?: string): Promise<void> }).reconcileOnce("ns");
+  assert.equal(store.attempts, 5);
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /could not create a ResourceClaim/);
+  assert.equal((await store.list(claims, "ns")).items.length, 0);
+  await store.close();
+});
