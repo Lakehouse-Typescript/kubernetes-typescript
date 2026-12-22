@@ -57,13 +57,13 @@ test("Node CIDR reconciliation handles missing APIs, cancellation, legacy ranges
   const create = (name: string, spec: Record<string, unknown>) => store.create(nodes, {
     apiVersion: "v1", kind: "Node", metadata: { name }, spec,
   });
-  await create("legacy", { podCIDR: "10.0.1.0/24" });
-  await create("higher", { podCIDR: "10.0.2.0/24" });
+  await create("a-higher", { podCIDR: "10.0.2.0/24" });
+  await create("z-legacy", { podCIDR: "10.0.1.0/24" });
   await create("pending-a", {});
   await create("pending-b", {});
-  await new NodeCidrController(store, registry, { clusterCidrs: ["10.0.0.0/22"] }).reconcile(signal);
+  await new NodeCidrController(store, registry, { clusterCidrs: ["10.0.0.0/21"], serviceCidrs: ["10.0.0.0/24"] }).reconcile(signal);
   const allocated = (await store.get(nodes, undefined, "pending-a"))?.spec?.podCIDR;
-  assert.equal(allocated, "10.0.0.0/24");
+  assert.equal(allocated, "10.0.3.0/24");
 
   const fullStore = new MemoryObjectStore(), fullNodes = registry.getByPlural("nodes")!;
   await fullStore.create(fullNodes, { apiVersion: "v1", kind: "Node", metadata: { name: "a" } });
@@ -100,6 +100,13 @@ test("Node CIDR reconciliation rejects malformed locks and invalid existing assi
   }, data: { revision: "0" } });
   await assert.rejects(new NodeCidrController(badAnnotationStore, registry, { clusterCidrs: ["10.0.0.0/16"] }).reconcile(new AbortController().signal), /unexpected format/);
   await badAnnotationStore.close();
+
+  const missingDataStore = new MemoryObjectStore();
+  await missingDataStore.create(maps, { apiVersion: "v1", kind: "ConfigMap", metadata: {
+    name: "kube-node-cidr-allocation", namespace: "kube-system", annotations: { "kubernetes-typescript.io/node-cidr-allocator": "v1" },
+  } });
+  await assert.rejects(new NodeCidrController(missingDataStore, registry, { clusterCidrs: ["10.0.0.0/16"] }).reconcile(new AbortController().signal), /unexpected format/);
+  await missingDataStore.close();
 });
 
 test("Node CIDR allocation stops if cancellation arrives after the pending snapshot", async () => {
@@ -160,7 +167,7 @@ test("Node CIDR allocation propagates unexpected transaction failures", async ()
 });
 
 test("Node CIDR allocation handles missing versions, anonymous invalid nodes, and default error reporting", async () => {
-  const registry = new ResourceRegistry(), nodes = registry.getByPlural("nodes")!, maps = registry.getByPlural("configmaps")!;
+  const registry = new ResourceRegistry(), nodes = registry.getByPlural("nodes")!;
   class MissingVersionStore extends MemoryObjectStore {
     transactions = 0;
     override async create(resource: Parameters<MemoryObjectStore["create"]>[0], object: KubernetesObject) {
@@ -191,7 +198,7 @@ test("Node CIDR allocation handles missing versions, anonymous invalid nodes, an
   }
   const anonymousStore = new AnonymousNodeStore();
   await assert.rejects(new NodeCidrController(anonymousStore, registry, { clusterCidrs: ["10.0.0.0/16"] })
-    .reconcile(new AbortController().signal), /Node  has a Pod CIDR outside/);
+    .reconcile(new AbortController().signal), /Node {2}has a Pod CIDR outside/);
   await anonymousStore.close();
 
   const invalidStore = new MemoryObjectStore();
@@ -232,6 +239,16 @@ test("Node CIDR allocation stops on overlapping or invalid existing assignments"
   await assert.rejects(controller.reconcile(new AbortController().signal), /overlap/);
   assert.equal((await store.get(nodes, undefined, "pending"))?.spec, undefined);
   assert.throws(() => new NodeCidrController(store, registry, { clusterCidrs: ["fd00::/32"] }), /mask/);
+});
+
+test("Node CIDR allocation sorts reservations and fills earlier gaps first", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry(), nodes = registry.getByPlural("nodes")!;
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "a-low" }, spec: { podCIDR: "10.0.1.0/24" } });
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "z-high" }, spec: { podCIDR: "10.0.2.0/24" } });
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "pending" } });
+  await new NodeCidrController(store, registry, { clusterCidrs: ["10.0.0.0/21"] }).reconcile(new AbortController().signal);
+  assert.equal((await store.get(nodes, undefined, "pending"))?.spec?.podCIDR, "10.0.0.0/24");
+  await store.close();
 });
 
 test("Node API validates CIDRs and keeps assigned ranges and provider IDs immutable", async () => {
