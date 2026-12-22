@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AuditEventSinks } from "../src/audit/audit-event-sinks.js";
@@ -63,4 +64,50 @@ test("audit webhook batches retry in order and drain on close", async (context) 
       { apiVersion: "audit.k8s.io/v1", kind: "EventList", items: [{ n: 3 }] },
     ]);
   } finally { await sinks.close(); }
+});
+
+test("audit sink options reject invalid limits and validate webhook buffering", async () => {
+  for (const [options, message] of [
+    [{ logMaxSizeBytes: 0 }, /maximum size/],
+    [{ logMaxBackups: -1 }, /maximum backups/],
+    [{ webhookBatchSize: 0 }, /batch size/],
+    [{ webhookBatchSize: 2, webhookBufferSize: 1 }, /buffer size/],
+    [{ webhookMaxWaitMs: 0 }, /maximum wait/],
+    [{ webhookInitialBackoffMs: 0 }, /initial backoff/],
+  ] as const) assert.throws(() => new AuditEventSinks(options), message);
+  const directory = await mkdtemp(join(tmpdir(), "audit-webhook-config-"));
+  try {
+    const config = join(directory, "config.json");
+    await writeFile(config, JSON.stringify({ apiVersion: "v1", kind: "Config", "current-context": "webhook",
+      contexts: [{ name: "webhook", context: { cluster: "review" } }],
+      clusters: [{ name: "review", cluster: { server: "https://127.0.0.1" } }] }));
+    assert.doesNotThrow(() => new AuditEventSinks({ webhookConfigFile: config }));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("audit webhook buffers are bounded and timed batches flush", async (context) => {
+  const errors: unknown[][] = [], batches: unknown[] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const bounded = new AuditEventSinks({ webhookBatchSize: 2, webhookBufferSize: 2, webhookMaxWaitMs: 10_000 });
+  let release: (() => void) | undefined;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  Object.assign(bounded, { webhook: { async postJson(batch: unknown) { batches.push(batch); await blocked; } } });
+  try {
+    bounded.record({ n: 1 });
+    bounded.record({ n: 2 });
+    bounded.record({ n: 3 });
+    bounded.record({ n: 4 });
+    bounded.record({ n: 5 });
+    assert.equal(errors.length, 1);
+    release?.();
+    await bounded.close();
+    assert.deepEqual((batches[0] as { items: unknown[] }).items, [{ n: 1 }, { n: 2 }]);
+  } finally { await bounded.close(); }
+
+  const timed = new AuditEventSinks({ webhookBatchSize: 2, webhookBufferSize: 2, webhookMaxWaitMs: 1 });
+  Object.assign(timed, { webhook: { async postJson(batch: unknown) { batches.push(batch); } } });
+  timed.record({ n: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((batches.at(-1) as { items: unknown[] }).items.length, 1);
+  await timed.close();
 });

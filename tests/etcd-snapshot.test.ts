@@ -6,6 +6,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import * as grpc from "@grpc/grpc-js";
+import protobuf from "protobufjs";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { EtcdV3ObjectStore } from "../src/storage/etcd-v3-object-store.js";
 import { restoreEtcdSnapshot, saveEtcdSnapshot, verifyEtcdSnapshot } from "../src/storage/etcd-snapshot.js";
@@ -72,9 +74,52 @@ test("snapshot failure removes temporary files", async () => {
     const port = await freePort();
     await assert.rejects(saveEtcdSnapshot({ endpoint: `http://127.0.0.1:${port}`,
       path: join(dir, "snapshot.db"), timeoutMs: 500 }));
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "http://127.0.0.1", path: join(dir, "snapshot.db"), timeoutMs: 200 }));
+    await assert.rejects(saveEtcdSnapshot({ endpoint: "https://127.0.0.1:1", path: join(dir, "snapshot.db"),
+      ca: Buffer.from("test CA"), timeoutMs: 200 }));
     assert.deepEqual(await readdir(dir), []);
     await assert.rejects(saveEtcdSnapshot({ endpoint: "http://user:password@localhost:2379", path: join(dir, "snapshot.db") }), /invalid/);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("snapshot streaming writes and verifies response chunks before publication", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "k8s-snapshot-"));
+  const server = new grpc.Server();
+  const path = join(dir, "snapshot.db");
+  const data = Buffer.alloc(512, 42), hash = createHash("sha256").update(data).digest();
+  const snapshotType = protobuf.parse(`syntax = "proto3";
+    message ResponseHeader { int64 revision = 3; }
+    message SnapshotResponse { ResponseHeader header = 1; uint64 remaining_bytes = 2; bytes blob = 3; string version = 4; }
+  `).root.lookupType("SnapshotResponse");
+  const firstResponse = Buffer.from(snapshotType.encode(snapshotType.create({ header: { revision: 123 }, blob: Buffer.concat([data, hash]),
+    version: "" })).finish());
+  const secondResponse = Buffer.from(snapshotType.encode(snapshotType.create({ version: "3.5.0" })).finish());
+  let token: string | undefined;
+  const service = { Snapshot: {
+    path: "/etcdserverpb.Maintenance/Snapshot", requestStream: false, responseStream: true,
+    requestSerialize: (value: Buffer) => value, requestDeserialize: (value: Buffer) => value,
+    responseSerialize: (value: Buffer) => value, responseDeserialize: (value: Buffer) => value,
+  } } as grpc.ServiceDefinition;
+  server.addService(service, { Snapshot: (call: grpc.ServerWritableStream<Buffer, Buffer>) => {
+    token = call.metadata.get("token")[0] as string | undefined;
+    call.write(firstResponse);
+    call.write(secondResponse);
+    call.end();
+  } });
+  try {
+    const port = await new Promise<number>((resolve, reject) => server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(),
+      (error, boundPort) => error ? reject(error) : resolve(boundPort)));
+    const controller = new AbortController();
+    const result = await saveEtcdSnapshot({ endpoint: `http://127.0.0.1:${port}`, path, token: "snapshot-token", signal: controller.signal });
+    assert.deepEqual(result, { bytes: data.length + hash.length, sha256: hash.toString("hex"), revision: "123", version: "3.5.0" });
+    assert.equal(token, "snapshot-token");
+    assert.deepEqual(await readFile(path), Buffer.concat([data, hash]));
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.deepEqual((await readdir(dir)).sort(), ["snapshot.db"]);
+  } finally {
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("snapshot preflight validates TLS, timeout, member and revision settings", async () => {
@@ -112,7 +157,9 @@ test("snapshot restore verifies the database and passes default cluster settings
     const hash = createHash("sha256").update(data).digest();
     await writeFile(path, Buffer.concat([data, hash]));
     await writeFile(etcdutl, `#!/bin/sh\nif [ "$2" = "status" ]; then\n  printf '%s\\n' '{"revision":10}'\nelse\n  printf '%s\\n' "$@" > '${argumentsPath}'\nfi\n`, { mode: 0o700 });
-    const result = await restoreEtcdSnapshot({ path, dataDirectory, name: "member", peerUrl, revisionBump: "20", etcdutl });
+    const controller = new AbortController();
+    const result = await restoreEtcdSnapshot({ path, dataDirectory, name: "member", peerUrl, revisionBump: "20", etcdutl,
+      signal: controller.signal });
     assert.deepEqual(result, { bytes: data.length + hash.length, sha256: hash.toString("hex") });
     const args = (await readFile(argumentsPath, "utf8")).trim().split("\n");
     assert.deepEqual(args.slice(0, 7), ["snapshot", "restore", path, `--data-dir=${dataDirectory}`, "--name=member",

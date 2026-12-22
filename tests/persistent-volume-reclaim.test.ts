@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -77,6 +78,12 @@ test("hostPath reclamation stays within the local test directory", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("hostPath reclamation rejects paths outside /tmp and ignores missing paths", async () => {
+  await assert.rejects(reclaimHostPath("relative-path"), /beneath \/tmp/);
+  await assert.rejects(reclaimHostPath("/etc/passwd"), /beneath \/tmp/);
+  await reclaimHostPath(join("/tmp", `kubernetes-typescript-missing-${randomUUID()}`));
 });
 
 test("volume migration annotations and deletion finalizers follow the provisioner", { timeout: 10_000 }, async () => {

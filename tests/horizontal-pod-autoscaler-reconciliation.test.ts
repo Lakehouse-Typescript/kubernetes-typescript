@@ -43,6 +43,15 @@ async function fixture(options: ConstructorParameters<typeof HorizontalPodAutosc
       up: { numerator: bigint; denominator: bigint };
       down: { numerator: bigint; denominator: bigint };
     };
+    applyDefaultBehavior(
+      autoscaler: KubernetesObject,
+      currentReplicas: number,
+      recommendation: number,
+      behaviorValue: unknown,
+      minReplicas: number,
+      maxReplicas: number,
+    ): { replicas: number; stabilized: number; limitReason: string };
+    recommendations: Map<string, Array<{ desiredReplicas: number; time: number }>>;
     scalingPolicies(rules: Record<string, unknown>, direction: "up" | "down"): Array<{
       type: "Pods" | "Percent";
       value: number;
@@ -150,7 +159,15 @@ test("autoscaling consumes Pod, Object and external average metrics", async () =
     { type: "Pods", pods: { metric: { name: "requests", selector: { matchLabels: { zone: "a" } } }, target: { averageValue: "10" } } },
     { type: "Object", object: { metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
       target: { type: "AverageValue", averageValue: "10" } } },
-    { type: "External", external: { metric: { name: "queue" }, target: { type: "AverageValue", averageValue: "10" } } },
+    { type: "External", external: { metric: { name: "queue", selector: { matchExpressions: [
+      null,
+      { key: 7, operator: "In", values: ["ignored"] },
+      { key: "rack", operator: "In", values: ["b", 7, "a"] },
+      { key: "tier", operator: "NotIn", values: ["sandbox"] },
+      { key: "region", operator: "Exists" },
+      { key: "drain", operator: "DoesNotExist" },
+      { key: "ignored", operator: "Other" },
+    ] } }, target: { type: "AverageValue", averageValue: "10" } } },
   ];
   try {
     await f.createAutoscaler({ metrics, behavior: { scaleUp: { policies: [{ type: "Pods", value: 10, periodSeconds: 60 }] } } });
@@ -161,7 +178,13 @@ test("autoscaling consumes Pod, Object and external average metrics", async () =
       ["Pods", "Object", "External"]);
     assert.ok(requests.some(([group, path]) => group === "custom.metrics.k8s.io" && path.includes("metricLabelSelector=zone%3Da")));
     assert.ok(requests.some(([, path]) => path.includes("/metrics/requests")));
-    assert.ok(requests.some(([group, path]) => group === "external.metrics.k8s.io" && path.endsWith("/queue")));
+    assert.ok(requests.some(([group, path]) => group === "external.metrics.k8s.io" && decodeURIComponent(path).includes("/queue")));
+    const externalPath = decodeURIComponent(requests.find(([group]) => group === "external.metrics.k8s.io")?.[1] ?? "")
+      .replaceAll("+", " ");
+    assert.ok(externalPath.includes("rack in (a,b)"));
+    assert.ok(externalPath.includes("tier notin (sandbox)"));
+    assert.ok(externalPath.includes("region"));
+    assert.ok(externalPath.includes("!drain"));
   } finally { await f.store.close(); }
 });
 
@@ -521,6 +544,30 @@ test("disabled scaling and stabilization hold recommendations until policy chang
   } finally { await f.store.close(); }
 });
 
+test("default HPA behavior clamps recommendations and applies both policy selections", async () => {
+  const f = await fixture();
+  try {
+    const autoscaler = await f.createAutoscaler();
+    const apply = (current: number, recommendation: number, behavior: unknown, min = 1, max = 10) => {
+      f.internal.recommendations.clear();
+      return f.internal.applyDefaultBehavior(autoscaler, current, recommendation, behavior, min, max);
+    };
+
+    assert.deepEqual(apply(2, 0, undefined), { replicas: 1, stabilized: 0, limitReason: "TooFewReplicas" });
+    assert.deepEqual(apply(2, 10, undefined), { replicas: 4, stabilized: 10, limitReason: "ScaleUpLimit" });
+    assert.deepEqual(apply(2, 10, undefined, 1, 4), { replicas: 4, stabilized: 10, limitReason: "TooManyReplicas" });
+    assert.deepEqual(apply(2, 10, { scaleUp: { selectPolicy: "Max", policies: [
+      { type: "Pods", value: 1, periodSeconds: 15 }, { type: "Pods", value: 4, periodSeconds: 15 },
+    ] } }), { replicas: 6, stabilized: 10, limitReason: "ScaleUpLimit" });
+    assert.deepEqual(apply(5, 0, { scaleDown: { selectPolicy: "Max", policies: [
+      { type: "Pods", value: 1, periodSeconds: 15 }, { type: "Pods", value: 3, periodSeconds: 15 },
+    ] } }), { replicas: 2, stabilized: 0, limitReason: "ScaleDownLimit" });
+    assert.deepEqual(apply(5, 0, { scaleDown: { selectPolicy: "Max", policies: [
+      { type: "Pods", value: 1, periodSeconds: 15 }, { type: "Pods", value: 3, periodSeconds: 15 },
+    ] } }, 2), { replicas: 2, stabilized: 0, limitReason: "TooFewReplicas" });
+  } finally { await f.store.close(); }
+});
+
 test("rescale events identify the metric that drove the increase", async () => {
   const cases: Array<{ metric: Record<string, unknown>; description: string }> = [
     { metric: { type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 80 } } },
@@ -664,6 +711,17 @@ test("HPA metric calculators reject malformed sources, samples and targets", asy
     const calculate = (metric: Record<string, unknown>, selectedPods = pods, samples = podMetrics) =>
       f.internal.calculateMetric(metric, selectedPods, samples, 2, 2, "test", "app=web", tolerances);
 
+    const resourceAverage = { type: "Resource", resource: {
+      name: "cpu", target: { type: "AverageValue", averageValue: "10m" },
+    } };
+    const excludedPods: KubernetesObject[] = [
+      ...pods,
+      { apiVersion: "v1", kind: "Pod", metadata: { name: "failed", namespace: "test" }, status: { phase: "Failed" } },
+      { apiVersion: "v1", kind: "Pod", metadata: { name: "terminating", namespace: "test", deletionTimestamp: "2026-01-01T00:00:00Z" } },
+      { apiVersion: "v1", kind: "Pod", metadata: {} },
+    ];
+    assert.ok(await calculate(resourceAverage, excludedPods));
+
     assert.equal(await calculate({ type: "Unknown", unknown: {} }), undefined);
     assert.equal(await calculate({ type: "Resource" }), undefined);
     await assert.rejects(calculate({ type: "Resource", resource: { name: "cpu" } }), /requires name and target/);
@@ -698,6 +756,10 @@ test("HPA metric calculators reject malformed sources, samples and targets", asy
     await assert.rejects(calculate({ type: "Pods", pods: {
       metric: { name: "requests" }, target: { averageValue: "10" },
     } }), /returned no values/);
+    response = { items: [null, { describedObject: { name: "web-0" }, value: "20" }] };
+    assert.ok(await calculate({ type: "Pods", pods: {
+      metric: { name: "requests" }, target: { averageValue: "10" },
+    } }));
     response = { items: [{ describedObject: { name: "web-0" }, value: "20" }] };
     await assert.rejects(calculate({ type: "Pods", pods: {
       metric: { name: "requests" }, target: { averageValue: "0" },
@@ -707,6 +769,14 @@ test("HPA metric calculators reject malformed sources, samples and targets", asy
       metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Unregistered", name: "web-0" },
       target: { type: "Value", value: "10" },
     } }), /does not identify a registered API resource/);
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: {}, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "Value", value: "10" },
+    } }), /requires a metric name and described object/);
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "Unknown", value: "10" },
+    } }), /support Value and AverageValue targets/);
     response = { items: [] };
     await assert.rejects(calculate({ type: "Object", object: {
       metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
@@ -722,11 +792,25 @@ test("HPA metric calculators reject malformed sources, samples and targets", asy
       metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
       target: { type: "AverageValue", averageValue: "0" },
     } }), /Object metric target must be a positive quantity/);
+    response = { items: [{ value: "20" }] };
+    assert.ok(await calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "Value", value: "10" },
+    } }));
+    response = { value: "invalid" };
+    await assert.rejects(calculate({ type: "Object", object: {
+      metric: { name: "requests" }, describedObject: { apiVersion: "v1", kind: "Namespace", name: "test" },
+      target: { type: "Value", value: "10" },
+    } }), /without a valid quantity/);
 
     await assert.rejects(calculate({ type: "External", external: {
       metric: { name: "queue" }, target: {},
     } }), /requires a metric name and Value or AverageValue target/);
     response = { items: [] };
+    await assert.rejects(calculate({ type: "External", external: {
+      metric: { name: "queue" }, target: { type: "Value", value: "10" },
+    } }), /returned no values/);
+    response = { items: [null] };
     await assert.rejects(calculate({ type: "External", external: {
       metric: { name: "queue" }, target: { type: "Value", value: "10" },
     } }), /returned no values/);
@@ -739,6 +823,35 @@ test("HPA metric calculators reject malformed sources, samples and targets", asy
       metric: { name: "queue" }, target: { type: "Value", value: "0" },
     } }), /External metric target must be a positive quantity/);
   } finally { await f.store.close(); }
+});
+
+test("HPA event recording failures are reported without failing a scale update", async () => {
+  const errors: unknown[] = [];
+  const f = await fixture({ onError: (error) => errors.push(error) });
+  try {
+    (f.controller as unknown as { eventRecorder: { record: () => Promise<void> } }).eventRecorder = {
+      record: async () => { throw new Error("event storage unavailable"); },
+    };
+    await f.createAutoscaler({ minReplicas: 3 });
+    await f.reconcile();
+    assert.equal((await f.getDeployment()).spec?.replicas, 3);
+    assert.deepEqual(errors.map((error) => error instanceof Error ? error.message : String(error)), ["event storage unavailable"]);
+  } finally { await f.store.close(); }
+});
+
+test("HPA run reports list failures and stops after cancellation", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const stop = new AbortController(), errors: unknown[] = [];
+  (store as unknown as { list: (resource: ResourceDefinition) => Promise<never> }).list = async () => {
+    throw new Error("autoscaler list unavailable");
+  };
+  const controller = new HorizontalPodAutoscalerController(store, registry, {
+    onError: (error) => { errors.push(error); stop.abort(); },
+  });
+  try {
+    await controller.run(stop.signal);
+    assert.deepEqual(errors.map((error) => error instanceof Error ? error.message : String(error)), ["autoscaler list unavailable"]);
+  } finally { await store.close(); }
 });
 
 test("HPA reconciliation validates the scale target identity and replica bounds", async () => {

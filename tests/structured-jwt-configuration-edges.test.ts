@@ -92,6 +92,42 @@ test("structured JWT parsing rejects invalid issuer, mapping and claim rule comb
       assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), error);
     }
 
+    await writeFile(configPath, JSON.stringify({
+      apiVersion: "apiserver.config.k8s.io/v1",
+      kind: "AuthenticationConfiguration",
+      anonymous: { enabled: true },
+    }));
+    const defaults = new StructuredJwtAuthenticator({ configFile: configPath });
+    assert.deepEqual(defaults.anonymousConfiguration, { enabled: true, conditions: [] });
+    defaults.close();
+
+    await writeFile(configPath, JSON.stringify({ ...configuration(), jwt: null }));
+    const emptyIssuers = new StructuredJwtAuthenticator({ configFile: configPath });
+    assert.equal(emptyIssuers.anonymousConfiguration, undefined);
+    emptyIssuers.close();
+
+    await writeFile(configPath, JSON.stringify({ ...configuration(), jwt: "invalid" }));
+    assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /jwt must be an array/);
+    await writeFile(configPath, JSON.stringify({ ...configuration(), jwt: Array.from({ length: 65 }, () => jwt()) }));
+    assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /at most 64 JWT issuers/);
+    await writeFile(configPath, JSON.stringify({ ...configuration(), anonymous: null }));
+    assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /anonymous must be an object/);
+
+    await writeFile(configPath, JSON.stringify(configuration([jwt({
+      claimMappings: { username: { expression: "x".repeat(8_193) } },
+    })])));
+    assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /exceeds the CEL expression size limit/);
+    await writeFile(configPath, JSON.stringify(configuration([jwt({
+      userValidationRules: [{ expression: "'text' + true" }],
+    })])));
+    assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /not a valid CEL expression/);
+
+    await writeFile(configPath, JSON.stringify(configuration([jwt({
+      userValidationRules: Array.from({ length: 1_025 }, (_, index) => ({ expression: `claims.sub == "value-${index}"` })),
+    })])));
+    const manyExpressions = new StructuredJwtAuthenticator({ configFile: configPath });
+    manyExpressions.close();
+
     await writeFile(configPath, "");
     assert.throws(() => new StructuredJwtAuthenticator({ configFile: configPath }), /between 1 byte and 4 MiB/);
     await writeFile(configPath, "jwt: [");
@@ -138,6 +174,56 @@ test("structured JWT parsing rejects invalid issuer, mapping and claim rule comb
     assert.deepEqual(new StructuredJwtAuthenticator({ configFile: configPath }).anonymousConfiguration,
       { enabled: true, conditions: ["/healthz"] });
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("structured JWT mapping handles nested claims and invalid optional claim values", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "structured-jwt-mapping-edges-"));
+  const configPath = join(directory, "authentication.json");
+  const config = configuration([jwt({
+    claimValidationRules: [{ expression: "claims.identity.name != null" }],
+    claimMappings: {
+      username: { expression: "'corp:' + claims.identity.name" },
+      groups: { expression: "claims.groups" },
+      uid: { expression: "claims.uid" },
+      extra: [{ key: "example.com/department", valueExpression: "claims.department" }],
+    },
+    userValidationRules: [{ expression: "user.username == 'corp:alice'" }],
+  })]);
+  await writeFile(configPath, JSON.stringify(config));
+  const authenticator = new StructuredJwtAuthenticator({ configFile: configPath });
+  type ProviderInternals = {
+    issuerUrl: string;
+    jwksExpiresAt: number;
+    mapUser(claims: Value): unknown;
+    distributedAuthenticator(issuer: string): Promise<unknown>;
+    refreshJwks(force?: boolean): Promise<void>;
+  };
+  const provider = (authenticator as unknown as { providers: ProviderInternals[] }).providers[0]!;
+  try {
+    assert.deepEqual(provider.mapUser({
+      identity: { name: "alice" },
+      groups: ["developers", "operators"],
+      uid: "user-1",
+      department: ["engineering"],
+    }), {
+      username: "corp:alice",
+      uid: "user-1",
+      groups: ["developers", "operators", "system:authenticated"],
+      extra: { "example.com/department": ["engineering"] },
+    });
+    assert.equal(provider.mapUser({ identity: { name: "alice" }, groups: ["developers"], department: "engineering" }), undefined);
+    assert.equal(provider.mapUser({ identity: { name: "alice" }, groups: "developers", uid: 7, department: "engineering" }), undefined);
+    assert.equal(provider.mapUser({ identity: { name: "alice" }, groups: "developers", uid: "user-1", department: 7 }), undefined);
+    assert.equal(provider.mapUser({ identity: null, groups: "developers", uid: "user-1", department: "engineering" }), undefined);
+    assert.equal(provider.mapUser({ identity: { name: "other" }, groups: "developers", uid: "user-1", department: "engineering" }), undefined);
+    assert.equal(await provider.distributedAuthenticator(provider.issuerUrl), provider);
+    await assert.rejects(Promise.all([provider.refreshJwks(), provider.refreshJwks()]), /unavailable before discovery/);
+    provider.jwksExpiresAt = Date.now() + 60_000;
+    await provider.refreshJwks();
+  } finally {
+    authenticator.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

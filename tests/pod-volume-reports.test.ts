@@ -16,8 +16,8 @@ test("CSI volume reports distinguish supported, updated and unavailable data", a
       calls.push(method);
       if (unavailable) throw new Error("driver unavailable");
       if (method === "NodeGetVolumeStats") return { usage: [
-        { unit: "BYTES", available: "60", total: "100", used: "40" },
-        { unit: "INODES", available: "8", total: "10", used: "2" },
+        { unit: "BYTES", available: 60, total: 100n, used: "40" },
+        { unit: "INODES", available: "8", total: 10, used: 2n },
       ] };
       return { volume_health: { health_statuses: [
         { status: "DEGRADED", reason: "Replica", message: "One replica is rebuilding" },
@@ -116,6 +116,121 @@ test("CSI volume reports contain malformed driver data and honor cancelled reque
   assert.equal(withoutUid.mountedNames.size, 0);
 });
 
+test("CSI volume reports omit missing counters and contain negative counters", async (context) => {
+  context.mock.method(console, "error", () => {});
+  const mounts = new Map([
+    ["missing", { name: "missing", driver: "stats.csi", volumeId: "missing", targetPath: "/missing" }],
+    ["negative", { name: "negative", driver: "stats.csi", volumeId: "negative", targetPath: "/negative" }],
+  ]);
+  const driver = {
+    supports: (capability: string) => capability === "GET_VOLUME_STATS",
+    async call(_method: string, request: Record<string, unknown>) {
+      return request.volume_id === "missing"
+        ? { usage: [{ unit: "BYTES", available: null, total: undefined, used: null }] }
+        : { usage: [{ unit: "BYTES", available: -1, total: 10, used: 1 }] };
+    },
+  };
+  const instance = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/unused",
+    async csiMountState() { return mounts; },
+    nfsMounter: { async mountedTargetsWithin() { return []; } },
+    localMounter: { async mountedTargetsWithin() { return []; } },
+    iscsiMounter: { async mountedTargetsWithin() { return []; } },
+    fibreChannelMounter: { async mountedTargetsWithin() { return []; } },
+    flexMounter: { async metricVolumes() { return []; } },
+    csiPlugins: { getDriver(name: string) { return name === "stats.csi" ? driver : undefined; } },
+  }) as unknown as PodVolumeManager;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", namespace: "ns" },
+    spec: { volumes: [{ name: "missing", csi: { driver: "stats.csi" } }, { name: "negative", csi: { driver: "stats.csi" } }] } };
+
+  const report = await instance.csiVolumeReports(pod, false);
+  assert.deepEqual([...report.statsSupportedNames].sort(), ["missing", "negative"]);
+  assert.equal(report.statsUpdatedNames.size, 0);
+  assert.equal(report.stats.length, 0);
+});
+
+test("CSI reports handle missing payloads, data-loss health, and absent claim references", async (context) => {
+  context.mock.method(console, "error", () => {});
+  const mounts = new Map([
+    ["no-usage", { name: "no-usage", driver: "stats.csi", volumeId: "no-usage", targetPath: "/no-usage" }],
+    ["data-loss", { name: "data-loss", driver: "health.csi", volumeId: "data-loss", targetPath: "/data-loss" }],
+    ["missing-health", { name: "missing-health", driver: "health.csi", volumeId: "missing-health", targetPath: "/missing-health" }],
+  ]);
+  const statsDriver = {
+    supports(capability: string) { return capability === "GET_VOLUME_STATS"; },
+    async call() { return {}; },
+  };
+  const healthDriver = {
+    supports(capability: string) { return capability === "GET_VOLUME_HEALTH"; },
+    async call(_method: string, request: Record<string, unknown>) {
+      return request.volume_id === "data-loss" ? { volume_health: { health_statuses: [
+        null,
+        { status: "DATA_LOSS" },
+        { status: "INACCESSIBLE", message: 7 },
+        { status: "UNKNOWN", reason: "ignored" },
+      ] } } : {};
+    },
+  };
+  const instance = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/unused",
+    async csiMountState() { return mounts; },
+    nfsMounter: { async mountedTargetsWithin() { return []; } },
+    localMounter: { async mountedTargetsWithin() { return []; } },
+    iscsiMounter: { async mountedTargetsWithin() { return []; } },
+    fibreChannelMounter: { async mountedTargetsWithin() { return []; } },
+    flexMounter: { async metricVolumes() { return []; } },
+    csiPlugins: { getDriver(name: string) { return name === "stats.csi" ? statsDriver : name === "health.csi" ? healthDriver : undefined; } },
+  }) as unknown as PodVolumeManager;
+
+  const report = await instance.csiVolumeReports({
+    apiVersion: "v1", kind: "Pod", metadata: { uid: "uid" }, spec: { volumes: [] },
+  }, true);
+
+  assert.deepEqual([...report.statsSupportedNames], ["no-usage"]);
+  assert.equal(report.statsUpdatedNames.size, 0);
+  assert.deepEqual([...report.healthSupportedNames].sort(), ["data-loss", "missing-health"]);
+  assert.deepEqual([...report.healthUpdatedNames], ["data-loss"]);
+  assert.deepEqual(report.health.get("data-loss"), [
+    { status: "DataLoss", reason: "" },
+    { status: "Inaccessible", reason: "" },
+  ]);
+});
+
+test("NFS volume report batches stop after cancellation", async (context) => {
+  context.mock.method(console, "error", () => {});
+  const controller = new AbortController();
+  const names = Array.from({ length: 9 }, (_, index) => `nfs-${index}`);
+  let statsCalls = 0;
+  const instance = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/pods",
+    async csiMountState() { return new Map(); },
+    nfsMounter: {
+      async mountedTargetsWithin(root: string) { return names.map((name) => join(root, name, "mount")); },
+      async volumeStats() {
+        statsCalls++;
+        controller.abort();
+        throw new Error("request cancelled");
+      },
+    },
+    localMounter: { async mountedTargetsWithin() { return []; } },
+    iscsiMounter: { async mountedTargetsWithin() { return []; } },
+    fibreChannelMounter: { async mountedTargetsWithin() { return []; } },
+    flexMounter: { async metricVolumes() { return []; } },
+    filesystemStats: { async collect() { return { capacityBytes: 10n, usedBytes: 1n }; } },
+    csiPlugins: { getDriver() { return undefined; } },
+  }) as unknown as PodVolumeManager;
+  const pod: KubernetesObject = {
+    apiVersion: "v1", kind: "Pod", metadata: { uid: "uid" },
+    spec: { volumes: names.map((name) => ({ name, nfs: { server: "nfs.example", path: "/export" } })) },
+  };
+
+  const report = await instance.csiVolumeReports(pod, false, controller.signal);
+
+  assert.equal(statsCalls, 8);
+  assert.equal(report.statsSupportedNames.size, 8);
+  assert.equal(report.statsUpdatedNames.size, 0);
+});
+
 test("volume reports collect mounted local, NFS, iSCSI, Fibre Channel and FlexVolume statistics", { skip: process.platform !== "linux" }, async (context) => {
   context.mock.method(console, "error", () => {});
   let fail = false;
@@ -182,4 +297,24 @@ test("local volume usage counts allocated blocks once and excludes memory volume
     await assert.rejects(manager.pathUsage(join(directory, "missing")));
     await assert.rejects(manager.localVolumeUsage({ ...pod, spec: { volumes: [{ name: "scratch", emptyDir: { sizeLimit: "invalid" } }] } }), /invalid sizeLimit/);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("local volume usage skips malformed sources and reports missing host paths as empty", async () => {
+  const manager = Object.assign(Object.create(PodVolumeManager.prototype) as object, {
+    podDataDirectory: "/path-that-does-not-exist",
+  }) as unknown as PodVolumeManager;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid" }, spec: { volumes: [
+    null,
+    {},
+    { name: "" },
+    { name: "missing-source" },
+    { name: "unknown-source", unsupported: null },
+    { name: "host-without-path", hostPath: {} },
+    { name: "scratch", emptyDir: { sizeLimit: "4Mi" } },
+    { name: "host", hostPath: { path: "/path-that-does-not-exist/host" } },
+  ] } };
+  assert.deepEqual(await manager.localVolumeUsage(pod), [
+    { name: "scratch", kind: "emptyDir", usedBytes: 0n, sizeLimitBytes: 4n * 1024n * 1024n },
+    { name: "host", kind: "hostPath", usedBytes: 0n },
+  ]);
 });

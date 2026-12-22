@@ -189,6 +189,46 @@ test("scheduler waits for default storage class assignment before selecting a no
   } finally { await f.close(); }
 });
 
+test("scheduler waits while a claim is deleting, incompletely pre-bound, or immediately provisioned", async () => {
+  const cases = [
+    {
+      name: "deleting",
+      bindingMode: "WaitForFirstConsumer",
+      claimMetadata: { deletionTimestamp: "2026-12-22T00:00:00Z" },
+      claimSpec: {},
+    },
+    {
+      name: "incomplete-prebind",
+      bindingMode: "WaitForFirstConsumer",
+      claimMetadata: {},
+      claimSpec: { volumeName: "not-yet-bound" },
+    },
+    {
+      name: "immediate",
+      bindingMode: "Immediate",
+      claimMetadata: {},
+      claimSpec: {},
+    },
+  ] as const;
+
+  for (const scenario of cases) {
+    const f = fixture();
+    try {
+      await f.node("node", "east");
+      await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+        metadata: { name: "fast" }, provisioner: "example.csi.test", volumeBindingMode: scenario.bindingMode });
+      await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+        metadata: { name: "data", namespace: "app", uid: scenario.name, ...scenario.claimMetadata },
+        spec: { storageClassName: "fast", accessModes: ["ReadWriteOnce"],
+          resources: { requests: { storage: "1Gi" } }, ...scenario.claimSpec } });
+      await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+
+      await f.scheduler.reconcile();
+      assert.equal((await f.getPod("consumer"))?.spec?.nodeName, undefined, scenario.name);
+    } finally { await f.close(); }
+  }
+});
+
 test("scheduler respects selected nodes and CSI maximum volume size", async () => {
   const f = fixture();
   try {
@@ -269,5 +309,26 @@ test("scheduler evaluates cross-namespace affinity, anti-affinity and preferred 
     await f.pod("isolated", {}, "app", { app: "isolated" });
     await f.scheduler.reconcile();
     assert.equal((await f.getPod("isolated"))?.spec?.nodeName, "west-node");
+  } finally { await f.close(); }
+});
+
+test("scheduler affinity filters mismatch label keys and permits the first self-matching Pod", async () => {
+  const f = fixture();
+  try {
+    await f.node("east-node", "east"); await f.node("west-node", "west");
+    await f.pod("db-same-tenant", { nodeName: "east-node" }, "app", { app: "db", tenant: "one" });
+    await f.pod("db-other-tenant", { nodeName: "west-node" }, "app", { app: "db", tenant: "two" });
+    const mismatchTerm = { topologyKey: "zone", labelSelector: { matchLabels: { app: "db" } }, mismatchLabelKeys: ["tenant"] };
+    await f.pod("mismatch", { affinity: { podAffinity: {
+      requiredDuringSchedulingIgnoredDuringExecution: [mismatchTerm],
+    } } }, "app", { app: "client", tenant: "one" });
+    await f.pod("first-self-match", { affinity: { podAffinity: {
+      requiredDuringSchedulingIgnoredDuringExecution: [{
+        topologyKey: "zone", labelSelector: { matchLabels: { app: "first-self" } },
+      }],
+    } } }, "app", { app: "first-self" });
+    await f.scheduler.reconcile();
+    assert.equal((await f.getPod("mismatch"))?.spec?.nodeName, "west-node");
+    assert.ok(["east-node", "west-node"].includes(String((await f.getPod("first-self-match"))?.spec?.nodeName)));
   } finally { await f.close(); }
 });

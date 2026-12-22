@@ -85,6 +85,32 @@ test("custom selectable fields use schema types and report duplicate and unsuppo
   assert.deepEqual(malformedCauses.map((cause) => cause.reason), ["FieldValueInvalid"]);
 });
 
+test("custom selectable fields handle unknown schemas and enforce the field limit", () => {
+  const causes: StatusCause[] = [];
+  assert.deepEqual(customResourceSelectableFields(undefined, undefined, "fields", causes), []);
+  assert.deepEqual(customResourceSelectableFields(null, undefined, "fields", causes), []);
+  assert.deepEqual(customResourceSelectableFields([null, { jsonPath: ".unknown" }], undefined, "fields", causes), []);
+  assert.deepEqual(causes.map((cause) => cause.reason), ["FieldValueRequired", "FieldValueInvalid"]);
+
+  const missingPropertyCauses: StatusCause[] = [];
+  assert.deepEqual(customResourceSelectableFields([{ jsonPath: ".spec.missing" }], {
+    type: "object", properties: { spec: { type: "object", properties: { known: { type: "string" } } } },
+  }, "fields", missingPropertyCauses), []);
+  assert.equal(missingPropertyCauses[0]?.reason, "FieldValueInvalid");
+
+  const openMapCauses: StatusCause[] = [];
+  assert.deepEqual(customResourceSelectableFields([{ jsonPath: ".unknown" }], {
+    type: "object", additionalProperties: true,
+  }, "fields", openMapCauses), []);
+  assert.equal(openMapCauses[0]?.reason, "FieldValueInvalid");
+
+  const schema = { type: "object", additionalProperties: { type: "string" } };
+  const fields = Array.from({ length: 9 }, (_, index) => ({ jsonPath: ".field" + index }));
+  const limitCauses: StatusCause[] = [];
+  assert.equal(customResourceSelectableFields(fields, schema, "fields", limitCauses).length, 9);
+  assert.deepEqual(limitCauses.map((cause) => cause.reason), ["FieldValueTooMany"]);
+});
+
 test("HPA tolerance follows the feature gate across API versions", () => {
   const current = object("HorizontalPodAutoscaler", { apiVersion: "autoscaling/v2", spec: { behavior: {
     scaleUp: { tolerance: "-1" }, scaleDown: { tolerance: "0.1" },

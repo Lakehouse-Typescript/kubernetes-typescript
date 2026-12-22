@@ -98,6 +98,34 @@ test("an upstream close waits for delayed client writes before ending the tunnel
   }
 });
 
+test("an upstream socket reset ends a still-writable client after forwarding buffered bytes", { timeout: 5_000 }, async () => {
+  const response = Buffer.from("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nframe");
+  const upstream = createServer((socket) => socket.once("data", () => {
+    socket.write(response, () => setTimeout(() => socket.destroy(), 10));
+  }));
+  const port = await listen(upstream);
+  const chunks: Buffer[] = [];
+  let finalized = false;
+  const client = new Duplex({
+    read() {},
+    write(chunk: Buffer, _encoding, callback) {
+      chunks.push(Buffer.from(chunk));
+      callback();
+    },
+    final(callback) { finalized = true; callback(); },
+  });
+  try {
+    const session = await proxyUpgradeRequest(fakeRequest(fakeSocket()), client, Buffer.alloc(0), new URL(`http://127.0.0.1:${port}/`));
+    assert.equal(session.statusCode, 101);
+    await session.closed;
+    assert.equal(finalized, true);
+    assert.deepEqual(Buffer.concat(chunks), response);
+  } finally {
+    client.destroy();
+    await close(upstream);
+  }
+});
+
 test("upgrade proxy rejects unsupported targets, credentials and missing protocols", async () => {
   const socket = fakeSocket();
   const request = fakeRequest(socket, { upgrade: "" });

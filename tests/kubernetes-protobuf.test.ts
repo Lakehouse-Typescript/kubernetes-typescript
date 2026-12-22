@@ -65,6 +65,44 @@ test("serializes Kubernetes timestamps consistently across JSON and Protobuf", (
   assert.equal(normalizeKubernetesJsonTimes(custom), custom);
 });
 
+test("encodes inline fields and inherited values with stable wire bytes", () => {
+  const pod = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "example", labels: { app: "web" } },
+    spec: {
+      containers: [{ name: "main", image: "nginx", env: [
+        { name: "FOO", valueFrom: { configMapKeyRef: { name: "cfg", key: "foo" } } },
+      ] }],
+      volumes: [{ name: "settings", configMap: { name: "cfg", items: [{ key: "foo", path: "foo" }] } }],
+    },
+  };
+  const expected = Buffer.from(
+    "azhzAAoJCgJ2MRIDUG9kEmMKFQoHZXhhbXBsZVoKCgNhcHASA3dlYhJKCiIKCHNldHRpbmdzEhaaARMKBQoDY2ZnEgoKA2ZvbxIDZm9vEiQKBG1haW4SBW5naW54OhUKA0ZPTxoOGgwKBQoDY2ZnEgNmb28=",
+    "base64",
+  );
+  assert.deepEqual(encodeKubernetesProtobuf(pod), expected);
+  const inherited = Object.assign(Object.create({ metadata: pod.metadata }) as object, {
+    apiVersion: pod.apiVersion, kind: pod.kind, spec: pod.spec,
+  });
+  assert.deepEqual(encodeKubernetesProtobuf(inherited), expected);
+});
+
+test("normalizes nested timestamps while retaining opaque values", () => {
+  const timestamp = "2026-01-02T03:04:05.123456789+01:00";
+  const pod = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "p", managedFields: [
+      { manager: "test", time: timestamp, fieldsV1: { "f:time": timestamp } },
+    ] },
+    status: { containerStatuses: [{ name: "main", state: { running: { startedAt: timestamp } } }] },
+  };
+  assert.deepEqual(normalizeKubernetesJsonTimes(pod), {
+    ...pod, metadata: { ...pod.metadata, managedFields: [
+      { manager: "test", time: "2026-01-02T02:04:05Z", fieldsV1: { "f:time": timestamp } },
+    ] },
+    status: { containerStatuses: [{ name: "main", state: { running: { startedAt: "2026-01-02T02:04:05Z" } } }] },
+  });
+  assert.equal(pod.metadata.managedFields[0]?.time, timestamp);
+});
+
 test("accepts Kubernetes Protobuf creates through the API", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test-token" });
   await server.listen();

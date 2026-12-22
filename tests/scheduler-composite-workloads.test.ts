@@ -136,3 +136,53 @@ test("composite preemption respects extender decisions and a pending Pod's preem
     assert.deepEqual(calls, [["low1", "low2"]]);
   } finally { await store.close(); }
 });
+
+test("topology placement scoring compares feasible composite workload domains", async () => {
+  const { registry, store, nodes, pods, groups, composites } = setup();
+  const scheduler = new DefaultScheduler(store, registry, { genericWorkload: true, compositePodGroup: true,
+    topologyAwareWorkloadScheduling: true });
+  try {
+    for (const [name, zone] of [["east", "east"], ["west", "west"]] as const) {
+      await store.create(nodes, { ...node(name), metadata: { name, labels: { "topology.kubernetes.io/zone": zone } },
+        status: { allocatable: { cpu: "2", pods: "10" }, conditions: [{ type: "Ready", status: "True" }] } });
+    }
+    const resident = pod("resident", "other-group", 0, "east");
+    resident.spec!.containers = [{ name: "worker", image: "worker", resources: { requests: { cpu: "1" } } }];
+    await store.create(pods, resident);
+    const root = composite("root", 1);
+    root.spec!.schedulingConstraints = { topology: [{ key: "topology.kubernetes.io/zone" }] };
+    await store.create(composites, root);
+    await store.create(groups, group("east-work", "root", 1));
+    await store.create(groups, group("west-work", "root", 1));
+    await store.create(pods, pod("east-pod", "east-work"));
+    await store.create(pods, pod("west-pod", "west-work"));
+    await (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
+    const scheduled = (await store.list(pods)).items.filter((item) => item.metadata.name !== "resident" &&
+      typeof item.spec?.nodeName === "string");
+    assert.equal(scheduled.length, 2);
+    assert.deepEqual(scheduled.map((item) => item.spec?.nodeName), ["west", "west"]);
+  } finally { await store.close(); }
+});
+
+test("PodGroup scheduling rejects member priority and preemption policy conflicts", async () => {
+  const { registry, store, nodes, pods, groups } = setup();
+  const scheduler = new DefaultScheduler(store, registry, { genericWorkload: true, podGroupPreemptionPolicy: true });
+  try {
+    await store.create(nodes, node("n1"));
+    await store.create(groups, group("priority-group", "root", 1, 10));
+    await store.create(groups, { ...group("policy-group", "root", 1), spec: {
+      ...group("policy-group", "root", 1).spec, preemptionPolicy: "Never",
+    } });
+    await store.create(pods, pod("priority-pod", "priority-group", 0));
+    const policyPod = pod("policy-pod", "policy-group", 0);
+    policyPod.spec!.preemptionPolicy = "PreemptLowerPriority";
+    await store.create(pods, policyPod);
+    await (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
+    for (const name of ["priority-group", "policy-group"]) {
+      const saved = await store.get(groups, "default", name);
+      assert.ok(saved?.status?.conditions?.some((condition) => condition.reason === "SchedulerError" && condition.status === "False"));
+    }
+    const savedPods = (await store.list(pods)).items;
+    assert.ok(savedPods.every((item) => item.spec?.nodeName === undefined));
+  } finally { await store.close(); }
+});

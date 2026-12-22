@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import type { UserInfo } from "../src/auth/authentication.js";
 import { bootstrapSystemRbac } from "../src/auth/system-rbac-bootstrap.js";
 import { CertificateController } from "../src/cluster/certificate-controller.js";
 import {
@@ -51,6 +53,12 @@ function csr(name: string, request: string, signer = kubeletClientSigner, userna
     spec: { request, signerName: signer, username, groups: ["system:nodes"], usages: ["digital signature", "client auth"] },
     status: { conditions: [] },
   };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 test("certificate authority configuration supports shared and per-signer keys", () => {
@@ -156,6 +164,194 @@ test("certificate controller resyncs requests after permission changes", { skip:
     await running;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("certificate controller suppresses stale-request errors and reports unexpected reconciliation failures", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const resource = registry.getByPlural("certificatesigningrequests", "certificates.k8s.io", "v1")!;
+  for (const name of ["conflict", "missing", "unexpected"]) await store.create(resource, csr(name, ""));
+
+  const controller = new CertificateController(store, registry);
+  const processed = deferred();
+  const unexpected = new Error("signer unavailable");
+  let calls = 0;
+  controller.reconcile = async (object) => {
+    calls++;
+    if (calls === 3) processed.resolve();
+    if (object.metadata.name === "conflict") throw new ApiError("Conflict", "request changed");
+    if (object.metadata.name === "missing") throw new ApiError("NotFound", "request was deleted");
+    throw unexpected;
+  };
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const abort = new AbortController();
+  const running = controller.run(abort.signal);
+  try {
+    await processed.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } finally {
+    abort.abort();
+    await running;
+    await store.close();
+  }
+  assert.equal(errors.length, 1, JSON.stringify(errors.map(([message, error]) => [message, String(error)])));
+  assert.equal(errors[0]?.[0], "Certificate request reconciliation failed");
+  assert.equal(errors[0]?.[1], unexpected);
+});
+
+test("certificate controller reports resync-list failures and stops cleanly", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const resource = registry.getByPlural("certificatesigningrequests", "certificates.k8s.io", "v1")!;
+  await store.create(resource, csr("resync", ""));
+  const controller = new CertificateController(store, registry, { resyncMs: 10 });
+  controller.reconcile = async () => {};
+  const abort = new AbortController();
+  const reported = deferred();
+  const failure = new Error("storage unavailable");
+  const errors: unknown[][] = [];
+  const watch = store.watch.bind(store);
+  const list = store.list.bind(store);
+  let watchOpened = false;
+  let resyncCalls = 0;
+  context.mock.method(store, "watch", async (...args: Parameters<typeof store.watch>) => {
+    const subscription = await watch(...args);
+    watchOpened = true;
+    return subscription;
+  });
+  context.mock.method(console, "error", (...values: unknown[]) => {
+    errors.push(values);
+    if (values[0] === "Certificate request resync failed") {
+      abort.abort();
+      reported.resolve();
+    }
+  });
+  context.mock.method(store, "list", async (...args: Parameters<typeof store.list>) => {
+    if (watchOpened && ++resyncCalls > 1) throw failure;
+    return list(...args);
+  });
+
+  const running = controller.run(abort.signal);
+  try {
+    await reported.promise;
+    await running;
+  } finally {
+    abort.abort();
+    await running;
+    await store.close();
+  }
+  assert.equal(errors.length, 1, JSON.stringify(errors.map(([message, error]) => [message, String(error)])));
+  assert.equal(errors[0]?.[1], failure);
+  assert.equal(resyncCalls, 2);
+});
+
+test("certificate requester parsing handles malformed groups, extra values, and missing usernames", { skip: !opensslAvailable }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "certificate-requester-shapes-"));
+  try {
+    const request = await createRequest(directory, "client", "/O=system:nodes/CN=system:node:worker");
+    const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+    const controller = new CertificateController(store, registry);
+    const users: UserInfo[] = [];
+    (controller as unknown as { authorizer: { isAllowed(user: UserInfo): Promise<boolean> } }).authorizer = {
+      isAllowed: async (user) => { users.push(user); return false; },
+    };
+
+    const noUsername = csr("no-username", request);
+    noUsername.spec = { ...noUsername.spec, username: "" };
+    await controller.reconcile(noUsername);
+
+    const malformed = csr("malformed-user", request);
+    malformed.spec = { ...malformed.spec, username: "bootstrap-user", groups: "system:nodes", extra: "invalid", uid: 17 };
+    await controller.reconcile(malformed);
+
+    const filtered = csr("filtered-user", request);
+    filtered.spec = {
+      ...filtered.spec,
+      username: "bootstrap-user",
+      uid: "requester-id",
+      groups: ["system:nodes", 17],
+      extra: { scopes: ["certificates:read", 17], invalid: "skip", roles: ["worker"], audiences: ["certificates:read"] },
+    };
+    await controller.reconcile(filtered);
+    assert.deepEqual(users, [
+      { username: "bootstrap-user", groups: [] },
+      { username: "bootstrap-user", groups: ["system:nodes"], uid: "requester-id", extra: {
+        roles: ["worker"], audiences: ["certificates:read"],
+      } },
+    ]);
+    await store.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("certificate auto-approval adds conditions when a request omits them", { skip: !opensslAvailable }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "certificate-conditions-default-"));
+  try {
+    const request = await createRequest(directory, "client", "/O=system:nodes/CN=system:node:worker");
+    const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+    const resource = registry.getByPlural("certificatesigningrequests", "certificates.k8s.io", "v1")!;
+    const controller = new CertificateController(store, registry);
+    (controller as unknown as { authorizer: { isAllowed(user: UserInfo): Promise<boolean> } }).authorizer = {
+      isAllowed: async () => true,
+    };
+    const requestObject = csr("no-conditions", request);
+    delete requestObject.status?.conditions;
+    const stored = await store.create(resource, requestObject);
+    await controller.reconcile(stored);
+    const conditions = (await store.get(resource, undefined, "no-conditions"))?.status?.conditions;
+    assert.ok(Array.isArray(conditions));
+    assert.equal(conditions.length, 1);
+    assert.equal(conditions[0]?.type, "Approved");
+    assert.equal(conditions[0]?.reason, "AutoApproved");
+    assert.equal(typeof conditions[0]?.lastTransitionTime, "string");
+    await store.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("certificate controller exits for missing resources, unknown signers, and unconfigured signers", { skip: !opensslAvailable }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "certificate-controller-early-exits-"));
+  try {
+    const request = await createRequest(directory, "client", "/O=system:nodes/CN=system:node:worker");
+    const store = new MemoryObjectStore();
+    const missing = new CertificateController(store, { getByPlural: () => undefined } as unknown as ResourceRegistry);
+    await missing.run(new AbortController().signal);
+
+    const registry = new ResourceRegistry();
+    const controller = new CertificateController(store, registry);
+    const unknown = csr("unknown-signer", request, "example.com/custom-signer");
+    await controller.reconcile(unknown);
+    const unconfigured = csr("unconfigured-signer", request, apiServerClientSigner);
+    unconfigured.status = { conditions: [{ type: "Approved", status: "True" }] };
+    await controller.reconcile(unconfigured);
+    await store.close();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("certificate resync stops processing the current list when aborted", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const abort = new AbortController();
+  const first = csr("first", ""), second = csr("second", "");
+  const watch = store.watch.bind(store), list = store.list.bind(store);
+  let watchOpened = false, calls = 0;
+  context.mock.method(store, "watch", async (...args: Parameters<typeof store.watch>) => {
+    const subscription = await watch(...args);
+    watchOpened = true;
+    return subscription;
+  });
+  context.mock.method(store, "list", async (...args: Parameters<typeof store.list>) => {
+    if (watchOpened) return { revision: "0", items: [first, second] };
+    return list(...args);
+  });
+  const controller = new CertificateController(store, registry, { resyncMs: 10 });
+  controller.reconcile = async () => { calls++; abort.abort(); };
+  const running = controller.run(abort.signal);
+  await running;
+  assert.equal(calls, 1);
+  await store.close();
 });
 
 test("signing supports RSA and Ed25519 authorities and reloads rotated keys", { skip: !opensslAvailable }, async () => {

@@ -5,8 +5,26 @@ import { join } from "node:path";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
-import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
+
+test("CSI access modes and driver lookup preserve explicit failure cases", async () => {
+  let lookupError: unknown = new KubernetesApiError(404, "NotFound", "missing");
+  const manager = new PodVolumeManager({ get: async () => { throw lookupError; } } as unknown as KubernetesApiClient,
+    "/tmp/csi-access-mode-test", {} as CsiNodePluginManager, "node");
+  const internal = manager as unknown as {
+    csiAccessMode(value: string | undefined): string;
+    readCsiDriver(name: string): Promise<KubernetesObject | undefined>;
+  };
+  assert.equal(internal.csiAccessMode(undefined), "SINGLE_NODE_WRITER");
+  assert.equal(internal.csiAccessMode("ReadOnlyMany"), "MULTI_NODE_READER_ONLY");
+  assert.equal(internal.csiAccessMode("ReadWriteMany"), "MULTI_NODE_MULTI_WRITER");
+  assert.equal(internal.csiAccessMode("ReadWriteOncePod"), "SINGLE_NODE_SINGLE_WRITER");
+  assert.throws(() => internal.csiAccessMode("Unknown"), /unsupported CSI access mode Unknown/);
+  assert.equal(await internal.readCsiDriver("missing"), undefined);
+  lookupError = new Error("driver lookup failed");
+  await assert.rejects(internal.readCsiDriver("driver.example"), /driver lookup failed/);
+});
 
 test("CSI node expansion completes or reports retryable and permanent failures", async () => {
   for (const failure of [undefined, 14, 3]) {
@@ -116,5 +134,39 @@ test("CSI node expansion keeps the completed capacity when status responses omit
     assert.deepEqual(patches[1]?.capacity, { storage: "2147483648" });
     assert.deepEqual(patches[2]?.capacity, { storage: "2147483648" });
     await manager.cleanupPod("pod-uid");
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("CSI expands shared volumes after controller capacity updates unless the driver opts out", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kubernetes-csi-expand-shared-"));
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name: "data", namespace: "team", uid: "claim-uid", resourceVersion: "1" },
+    spec: { volumeName: "disk" }, status: { capacity: { storage: "2Gi" } } };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "disk" },
+    spec: { capacity: { storage: "2Gi" }, accessModes: ["ReadWriteMany"],
+      claimRef: { name: "data", namespace: "team", uid: "claim-uid" }, csi: { driver: "storage.example", volumeHandle: "shared-handle" } } };
+  const calls: string[] = [];
+  const api = { async get(path: string) {
+    if (path.includes("/csidrivers/")) return { spec: { attachRequired: false } };
+    if (path.includes("/persistentvolumeclaims/")) return structuredClone(claim);
+    if (path.includes("/persistentvolumes/")) return volume;
+    throw new Error("Unexpected path " + path);
+  } } as unknown as KubernetesApiClient;
+  const driver = { supports: (capability: string) => capability === "EXPAND_VOLUME", async call(method: string) {
+    calls.push(method);
+    return {};
+  } };
+  const plugins = { getDriver: () => driver } as unknown as CsiNodePluginManager;
+  const pod = (uid: string): KubernetesObject => ({ apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "team", uid },
+    spec: { containers: [{ name: "app" }], volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] } });
+  try {
+    const manager = new PodVolumeManager(api, join(directory, "pods"), plugins, "node");
+    await manager.prepare(pod("shared"));
+    assert.equal(calls.filter((method) => method === "NodeExpandVolume").length, 1);
+
+    claim.metadata.annotations = { "volume.kubernetes.io/node-expansion-not-required": "" };
+    const optedOut = new PodVolumeManager(api, join(directory, "pods"), plugins, "node");
+    await optedOut.prepare(pod("shared-opt-out"));
+    assert.equal(calls.filter((method) => method === "NodeExpandVolume").length, 1);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

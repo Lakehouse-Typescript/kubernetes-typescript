@@ -12,6 +12,12 @@ test("sysctl validation follows name, duplicate and host namespace rules", () =>
   assert.equal(sysctlNamespace("kernel.domainname"), "UTS");
   assert.equal(sysctlNamespace("user.max_user_namespaces"), "User");
   assert.equal(sysctlNamespace("kernel.random"), undefined);
+  assert.deepEqual(podSysctlCauses({}, "spec"), []);
+  assert.deepEqual(podSysctlCauses({ securityContext: {} }, "spec"), []);
+  assert.deepEqual(podSysctlCauses({ securityContext: { sysctls: [null, { name: 5 }] } }, "spec")
+    .map((cause) => cause.reason), ["FieldValueRequired", "FieldValueRequired"]);
+  assert.deepEqual(podSysctlCauses({ securityContext: { sysctls: [] } }, "spec",
+    { securityContext: { sysctls: [null, { name: 5 }] } }), []);
   const spec = { hostNetwork: true, hostIPC: true, securityContext: { sysctls: [
     { name: "foo-" }, { name: "bar.." }, { name: "safe-and-unsafe" }, { name: "kernel.shmmax" },
     { name: "net.ipv4.ip_forward" }, { name: "safe-and-unsafe" }, { name: "" },

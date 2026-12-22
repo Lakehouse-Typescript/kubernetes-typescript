@@ -18,6 +18,7 @@ function fixture() {
   const internal = manager as unknown as {
     claimDataSource(spec: Message, namespace: string): unknown;
     resolveCloneVolumeSource(claim: KubernetesObject, source: { namespace: string; name: string }, driver: string): Promise<unknown>;
+    resolveSnapshotVolumeSource(claim: KubernetesObject, source: { namespace: string; name: string }, driver: string): Promise<unknown>;
     reconcileCloneSourceProtections(resource: ResourceDefinition, claims: KubernetesObject[], signal: AbortSignal): Promise<void>;
     ensureSourceProtection(resource: ResourceDefinition, namespace: string, name: string, uid: string, finalizer: string): Promise<void>;
   };
@@ -64,6 +65,33 @@ test("CSI clone resolution checks binding, driver, size and source protection", 
     original = (await f.store.get(f.claims, "ns", "original"))!;
     await f.store.update(f.claims, { ...original, metadata: { ...original.metadata, deletionTimestamp: "2026-01-01T00:00:00Z" } });
     await assert.rejects(f.internal.resolveCloneVolumeSource(target, source, driver), /being deleted/);
+  } finally { await f.store.close(); }
+});
+
+test("CSI snapshot restore uses the snapshot size when its content omits restore size", async () => {
+  const f = fixture(), group = "snapshot.storage.k8s.io";
+  for (const [plural, kind, scope] of [
+    ["volumesnapshots", "VolumeSnapshot", "Namespaced"],
+    ["volumesnapshotcontents", "VolumeSnapshotContent", "Cluster"],
+  ] as const) {
+    if (f.registry.getByPlural(plural, group, "v1") !== undefined) continue;
+    f.registry.registerCustomResourceDefinition({ apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+      metadata: { name: plural + "." + group }, spec: { group, scope, names: { plural, kind }, versions: [{ name: "v1",
+        served: true, storage: true, schema: { openAPIV3Schema: { type: "object", "x-kubernetes-preserve-unknown-fields": true } },
+      }] } });
+  }
+  const snapshots = f.registry.getByPlural("volumesnapshots", group, "v1")!;
+  const contents = f.registry.getByPlural("volumesnapshotcontents", group, "v1")!;
+  try {
+    await f.store.create(snapshots, { apiVersion: group + "/v1", kind: "VolumeSnapshot", metadata: {
+      name: "original", namespace: "ns", uid: "snapshot-uid",
+    }, status: { readyToUse: true, boundVolumeSnapshotContentName: "content", restoreSize: "3Gi" } });
+    await f.store.create(contents, { apiVersion: group + "/v1", kind: "VolumeSnapshotContent", metadata: { name: "content" },
+      spec: { driver: "example.csi", volumeSnapshotRef: { name: "original", namespace: "ns", uid: "snapshot-uid" } },
+      status: { readyToUse: true, snapshotHandle: "snapshot-handle" } });
+
+    await assert.rejects(f.internal.resolveSnapshotVolumeSource(claim("restore"), { namespace: "ns", name: "original" }, "example.csi"),
+      /storage request is smaller than the snapshot restore size/);
   } finally { await f.store.close(); }
 });
 

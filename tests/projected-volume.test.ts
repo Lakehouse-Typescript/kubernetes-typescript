@@ -67,17 +67,39 @@ test("projected volumes use top-level links, source order and atomic rollback", 
     await rm(join(root, "nested"));
     await mkdir(join(root, "nested"));
     await symlink(relative(dirname(join(root, "nested/file")), join(root, "..data/nested/file")), join(root, "nested/file"));
+    const staleDirectory = join(root, "stale");
+    await mkdir(staleDirectory);
+    const staleLink = join(staleDirectory, "legacy-link");
+    await symlink(relative(dirname(staleLink), join(root, "..data/stale/legacy-link")), staleLink);
     const restarted = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
     await restarted.prepare(valuePod);
     assert.equal(await readlink(join(root, "nested")), "..data/nested");
+    await assert.rejects(stat(staleDirectory), { code: "ENOENT" });
 
     const stableGeneration = await readlink(join(root, "..data"));
     await writeFile(join(root, "occupied"), "keep");
     const broken = pod([{ configMap: { name: "config", items: [{ key: "other", path: "occupied" }] } }]);
     await assert.rejects(restarted.prepare(broken), /non-managed file/);
+    await assert.rejects(restarted.prepare(pod([{ configMap: { name: "config", items: [{ key: "absent", path: "missing" }] } }])),
+      /does not contain key absent/);
     assert.equal(await readlink(join(root, "..data")), stableGeneration);
     assert.equal(await readFile(join(root, "nested/file"), "utf8"), "second");
     assert.equal(await readFile(join(root, "occupied"), "utf8"), "keep");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("projected volumes reject a data link with an unexpected target", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "projected-invalid-link-"));
+  const root = join(directory, "pod-uid", "volumes", "data");
+  const api = { get: async () => ({ data: { key: "value" } }) } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  try {
+    await mkdir(root, { recursive: true });
+    await symlink("not-a-projection-generation", join(root, "..data"));
+    await assert.rejects(manager.prepare(pod([{ configMap: { name: "config" } }])), /unexpected target/);
+    assert.equal(await readlink(join(root, "..data")), "not-a-projection-generation");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -103,6 +125,37 @@ test("projected ConfigMaps handle optional objects and keys and preserve binary 
     await assert.rejects(manager.prepare(pod([{ configMap: { name: "missing" } }])), /missing/);
     await assert.rejects(manager.prepare(pod([{ unsupported: {} }])), /not supported yet/);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("projected volumes skip empty entries and reject ambiguous or malformed sources", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "projected-shapes-"));
+  const api = { get: async () => ({ data: { key: "value" } }) } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  try {
+    await manager.prepare(pod([{}, { configMap: null }]));
+    await assert.rejects(manager.prepare(pod([{ configMap: {}, secret: {} }])), /only one projection/);
+    await assert.rejects(manager.prepare(pod([{ configMap: "malformed" }])), /must be an object/);
+    await assert.rejects(manager.prepare(pod([{ serviceAccountToken: {} }])), /serviceAccountToken.path is required/);
+    await assert.rejects(manager.prepare(pod([{ serviceAccountToken: { path: "token", expirationSeconds: 300 } }])),
+      /expirationSeconds must be at least 600/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("projected service account tokens reject empty tokens and expired timestamps", async () => {
+  let response: KubernetesObject = {};
+  const directory = await mkdtemp(join(tmpdir(), "projected-token-errors-"));
+  const api = { create: async () => response } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  const value = pod([{ serviceAccountToken: { path: "token" } }]);
+  try {
+    await assert.rejects(manager.prepare(value), /TokenRequest returned an empty service account token/);
+    response = { status: { token: "token", expirationTimestamp: "2000-01-01T00:00:00Z" } };
+    await assert.rejects(manager.prepare(value), /TokenRequest returned an invalid expirationTimestamp/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("projected token permissions honor fsGroup and gated file owners", async () => {

@@ -65,3 +65,29 @@ test("resize preemption checks the current Pod and node before selecting victims
     assert.equal((await store.get(pods, "default", "incoming"))?.status?.nominatedNodeName, undefined);
   } finally { await server.close(); await store.close(); }
 });
+
+test("workload preemption ignores unavailable resources and stale preemptor identities", async () => {
+  const podsResource = { plural: "pods" };
+  const groupsResource = { plural: "podgroups" };
+  let reads = 0;
+  const makeServer = (resources: Record<string, object | undefined>) => Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    registry: { getByPlural(plural: string) { return resources[plural]; } },
+    store: {
+      async get() { reads++; return undefined; },
+      async list() { assert.fail("preemption should return before listing resources"); },
+    },
+  }) as unknown as { preemptWorkloadPods(preemptor: KubernetesObject, victims: KubernetesObject[], nodeName?: string): Promise<void> };
+  const preemptor: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "incoming", namespace: "ns", uid: "incoming" } };
+
+  await makeServer({}).preemptWorkloadPods(preemptor, []);
+  await makeServer({ pods: podsResource }).preemptWorkloadPods(preemptor, []);
+  await makeServer({ pods: podsResource, podgroups: groupsResource }).preemptWorkloadPods({
+    apiVersion: "scheduling.k8s.io/v1alpha3", kind: "CompositePodGroup", metadata: { name: "work", namespace: "ns" },
+  }, []);
+  await makeServer({ pods: podsResource, podgroups: groupsResource }).preemptWorkloadPods({
+    apiVersion: "v1", kind: "Pod", metadata: { namespace: "ns" },
+  }, []);
+  await makeServer({ pods: podsResource, podgroups: groupsResource }).preemptWorkloadPods(preemptor, []);
+
+  assert.equal(reads, 1);
+});

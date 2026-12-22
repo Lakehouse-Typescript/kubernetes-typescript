@@ -8,6 +8,7 @@ import { NodeLifecycleController } from "../src/cluster/node-lifecycle-controlle
 import { noExecuteTolerationSeconds, TaintEvictionController } from "../src/cluster/taint-eviction-controller.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import { ReadCachingObjectStore } from "../src/storage/read-caching-object-store.js";
 
 const registry = new ResourceRegistry();
 const nodes = registry.getByPlural("nodes")!;
@@ -76,6 +77,120 @@ test("heartbeat and Lease changes keep nodes healthy and stale nodes become unre
   assert.equal(conditions.find((c) => c.type === "NetworkUnavailable")?.reason, "External");
   assert.deepEqual(taints(worker, "NoExecute").map((t) => (t as { key: string }).key), [nodeUnreachable]);
   assert.equal(((await store.get(pods, "default", "p"))!.status!.conditions as Array<{ status: string }>)[0]?.status, "False");
+});
+
+test("node lifecycle confirms a stale Lease with a fresh snapshot before marking a Node unknown", async () => {
+  const backing = new MemoryObjectStore(), store = new ReadCachingObjectStore(backing);
+  let now = 100_000, refresh = false, pages = 0;
+  const controller = new NodeLifecycleController(store, registry, { now: () => now, monitorGraceMs: 50 });
+  await backing.create(nodes, node("worker", "True", "a"));
+  let lease = await backing.create(leases, { apiVersion: "coordination.k8s.io/v1", kind: "Lease",
+    metadata: { name: "worker", namespace: "kube-node-lease" }, spec: { renewTime: "2026-01-01T00:00:00Z" } });
+  const listPage = store.listPage.bind(store);
+  store.listPage = async (...args) => {
+    const page = await listPage(...args);
+    if (args[0] === leases) {
+      pages++;
+      if (refresh) {
+        refresh = false;
+        lease = await backing.update(leases, { ...lease, spec: { renewTime: "2026-01-01T00:00:01Z" } }, lease.metadata.resourceVersion);
+      }
+    }
+    return page;
+  };
+  try {
+    await controller.reconcile();
+    now += 100;
+    refresh = true;
+    await controller.reconcile();
+    const worker = await backing.get(nodes, undefined, "worker");
+    assert.equal((worker?.status?.conditions as Array<{ type: string; status: string }>).find((c) => c.type === "Ready")?.status, "True");
+    assert.equal(pages, 2);
+  } finally { await store.close(); await backing.close(); }
+});
+
+test("node lifecycle observes a Lease renewed while another Node is updated", async () => {
+  const store = new MemoryObjectStore();
+  let now = 100_000;
+  const controller = new NodeLifecycleController(store, registry, { now: () => now, monitorGraceMs: 50 });
+  for (const name of ["a", "b"]) {
+    await store.create(nodes, node(name, "True", "a"));
+    await store.create(leases, { apiVersion: "coordination.k8s.io/v1", kind: "Lease",
+      metadata: { name, namespace: "kube-node-lease" }, spec: { renewTime: "2026-01-01T00:00:00Z" } });
+  }
+  const update = store.update.bind(store);
+  store.update = async (...args) => {
+    const updated = await update(...args);
+    if (args[0] === nodes && args[1].metadata.name === "a") {
+      const lease = (await store.get(leases, "kube-node-lease", "b"))!;
+      await update(leases, { ...lease, spec: { renewTime: "2026-01-01T00:00:01Z" } }, lease.metadata.resourceVersion);
+    }
+    return updated;
+  };
+  try {
+    await controller.reconcile();
+    now += 100;
+    await controller.reconcile();
+    const ready = async (name: string) => ((await store.get(nodes, undefined, name))?.status?.conditions as Array<{ type: string; status: string }>)
+      .find((condition) => condition.type === "Ready")?.status;
+    assert.equal(await ready("a"), "Unknown");
+    assert.equal(await ready("b"), "True");
+  } finally { await store.close(); }
+});
+
+test("node lifecycle projects scans and preserves full Nodes and Pods when updating", async () => {
+  class ObservedStore extends MemoryObjectStore {
+    readonly snapshots = new Map<string, KubernetesObject[]>();
+    override async list(...args: Parameters<MemoryObjectStore["list"]>) {
+      const result = await super.list(...args);
+      this.snapshots.set(args[0].plural, result.items);
+      return result;
+    }
+  }
+  const store = new ObservedStore();
+  let now = 100_000;
+  const controller = new NodeLifecycleController(store, registry, { now: () => now, monitorGraceMs: 50 });
+  await store.create(nodes, { ...node("worker", "True", "a"), spec: { providerID: "cloud://worker" },
+    status: { ...node("worker", "True", "a").status, images: [{ names: ["example"] }], capacity: { cpu: "8" } } });
+  await store.create(pods, { ...pod("p", "worker"), spec: { ...pod("p", "worker").spec, containers: [{ name: "web" }] },
+    status: { ...pod("p", "worker").status, podIP: "10.0.0.1" } });
+  try {
+    await controller.reconcile();
+    now += 100;
+    await controller.reconcile();
+    assert.equal(store.snapshots.get("nodes")?.[0]?.status?.images, undefined);
+    assert.equal(store.snapshots.get("nodes")?.[0]?.spec?.providerID, undefined);
+    assert.equal(store.snapshots.get("pods")?.[0]?.spec?.containers, undefined);
+    const worker = await store.get(nodes, undefined, "worker"), currentPod = await store.get(pods, "default", "p");
+    assert.deepEqual(worker?.status?.images, [{ names: ["example"] }]);
+    assert.deepEqual(worker?.status?.capacity, { cpu: "8" });
+    assert.equal(worker?.spec?.providerID, "cloud://worker");
+    assert.deepEqual(currentPod?.spec?.containers, [{ name: "web" }]);
+    assert.equal(currentPod?.status?.podIP, "10.0.0.1");
+    assert.equal((currentPod?.status?.conditions as Array<{ status: string }>)[0]?.status, "False");
+  } finally { await store.close(); }
+});
+
+test("node lifecycle reads Leases across snapshot pages", async () => {
+  const backing = new MemoryObjectStore(0), store = new ReadCachingObjectStore(backing, false, false);
+  let now = 100_000;
+  const controller = new NodeLifecycleController(store, registry, { now: () => now, monitorGraceMs: 50 });
+  await backing.create(nodes, node("z-worker", "True", "a"));
+  for (let index = 0; index < 1_000; index++) {
+    await backing.create(leases, { apiVersion: "coordination.k8s.io/v1", kind: "Lease",
+      metadata: { name: `a-${String(index).padStart(4, "0")}`, namespace: "kube-node-lease" } });
+  }
+  const lease = await backing.create(leases, { apiVersion: "coordination.k8s.io/v1", kind: "Lease",
+    metadata: { name: "z-worker", namespace: "kube-node-lease" }, spec: { renewTime: "2026-01-01T00:00:00Z" } });
+  try {
+    await controller.reconcile();
+    now += 40;
+    await backing.update(leases, { ...lease, spec: { renewTime: "2026-01-01T00:00:01Z" } }, lease.metadata.resourceVersion);
+    now += 20;
+    await controller.reconcile();
+    const worker = await backing.get(nodes, undefined, "z-worker");
+    assert.equal((worker?.status?.conditions as Array<{ type: string; status: string }>).find((c) => c.type === "Ready")?.status, "True");
+  } finally { await store.close(); await backing.close(); }
 });
 
 test("a cluster-wide disruption removes automatic eviction taints and recovery restores them selectively", async () => {
@@ -199,15 +314,126 @@ test("taint deletion checks current objects and records the disruption condition
   const n = await server.store.create(nodes, { ...node("n", "True", "a"), spec: { taints: [{ key: "maintenance", effect: "NoExecute" }] } });
   const p = await server.store.create(pods, pod("p", "n"));
   try {
+    const projectedPod = (await server.store.get(pods, "default", "p", { projection: {
+      metadataFields: ["name", "namespace", "uid", "resourceVersion"], specFields: ["nodeName", "tolerations"],
+    } }))!;
+    const projectedNode = (await server.store.get(nodes, undefined, "n", { projection: {
+      metadataFields: ["name", "uid"], specFields: ["taints"],
+    } }))!;
     const cleared = await server.store.update(nodes, { ...n, spec: { taints: [] } }, n.metadata.resourceVersion);
-    await server.evictPodForTaint(p, n);
+    assert.equal(await server.evictPodForTaint(projectedPod, projectedNode), false);
     assert.equal((await server.store.get(pods, "default", "p"))?.metadata.deletionTimestamp, undefined);
     const restored = await server.store.update(nodes, { ...cleared, spec: n.spec }, cleared.metadata.resourceVersion);
-    await server.evictPodForTaint(p, restored);
+    assert.equal(await server.evictPodForTaint(p, restored), true);
     const deleting = (await server.store.get(pods, "default", "p"))!;
     assert.ok(deleting.metadata.deletionTimestamp);
     assert.equal((deleting.status!.conditions as Array<{ reason?: string }>).find((c) => c.reason === "DeletionByTaintManager")?.reason, "DeletionByTaintManager");
   } finally { await server.close(); await server.store.close?.(); }
+});
+
+test("taint eviction projects scans and supplies full current objects to callbacks", async () => {
+  class ObservedStore extends MemoryObjectStore {
+    readonly snapshots = new Map<string, KubernetesObject[]>();
+    nodeReads = 0;
+    override async list(...args: Parameters<MemoryObjectStore["list"]>) {
+      const result = await super.list(...args);
+      this.snapshots.set(args[0].plural, result.items);
+      return result;
+    }
+    override async get(...args: Parameters<MemoryObjectStore["get"]>) {
+      if (args[0] === nodes) this.nodeReads++;
+      return super.get(...args);
+    }
+  }
+  const store = new ObservedStore();
+  await store.create(nodes, { ...node("n", "True", "a"), spec: {
+    providerID: "cloud://n", taints: [{ key: "maintenance", effect: "NoExecute" }],
+  } });
+  for (const name of ["a", "b"]) await store.create(pods, { ...pod(name, "n"), spec: {
+    nodeName: "n", containers: [{ name: "web" }],
+  } });
+  const evicted: string[] = [];
+  const controller = new TaintEvictionController(store, registry, { evict: async (currentPod, currentNode) => {
+    assert.deepEqual(currentPod.spec?.containers, [{ name: "web" }]);
+    assert.equal(currentNode.spec?.providerID, "cloud://n");
+    evicted.push(currentPod.metadata.name!);
+    return true;
+  } });
+  try {
+    assert.equal(await controller.reconcile(), undefined);
+    assert.deepEqual(evicted, ["a", "b"]);
+    assert.equal(store.nodeReads, 2);
+    assert.equal(store.snapshots.get("nodes")?.[0]?.spec?.providerID, undefined);
+    assert.equal(store.snapshots.get("pods")?.[0]?.spec?.containers, undefined);
+  } finally { await store.close(); }
+});
+
+test("taint eviction lets validating callbacks read current objects once", async () => {
+  class ObservedStore extends MemoryObjectStore {
+    reads = 0;
+    override async get(...args: Parameters<MemoryObjectStore["get"]>) {
+      this.reads++;
+      return super.get(...args);
+    }
+  }
+  const store = new ObservedStore();
+  await store.create(nodes, { ...node("n", "True", "a"), spec: {
+    providerID: "cloud://n", taints: [{ key: "maintenance", effect: "NoExecute" }],
+  } });
+  await store.create(pods, { ...pod("p", "n"), spec: { nodeName: "n", containers: [{ name: "web" }] } });
+  const controller = new TaintEvictionController(store, registry, { now: () => 1000, evictReadsCurrentObjects: true,
+    evict: async (snapshotPod, snapshotNode) => {
+      assert.equal(store.reads, 0);
+      assert.equal(snapshotPod.spec?.containers, undefined);
+      assert.equal(snapshotNode.spec?.providerID, undefined);
+      const current = await store.get(pods, "default", "p");
+      assert.deepEqual(current?.spec?.containers, [{ name: "web" }]);
+      return false;
+    },
+  });
+  try {
+    assert.equal(await controller.reconcile(), 1250);
+    assert.equal(store.reads, 1);
+  } finally { await store.close(); }
+});
+
+test("taint eviction bounds concurrent callbacks and drains them before reporting errors", async () => {
+  const store = new MemoryObjectStore();
+  await store.create(nodes, { ...node("n", "True", "a"), spec: { taints: [{ key: "maintenance", effect: "NoExecute" }] } });
+  for (const name of ["a", "b", "c", "d"]) await store.create(pods, pod(name, "n"));
+  let active = 0, peak = 0, started = 0, settled = false;
+  let release: (() => void) | undefined, finishSecond: (() => void) | undefined;
+  let bothStarted: (() => void) | undefined, signalFailure: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const secondGate = new Promise<void>((resolve) => { finishSecond = resolve; });
+  const ready = new Promise<void>((resolve) => { bothStarted = resolve; });
+  const failed = new Promise<void>((resolve) => { signalFailure = resolve; });
+  const failure = new Error("eviction failed");
+  const controller = new TaintEvictionController(store, registry, { evictionConcurrency: 2, evictReadsCurrentObjects: true,
+    evict: async (currentPod) => {
+      active++; peak = Math.max(peak, active); started++;
+      if (started === 2) bothStarted?.();
+      try {
+        if (currentPod.metadata.name === "a") { await gate; signalFailure?.(); throw failure; }
+        await secondGate;
+      } finally { active--; }
+    },
+  });
+  const result = controller.reconcile().then(() => { settled = true; return undefined; }, (error: unknown) => { settled = true; return error; });
+  try {
+    await ready;
+    assert.equal(started, 2);
+    assert.equal(peak, 2);
+    release?.();
+    await failed;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    finishSecond?.();
+    assert.equal(await result, failure);
+    assert.equal(active, 0);
+    assert.equal(started, 2);
+    assert.throws(() => new TaintEvictionController(store, registry, { evict: async () => {}, evictionConcurrency: 0 }), RangeError);
+  } finally { release?.(); finishSecond?.(); await result; await store.close(); }
 });
 
 test("taint eviction watches changes and stops with its controller", async () => {

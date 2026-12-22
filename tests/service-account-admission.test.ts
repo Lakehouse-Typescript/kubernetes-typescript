@@ -132,3 +132,21 @@ test("service account admission projects credentials and publishes the API CA", 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("root CA publication preserves existing ConfigMaps when no bundle is configured", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test" });
+  const namespaces = server.registry.getByPlural("namespaces")!;
+  await server.controllerStore.create(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "empty-ca" } });
+  await server.controllerStore.create(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "new-ca" } });
+  const configMaps = server.registry.getByPlural("configmaps")!;
+  const existing = await server.controllerStore.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+    metadata: { name: "kube-root-ca.crt", namespace: "empty-ca" }, data: { "ca.crt": rootCertificates[0]! } });
+  const publisher = new RootCaPublisher(server.controllerStore, server.registry, undefined);
+  await publisher.run(new AbortController().signal);
+  await publisher.reconcile("empty-ca");
+  await publisher.reconcile("new-ca");
+  assert.deepEqual(await server.controllerStore.get(configMaps, "empty-ca", "kube-root-ca.crt"), existing);
+  assert.equal(await server.controllerStore.get(configMaps, "new-ca", "kube-root-ca.crt"), undefined);
+  assert.throws(() => validateRootCaBundle(""), /PEM certificate/);
+  assert.throws(() => new RootCaPublisher(server.controllerStore, server.registry, ""), /PEM certificate/);
+});

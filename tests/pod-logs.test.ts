@@ -384,3 +384,44 @@ test("Pod log requests cross the authenticated API and node endpoints", { timeou
     node?.close(); cri.close(); await server.close(); await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("container log readers reject directories, return partial records, and follow truncation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-log-edge-"));
+  const notAFile = join(directory, "directory");
+  const partialPath = join(directory, "partial.log");
+  const followPath = join(directory, "follow.log");
+  const controller = new AbortController();
+  try {
+    await mkdir(notAFile);
+    await assert.rejects(openContainerLogs(notAFile, parsePodLogOptions(new URLSearchParams()), async () => false,
+      new AbortController().signal), /not a regular file/);
+
+    await writeFile(partialPath, "2026-01-01T00:00:00Z stdout F final record");
+    const partial = await openContainerLogs(partialPath, parsePodLogOptions(new URLSearchParams("tailLines=1")), async () => false,
+      new AbortController().signal);
+    assert.equal((await collect(partial)).toString(), "final record");
+
+    const recentPath = join(directory, "recent.log");
+    await writeFile(recentPath, `${new Date().toISOString()} stdout F recent\n`);
+    const recent = await openContainerLogs(recentPath, parsePodLogOptions(new URLSearchParams("sinceSeconds=1")),
+      async () => false, new AbortController().signal);
+    assert.equal((await collect(recent)).toString(), "recent\n");
+
+    await writeFile(followPath, "2026-01-01T00:00:00Z stdout F original record\n");
+    const following = await openContainerLogs(followPath, parsePodLogOptions(new URLSearchParams("follow=true")),
+      async () => true, controller.signal);
+    assert.equal((await following.next()).value?.toString(), "original record\n");
+    await writeFile(followPath, "");
+    const afterTruncate = following.next();
+    setTimeout(() => { void appendFile(followPath, "2026-01-01T00:00:01Z stdout F replacement\n"); }, 20);
+    assert.equal((await afterTruncate).value?.toString(), "replacement\n");
+
+    await rename(followPath, followPath + ".moved");
+    const afterRemoval = following.next();
+    setTimeout(() => controller.abort(), 20);
+    assert.equal((await afterRemoval).done, true);
+  } finally {
+    controller.abort();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

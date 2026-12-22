@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import {
-  nodeVolumeLimitsAllow, volumePreFilterAllows, volumeRestrictionsAllow, volumeZoneAllows, type VolumeSchedulingState,
+  nodeVolumeLimitsAllow, nodeVolumeRequestForPod, volumeChecksForPod, volumePreFilterAllows, volumeRestrictionsAllow, volumeRestrictionsForPod, volumeStorageChanged,
+  volumeZoneAllows, VolumePodIndex, type VolumeSchedulingState,
 } from "../src/scheduler/scheduler-volume-filters.js";
 
 const driver = "example.csi.test";
@@ -28,6 +29,206 @@ function addVolume(s: VolumeSchedulingState, name: string, handle: string) {
   return volume;
 }
 const claimVolume = (name: string) => ({ name, persistentVolumeClaim: { claimName: name } });
+
+test("a prepared CSI request can be reused across nodes without changing it", () => {
+  const s = state();
+  for (const name of ["first", "second"]) {
+    addClaim(s, name, `pv-${name}`);
+    addVolume(s, `pv-${name}`, `handle-${name}`);
+  }
+  for (const [name, count] of [["node-a", 1], ["node-b", 2]] as const) {
+    s.csiNodesByName.set(name, object("CSINode", name, { spec: { drivers: [{ name: driver, allocatable: { count } }] } }));
+  }
+  const assigned = [pod("resident", [claimVolume("first")], "node-a")];
+  const incoming = pod("incoming", [claimVolume("first"), claimVolume("second"), claimVolume("second")]);
+  const request = nodeVolumeRequestForPod(incoming, s);
+  assert.ok(request);
+  const original = [...request.volumes];
+  const index = new VolumePodIndex(assigned);
+  const check = (name: string) => nodeVolumeLimitsAllow(incoming, name, assigned, s, true, () => index, () => request);
+  assert.equal(check("node-a"), false);
+  assert.equal(check("node-b"), true);
+  assert.equal(check("node-a"), false);
+  assert.deepEqual([...request.volumes], original);
+  assert.equal(nodeVolumeRequestForPod(pod("missing", [claimVolume("missing")]), s), null);
+  assert.equal(nodeVolumeLimitsAllow(incoming, "no-csi-node", assigned, s, false, undefined, () => {
+    throw new Error("CSI request is unnecessary without a registered node");
+  }), true);
+});
+
+test("CSI node limits and attachment counts follow storage and Pod changes", () => {
+  const s = state();
+  for (const name of ["first", "second"]) {
+    addClaim(s, name, `pv-${name}`);
+    addVolume(s, `pv-${name}`, `handle-${name}`);
+  }
+  const node = object("CSINode", "node", { spec: { drivers: [{ name: driver, allocatable: { count: 1 } }] } });
+  s.csiNodesByName.set("node", node);
+  const assigned = [pod("resident", [claimVolume("first")], "node")];
+  const incoming = pod("incoming", [claimVolume("second")]);
+  const index = new VolumePodIndex(assigned), request = nodeVolumeRequestForPod(incoming, s);
+  const check = () => nodeVolumeLimitsAllow(incoming, "node", assigned, s, true, () => index, () => request);
+  assert.equal(check(), false);
+  const attached = index.attachedForNode("node", s);
+  assert.equal(index.countsForAttachments(attached).get(driver), 1);
+  assert.equal(index.countsForAttachments(attached), index.countsForAttachments(attached));
+
+  node.spec!.drivers = [{ name: driver, allocatable: { count: 2 } }];
+  volumeStorageChanged(s);
+  assert.equal(check(), true);
+  s.csiNodesByName.set("node", object("CSINode", "node", {
+    spec: { drivers: [{ name: driver, allocatable: { count: 1 } }] },
+  }));
+  assert.equal(check(), false);
+  const moved = pod("resident", [claimVolume("first")], "other");
+  index.update(assigned[0], moved, 0);
+  assigned[0] = moved;
+  assert.equal(check(), true);
+  assert.equal(index.countsForAttachments(index.attachedForNode("node", s)).get(driver), undefined);
+});
+
+test("prepared volume checks agree with full Pod scans for each node", () => {
+  const s = state();
+  addClaim(s, "exclusive", "exclusive-pv", ["ReadWriteOncePod"]); addVolume(s, "exclusive-pv", "exclusive-handle");
+  addClaim(s, "shared", "shared-pv"); addVolume(s, "shared-pv", "shared-handle");
+  const inline = (name: string) => ({ name: "disk", iscsi: { iqn: `iqn.example:${name}` } });
+  const assigned = Array.from({ length: 160 }, (_, index) => {
+    const item = pod(`resident-${index}`, [claimVolume(index === 150 ? "exclusive" : "shared"), inline(String(index % 3))],
+      index % 11 === 0 ? undefined : `node-${index % 4}`);
+    if (index % 7 === 0) item.metadata.namespace = "other";
+    return item;
+  });
+  const volumeIndex = new VolumePodIndex(assigned);
+  for (let index = 0; index < 4; index++) {
+    const name = `node-${index}`;
+    s.csiNodesByName.set(name, object("CSINode", name, { spec: { drivers: [{ name: driver, allocatable: { count: 2 } }] } }));
+  }
+  for (const incoming of [
+    pod("exclusive-consumer", [claimVolume("exclusive")]),
+    pod("mixed-consumer", [claimVolume("exclusive"), inline("1")]),
+    pod("shared-consumer", [claimVolume("shared"), inline("missing")]),
+    { ...pod("resident-150", [claimVolume("exclusive"), inline("1")]), metadata: { name: "resident-150", namespace: "app", uid: "resident-150" } },
+  ]) {
+    const restrictions = volumeRestrictionsForPod(incoming, assigned, s);
+    for (let index = 0; index < 4; index++) {
+      const name = `node-${index}`;
+      const lookup = (node: string) => assigned.filter((item) => item.spec?.nodeName === node);
+      assert.equal(volumeRestrictionsAllow(incoming, name, lookup(name), s, restrictions),
+        volumeRestrictionsAllow(incoming, name, assigned, s));
+      assert.equal(nodeVolumeLimitsAllow(incoming, name, assigned, s, true, () => volumeIndex),
+        nodeVolumeLimitsAllow(incoming, name, assigned, s, true));
+    }
+  }
+});
+
+test("CSI attachment cache follows Pod and storage changes", () => {
+  const s = state();
+  addClaim(s, "first", "first-pv"); addVolume(s, "first-pv", "first-handle");
+  addClaim(s, "second", "second-pv"); addVolume(s, "second-pv", "second-handle");
+  const pods = [pod("one", [claimVolume("first")], "node-a"), pod("two", [claimVolume("second")], "node-b")];
+  const index = new VolumePodIndex(pods);
+  const first = index.attachedForNode("node-a", s), other = index.attachedForNode("node-b", s);
+  assert.equal(index.attachedForNode("node-a", s), first);
+  const moved = pod("one", [claimVolume("second")], "node-b");
+  index.update(pods[0], moved, 0);
+  pods[0] = moved;
+  assert.notEqual(index.attachedForNode("node-a", s), first);
+  assert.notEqual(index.attachedForNode("node-b", s), other);
+  assert.deepEqual([...index.attachedForNode("node-b", s)], [[`${driver}/second-handle`, driver]]);
+  const changed = pod("one", [claimVolume("first")], "node-b");
+  index.update(moved, changed, 0);
+  pods[0] = changed;
+  assert.deepEqual([...index.attachedForNode("node-b", s)], [
+    [`${driver}/first-handle`, driver], [`${driver}/second-handle`, driver],
+  ]);
+  addVolume(s, "second-pv", "updated-handle");
+  s.volumeAttachments.push(object("VolumeAttachment", "extra", { spec: { nodeName: "node-b", attacher: driver,
+    source: { inlineVolumeSpec: { csi: { driver, volumeHandle: "extra-handle" } } } } }));
+  volumeStorageChanged(s);
+  assert.deepEqual([...index.attachedForNode("node-b", s)], [
+    [`${driver}/first-handle`, driver], [`${driver}/updated-handle`, driver], [`${driver}/extra-handle`, driver],
+  ]);
+});
+
+test("volume Pod indexes follow replacements and appends in snapshot order", () => {
+  const pods = Array.from({ length: 140 }, (_, index) => pod(`pod-${index}`, [claimVolume(`claim-${index % 5}`)],
+    index % 9 === 0 ? undefined : `node-${index % 4}`));
+  const index = new VolumePodIndex(pods);
+  const compare = () => {
+    for (let node = 0; node < 4; node++) {
+      const name = `node-${node}`;
+      assert.deepEqual(index.forNode(name), pods.filter((item) => item.spec?.nodeName === name));
+    }
+    for (const namespace of ["app", "other"]) for (let claim = 0; claim < 5; claim++) {
+      const name = `claim-${claim}`;
+      const expected = pods.filter((item) => typeof item.spec?.nodeName === "string" && item.metadata.namespace === namespace &&
+        Array.isArray(item.spec.volumes) && item.spec.volumes.some((volume: { persistentVolumeClaim?: { claimName?: string } }) =>
+          volume.persistentVolumeClaim?.claimName === name));
+      assert.deepEqual(new Set(index.forClaim(namespace, name)), new Set(expected));
+    }
+  };
+  compare();
+  for (let position = 0; position < 70; position++) {
+    const previous = pods[position]!;
+    const next = pod(previous.metadata.name!, [claimVolume(`claim-${(position + 2) % 5}`)],
+      position % 6 === 0 ? undefined : `node-${(position + 1) % 4}`);
+    if (position % 3 === 0) next.metadata.namespace = "other";
+    index.update(previous, next, position);
+    pods[position] = next;
+    if (position % 10 === 0) compare();
+  }
+  const added = pod("added", [claimVolume("claim-2")], "node-2");
+  index.update(undefined, added);
+  pods.push(added);
+  compare();
+  const previous = pods[0]!, replacement = pod("replacement", [claimVolume("claim-1")], "node-1");
+  index.update(previous, replacement);
+  pods[0] = replacement;
+  compare();
+});
+
+test("Pod volume checks retain every filter that can reject a node", () => {
+  const sources: Array<[unknown, boolean, boolean, boolean]> = [
+    [null, false, false, false],
+    [{ name: "scratch", emptyDir: {} }, false, false, false],
+    [{ name: "config", configMap: { name: "config" } }, false, false, false],
+    [claimVolume("data"), true, true, true],
+    [{ name: "scratch", ephemeral: { volumeClaimTemplate: {} } }, false, true, false],
+    [{ name: "disk", awsElasticBlockStore: { volumeID: "vol-1" } }, true, true, false],
+    [{ name: "disk", gcePersistentDisk: { pdName: "disk" } }, true, true, false],
+    [{ name: "disk", iscsi: { iqn: "iqn.example:disk" } }, true, false, false],
+    [{ name: "disk", rbd: { image: "disk" } }, true, false, false],
+    ...["azureDisk", "azureFile", "cinder", "portworxVolume", "vsphereVolume", "csi"].map(
+      (source): [unknown, boolean, boolean, boolean] => [{ name: "disk", [source]: {} }, false, true, false],
+    ),
+    [{ persistentVolumeClaim: null, ephemeral: null, azureDisk: null }, false, false, false],
+  ];
+  for (const [source, restrictions, nodeLimits, zone] of sources) {
+    const candidate = object("Pod", "new", { spec: { volumes: [source] } });
+    assert.deepEqual(volumeChecksForPod(candidate), { restrictions, nodeLimits, zone });
+  }
+  assert.deepEqual(volumeChecksForPod(object("Pod", "empty", { spec: { volumes: "invalid" } })),
+    { restrictions: false, nodeLimits: false, zone: false });
+
+  const s = state();
+  addClaim(s, "data", "disk", ["ReadWriteOncePod"]);
+  const volume = addVolume(s, "disk", "handle");
+  volume.metadata.labels = { "topology.kubernetes.io/zone": "west" };
+  s.csiNodesByName.set("node", object("CSINode", "node", {
+    spec: { drivers: [{ name: driver, allocatable: { count: 0 } }] },
+  }));
+  const node = object("Node", "node", { metadata: { name: "node", labels: { "topology.kubernetes.io/zone": "east" } } });
+  const assigned = pod("assigned", [claimVolume("data"),
+    { name: "disk", awsElasticBlockStore: { volumeID: "vol-1" } },
+    { name: "disk", iscsi: { iqn: "iqn.example:disk" } }], "node");
+  for (const [left] of sources) for (const [right] of sources) {
+    const candidate = object("Pod", "new", { spec: { volumes: [left, right] } });
+    const checks = volumeChecksForPod(candidate);
+    if (!checks.restrictions) assert.equal(volumeRestrictionsAllow(candidate, "node", [assigned], s), true);
+    if (!checks.nodeLimits) assert.equal(nodeVolumeLimitsAllow(candidate, "node", [assigned], s, true), true);
+    if (!checks.zone) assert.equal(volumeZoneAllows(candidate, node, s), true);
+  }
+});
 
 test("volume prefilter waits for binding and verifies ephemeral claim ownership", () => {
   const s = state(), filters = { binding: true, restrictions: true, zone: true };
@@ -176,6 +377,32 @@ test("volume restrictions use the default namespace and ignore unassigned Pods",
   assert.equal(volumeRestrictionsAllow(withoutNamespace, "node", [unassigned], s), true);
 });
 
+test("volume restrictions skip assigned Pods when no requested volume can conflict", () => {
+  const s = state();
+  addClaim(s, "shared", "disk");
+  const assignedPods = new Proxy<KubernetesObject[]>([], {
+    get() { throw new Error("Assigned Pods should not be scanned"); },
+  });
+  for (const volumes of [
+    [],
+    [{ name: "scratch", emptyDir: {} }, { name: "config", configMap: { name: "settings" } }],
+    [claimVolume("shared")],
+    [claimVolume("missing")],
+    [{ name: "invalid", iscsi: { iqn: "" } }],
+  ]) {
+    assert.equal(volumeRestrictionsAllow(pod("new", volumes), "node", assignedPods, s), true);
+  }
+});
+
+test("inline volume restrictions skip Pods assigned to other nodes", () => {
+  const existing = pod("old", [], "other");
+  Object.defineProperty(existing.spec!, "volumes", {
+    get() { throw new Error("Volumes on another node should not be read"); },
+  });
+  const candidate = pod("new", [{ name: "disk", iscsi: { iqn: "iqn.example:disk" } }]);
+  assert.equal(volumeRestrictionsAllow(candidate, "node", [existing], state()), true);
+});
+
 test("CSI volume limits count unique handles and existing attachments", () => {
   const s = state();
   addClaim(s, "first", "pv-first"); addVolume(s, "pv-first", "first-handle");
@@ -241,6 +468,27 @@ test("CSI volume limits account for migrated inline sources and missing claims",
 
   assert.equal(nodeVolumeLimitsAllow(object("Pod", "empty-spec", { metadata: { name: "empty-spec" }, spec: {} }),
     "node", [], s, false), true);
+});
+
+test("volume limits validate claims without a registered CSI node", () => {
+  const s = state();
+  const direct = pod("consumer", [claimVolume("data")]);
+  const ephemeral = pod("consumer", [{ name: "scratch", ephemeral: { volumeClaimTemplate: {} } }]);
+  assert.equal(nodeVolumeLimitsAllow(direct, "node", [], s, true), false);
+  assert.equal(nodeVolumeLimitsAllow(ephemeral, "node", [], s, true), false);
+  addClaim(s, "data", "disk");
+  const scratch = addClaim(s, "consumer-scratch", "scratch-disk");
+  scratch.metadata.ownerReferences = [{ apiVersion: "v1", kind: "Pod", name: "consumer", uid: "other", controller: true }];
+  assert.equal(nodeVolumeLimitsAllow(direct, "node", [], s, true), true);
+  assert.equal(nodeVolumeLimitsAllow(ephemeral, "node", [], s, true), false);
+  scratch.metadata.ownerReferences[0]!.uid = "consumer";
+  assert.equal(nodeVolumeLimitsAllow(ephemeral, "node", [], s, true), true);
+
+  const legacy = pod("legacy", [{ name: "disk", awsElasticBlockStore: { volumeID: "vol-123" } }]);
+  const driverName = "ebs.csi.aws.com";
+  s.csiDriversByName.set(driverName, object("CSIDriver", driverName, { spec: { preventPodSchedulingIfMissing: true } }));
+  assert.equal(nodeVolumeLimitsAllow(legacy, "node", [], s, false), true);
+  assert.equal(nodeVolumeLimitsAllow(legacy, "node", [], s, true), false);
 });
 
 test("CSI volume limits skip unattached Pods and malformed attachment PVs", () => {

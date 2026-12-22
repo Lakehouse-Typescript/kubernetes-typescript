@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
 import { FlexVolumeDrivers, flexDriverDirectory, flexExecutablePaths, flexVolumeOptions, type FlexExecutor } from "../src/storage/flex-volume.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import type { StoreChange } from "../src/storage/object-store.js";
 
 const driverName = "example.com/storage";
 
@@ -26,6 +27,8 @@ async function fixture(attach: boolean, requiresFSResize = true) {
   const mounts = new Set<string>();
   const calls: Array<{ command: string; args: string[] }> = [];
   let supportedMount = true;
+  let supportedDeviceMount = true;
+  const unsupportedCommands = new Set<string>();
   let failDetach = false;
   let attached = false;
   const execute: FlexExecutor = async (_executable, [command, ...args]) => {
@@ -34,6 +37,7 @@ async function fixture(attach: boolean, requiresFSResize = true) {
     if (command === "init") return JSON.stringify({ status: "Success", capabilities: {
       attach, selinuxRelabel: true, supportsMetrics: true, fsGroup: true, requiresFSResize,
     } });
+    if (unsupportedCommands.has(command)) return JSON.stringify({ status: "Not supported" });
     if (command === "getvolumename" || command === "waitforattach") return JSON.stringify({ status: "Not supported" });
     if (command === "attach") { attached = true; return JSON.stringify({ status: "Success", device: "/dev/example" }); }
     if (command === "isattached") return JSON.stringify({ status: "Success", attached });
@@ -41,6 +45,7 @@ async function fixture(attach: boolean, requiresFSResize = true) {
       if (failDetach) { failDetach = false; return JSON.stringify({ status: "Failure", message: "try again" }); }
       attached = false;
     }
+    if (command === "mountdevice" && !supportedDeviceMount) return JSON.stringify({ status: "Not supported" });
     if (command === "mountdevice" || command === "mount" && supportedMount) mounts.add(args[0]!);
     if (command === "unmount" || command === "unmountdevice") mounts.delete(args[0]!);
     if (command === "mount" && !supportedMount) return JSON.stringify({ status: "Not supported" });
@@ -59,6 +64,11 @@ async function fixture(attach: boolean, requiresFSResize = true) {
     root, pluginRoot, drivers, mounts, calls, operations,
     mounter: new FlexVolumeMounter(join(root, "pods"), drivers, operations),
     setSupportedMount: (value: boolean) => { supportedMount = value; },
+    setSupportedDeviceMount: (value: boolean) => { supportedDeviceMount = value; },
+    setUnsupportedCommand: (command: string, value: boolean) => {
+      if (value) unsupportedCommands.add(command);
+      else unsupportedCommands.delete(command);
+    },
     failNextDetach: () => { failDetach = true; },
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
@@ -142,6 +152,59 @@ test("FlexVolume uses the default bind mount when the driver omits mount", async
   } finally { await f.cleanup(); }
 });
 
+test("FlexVolume rejects default device mounts that are not Linux block devices", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture(true);
+  f.setSupportedDeviceMount(false);
+  try {
+    await assert.rejects(f.mounter.prepare({ spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+      podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+      attachedDevice: async () => "/dev/null" }), /requires a Linux block device/);
+  } finally { await f.cleanup(); }
+});
+
+test("FlexVolume uses and cleans up Windows junction fallbacks", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture(true);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  assert.ok(platform?.configurable);
+  f.setSupportedMount(false);
+  f.setUnsupportedCommand("unmount", true);
+  f.setUnsupportedCommand("unmountdevice", true);
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const result = await f.mounter.prepare({ spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+      podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+      attachedDevice: async () => "/dev/example" });
+    const global = join(f.root, "plugins", "kubernetes.io", "flexvolume", "example.com", "storage", "mounts", "pv");
+    await rm(global, { recursive: true, force: true });
+    await symlink(f.root, global, "junction");
+    f.mounts.add(result.path);
+    await f.mounter.cleanupPod("pod-one");
+    await assert.rejects(lstat(result.path), { code: "ENOENT" });
+    await assert.rejects(lstat(global), { code: "ENOENT" });
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    await f.cleanup();
+  }
+});
+
+test("FlexVolume rejects changed mount sources and corrupted persisted state", async () => {
+  const f = await fixture(false);
+  const input = { spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+    podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default" };
+  const statePath = join(f.root, "pods", "pod-one", "plugins", "kubernetes.io~flexvolume", "data.json");
+  try {
+    await f.mounter.prepare(input);
+    await assert.rejects(f.mounter.prepare({ ...input, spec: { ...input.spec, name: "different-pv" } }),
+      /FlexVolume source changed while mounted/);
+    assert.deepEqual(await f.mounter.volumesInUse(), []);
+
+    await writeFile(statePath, JSON.stringify({ version: 2, driver: driverName, name: "pv", attach: false,
+      readOnly: false, mountAttempted: true, mounted: true, podUnmounted: false }));
+    await assert.rejects(f.mounter.metricVolumes("pod-one"), /Invalid FlexVolume state/);
+    await assert.rejects(f.mounter.prepare({ ...input, podUID: "../escape" }), /Invalid FlexVolume name/);
+  } finally { await f.cleanup(); }
+});
+
 test("FlexVolume runs installed drivers and caches unsupported commands", { skip: process.platform === "win32" }, async () => {
   const root = await mkdtemp(join(tmpdir(), "flex-executable-"));
   const directory = join(root, "example.com~storage"), executable = join(directory, "storage");
@@ -190,6 +253,35 @@ test("FlexVolume controller attaches, respects in-use nodes and retries a failed
     await controller.reconcile(signal);
     assert.equal(f.calls.filter((call) => call.command === "detach").length, 2);
     assert.equal(pod.status?.phase, "Succeeded");
+  } finally { await store.close(); await f.cleanup(); }
+});
+
+test("FlexVolume controller detaches managed volumes after their node disappears", async () => {
+  const f = await fixture(true);
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const controller = new FlexVolumeController(store, registry, { drivers: f.drivers });
+  const internal = controller as unknown as {
+    active: boolean;
+    managedDrivers: Set<string>;
+    pendingDetach: Map<string, unknown>;
+    processing: Promise<void> | undefined;
+    changed(resource: string, change: StoreChange, signal: AbortSignal): void;
+  };
+  internal.active = true;
+  internal.managedDrivers.add(driverName);
+  const signal = new AbortController().signal;
+  try {
+    const deletedNode: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "lost-node" }, status: {
+      volumesAttached: [
+        { name: driverName + "/disk", devicePath: "/dev/example" },
+        { name: "other.example/foreign", devicePath: "/dev/other" },
+      ],
+    } };
+    internal.changed("nodes", { type: "DELETED", revision: "7", object: deletedNode }, signal);
+    await internal.processing;
+    assert.equal(f.calls.filter((call) => call.command === "detach").length, 1);
+    assert.deepEqual(f.calls.find((call) => call.command === "detach")?.args, ["disk", "lost-node"]);
+    assert.equal(internal.pendingDetach.size, 0);
   } finally { await store.close(); await f.cleanup(); }
 });
 
@@ -289,5 +381,34 @@ test("Pod volume setup passes FlexVolume secrets and completes a pending filesys
       allocatedResourceStatuses: { storage: null }, conditions: [] });
     assert.equal(f.calls.filter((call) => call.command === "expandfs").length, 1);
     await manager.cleanupPod("pod-uid");
+  } finally { await f.cleanup(); }
+});
+
+test("Pod volume setup expands a shared FlexVolume without rewriting its claim status", async () => {
+  const f = await fixture(false);
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "shared", namespace: "ns", uid: "shared-pod" },
+    spec: { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "shared-claim" } }] } };
+  const claim: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
+    name: "shared-claim", namespace: "ns", uid: "shared-claim-uid",
+  }, spec: { volumeName: "shared-pv", accessModes: ["ReadWriteMany"] }, status: { capacity: { storage: "1Gi" } } };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "shared-pv" },
+    spec: { claimRef: { name: "shared-claim", namespace: "ns", uid: "shared-claim-uid" }, capacity: { storage: "1Gi" },
+      flexVolume: { driver: driverName } } };
+  let patches = 0;
+  const api = {
+    async get(path: string) {
+      if (path.endsWith("/shared-claim")) return claim;
+      if (path.endsWith("/shared-pv")) return volume;
+      throw new Error("Unexpected path " + path);
+    },
+    async patchStatus() { patches++; return claim; },
+  };
+  const manager = new PodVolumeManager(api as unknown as KubernetesApiClient, join(f.root, "pods"),
+    {} as CsiNodePluginManager, "node", false, undefined, undefined, undefined, undefined, undefined, f.mounter);
+  try {
+    const prepared = await manager.prepare(pod);
+    assert.equal(prepared.volumes.get("data")?.kind, "flexVolume");
+    assert.equal(patches, 0);
+    assert.equal(f.calls.filter((call) => call.command === "expandfs").length, 1);
   } finally { await f.cleanup(); }
 });

@@ -52,3 +52,13 @@ test("Service links include the API server, named ports and IPv6 addresses", asy
     assert.equal(env.get("KUBERNETES_SERVICE_HOST"), "10.96.0.1");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("Service links skip malformed service specs and port values", () => {
+  const malformed: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { namespace: "app", name: "broken" }, spec: "invalid" };
+  const invalidPorts = service("app", "bad-port", "192.0.2.20", [{ port: "80" }, { port: 0 }, { port: 70_000 }]);
+  const links = serviceEnvironment([malformed, invalidPorts], "app", true);
+  assert.equal(links.has("BROKEN_SERVICE_HOST"), false);
+  assert.equal(links.get("BAD_PORT_SERVICE_HOST"), "192.0.2.20");
+  assert.equal(links.get("BAD_PORT_SERVICE_PORT"), "80");
+  assert.equal(links.has("BAD_PORT_PORT"), false);
+});

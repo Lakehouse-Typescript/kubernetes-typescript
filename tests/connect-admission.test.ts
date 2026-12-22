@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import test from "node:test";
-import { podConnectOptions, podConnectUrl } from "../src/api/connect-options.js";
+import {
+  connectObjectSelectorMatches,
+  connectSchema,
+  connectWireObject,
+  podConnectKind,
+  podConnectOptions,
+  podConnectUrl,
+  proxyConnectKind,
+} from "../src/api/connect-options.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -33,6 +41,50 @@ test("connection options follow Kubernetes query conversion", () => {
   assert.deepEqual(podConnectOptions("portforward", new URL("http://example.test/?ports=80,443&ports=8080")).ports, [80, 443, 8080]);
   assert.throws(() => podConnectOptions("portforward", new URL("http://example.test/?ports=65536")));
   assert.throws(() => podConnectUrl(url, { ...options, container: 42 }));
+});
+
+test("connection helpers validate supported kinds, selectors, schemas, and URL values", () => {
+  const pods = new ResourceRegistry().getByPlural("pods")!;
+  assert.equal(podConnectKind("exec"), "PodExecOptions");
+  assert.equal(podConnectKind("attach"), "PodAttachOptions");
+  assert.equal(podConnectKind("portforward"), "PodPortForwardOptions");
+  assert.equal(podConnectKind("unknown"), undefined);
+  assert.equal(proxyConnectKind(pods, "proxy"), "PodProxyOptions");
+  assert.equal(proxyConnectKind(pods, "exec"), undefined);
+  assert.equal(connectObjectSelectorMatches(undefined), true);
+  assert.equal(connectObjectSelectorMatches({ matchLabels: "invalid" }), true);
+  assert.equal(connectObjectSelectorMatches({ matchLabels: {}, matchExpressions: [] }), true);
+  assert.equal(connectObjectSelectorMatches({ matchLabels: { app: "web" } }), false);
+  assert.equal(connectObjectSelectorMatches({ matchExpressions: [{}] }), false);
+
+  const exec = podConnectOptions("exec", new URL("http://example.test/exec?stdin=false&container=app"));
+  assert.equal(exec.command, null);
+  assert.deepEqual(connectWireObject(exec), {
+    apiVersion: "v1", kind: "PodExecOptions", container: "app", command: null,
+  });
+  const execSchema = connectSchema(pods, "PodExecOptions");
+  const portForwardSchema = connectSchema(pods, "PodPortForwardOptions");
+  const proxySchema = connectSchema(pods, "PodProxyOptions");
+  assert.ok((execSchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.command);
+  assert.ok((portForwardSchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.ports);
+  assert.ok((proxySchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.path);
+
+  assert.throws(() => podConnectOptions("unknown", new URL("http://example.test/")));
+  assert.throws(() => podConnectUrl(new URL("http://example.test/"), {
+    apiVersion: "v1", kind: "PodExecOptions", metadata: {}, extra: true,
+  }));
+  assert.throws(() => podConnectUrl(new URL("http://example.test/"), {
+    apiVersion: "v1", kind: "PodExecOptions", metadata: {}, command: ["echo", 1],
+  }));
+  assert.throws(() => podConnectUrl(new URL("http://example.test/"), {
+    apiVersion: "v1", kind: "PodPortForwardOptions", metadata: {}, ports: [1, 1.5],
+  }));
+  assert.throws(() => podConnectUrl(new URL("http://example.test/"), {
+    apiVersion: "v1", kind: "PodAttachOptions", metadata: null,
+  } as unknown as Parameters<typeof podConnectUrl>[1]));
+  assert.deepEqual(podConnectOptions("attach", new URL("http://example.test/attach?stdout=0")), {
+    apiVersion: "v1", kind: "PodAttachOptions", metadata: {},
+  });
 });
 
 test("Pod upgrade routes reject missing namespaces, unsupported methods and dry runs", async () => {

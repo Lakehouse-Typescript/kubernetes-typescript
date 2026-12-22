@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
+import { normalizeClaimDataSources, validateClaimDataSources } from "../src/api/pvc-data-source.js";
+import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
 const registry = new ResourceRegistry();
@@ -26,6 +28,32 @@ test("PVC data sources normalize local references and validate their identity", 
   assert.throws(() => normalizeObject(manifest({ dataSource: local, dataSourceRef: { ...local, name: "different" } }), resource, "ns"), invalid);
   assert.throws(() => normalizeObject(manifest({ dataSource: local, dataSourceRef: { ...local, namespace: "other" } }), resource, "ns"), invalid);
   assert.throws(() => normalizeObject(manifest({ dataSourceRef: { ...local, namespace: "Bad" } }), resource, "ns"), invalid);
+});
+
+test("PVC data sources accept VolumeSnapshots and report malformed reference fields", () => {
+  const snapshot = { kind: "VolumeSnapshot", name: "snap", apiGroup: "snapshot.storage.k8s.io" };
+  const normalized = normalizeObject(manifest({ dataSource: snapshot }), resource, "ns");
+  assert.deepEqual(normalized.spec?.dataSourceRef, snapshot);
+
+  const invalid = (error: unknown) => error instanceof ApiError && error.reason === "Invalid";
+  assert.throws(() => normalizeObject(manifest({ dataSourceRef: {
+    kind: "", name: "", apiGroup: 42, namespace: 42,
+  } }), resource, "ns"), invalid);
+});
+
+test("PVC data source helpers handle absent specs and invalid DNS fields", () => {
+  const missingSpec: KubernetesObject = {
+    apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: "copy" },
+  };
+  normalizeClaimDataSources(missingSpec);
+  validateClaimDataSources(missingSpec);
+  assert.equal(missingSpec.spec, undefined);
+
+  const malformed: KubernetesObject = {
+    apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: "copy" },
+    spec: { dataSourceRef: { name: 12, kind: "", apiGroup: "invalid group", namespace: [] } },
+  };
+  assert.throws(() => validateClaimDataSources(malformed), (error: unknown) => error instanceof ApiError);
 });
 
 test("PVC data sources remain immutable through API updates", async () => {

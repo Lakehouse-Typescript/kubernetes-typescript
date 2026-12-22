@@ -115,6 +115,43 @@ test("CSI report refresh skips inactive Pods and contains volume manager failure
   assert.match(String(errors[0]?.[0]), /CSI volume report refresh failed for Pod ns\/web/);
 });
 
+test("CSI report refresh waits for Pod reconciliation and stops when cancelled", async () => {
+  const current = pod();
+  let releaseFirst!: () => void;
+  const firstReconciliation = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let reportsRead = 0, statusWrites = 0;
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node", activePods: new Map([["uid", current]]),
+    reconciliations: new Map([["ns/web/uid", firstReconciliation]]),
+    csiVolumeReportsByPod: new Map(), csiVolumeHealthEnabled: false,
+    async csiVolumeReports() { reportsRead++; return reports(undefined, false); },
+    async writeStatus() { statusWrites++; },
+  }) as unknown as {
+    reconciliations: Map<string, Promise<void>>;
+    refreshCsiVolumeReports(pods: KubernetesObject[], signal?: AbortSignal): Promise<void>;
+  };
+  const refresh = runtime.refreshCsiVolumeReports([current], new AbortController().signal);
+
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reportsRead, 0);
+  releaseFirst();
+  await refresh;
+  assert.equal(reportsRead, 1);
+  assert.equal(statusWrites, 1);
+
+  let releaseSecond!: () => void;
+  runtime.reconciliations.set("ns/web/uid", new Promise<void>((resolve) => { releaseSecond = resolve; }));
+  const stop = new AbortController();
+  const cancelledRefresh = runtime.refreshCsiVolumeReports([current], stop.signal);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  stop.abort();
+  releaseSecond();
+  await cancelledRefresh;
+
+  assert.equal(reportsRead, 1);
+  assert.equal(statusWrites, 1);
+});
+
 test("resource health updates only matching active Pods and preserves allocation ownership", async () => {
   const current = pod(), stale = { ...pod(), metadata: { ...pod().metadata, uid: "old" } };
   let patches = 0;

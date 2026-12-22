@@ -81,3 +81,52 @@ test("schema-aware equality handles list selectors, maps, quantities and absent 
   assert.equal(openApiSemanticEqual(pods, ["spec", "nodeSelector"], { zone: "east" }, { zone: "west" }), false);
   assert.equal(openApiSemanticEqual(pods, ["spec", "unknownField"], null, {}), false);
 });
+
+test("generation strategies cover templates, webhooks, endpoint labels, and annotation boundaries", () => {
+  const registry = new ResourceRegistry();
+  const templates = registry.getByPlural("podtemplates")!;
+  const template: KubernetesObject = {
+    apiVersion: templates.apiVersion, kind: templates.kind, metadata: { name: "template" },
+    template: { metadata: { labels: { app: "one" } }, spec: { containers: [{ name: "app", image: "one" }] } },
+  };
+  initializeResourceGeneration(templates, template);
+  const changedTemplate = structuredClone(template);
+  changedTemplate.template = { metadata: { labels: { app: "two" } }, spec: { containers: [{ name: "app", image: "one" }] } };
+  updateResourceGeneration(templates, changedTemplate, template);
+  assert.equal(changedTemplate.metadata.generation, 2);
+
+  const webhooks = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1")!;
+  const configuration: KubernetesObject = {
+    apiVersion: webhooks.apiVersion, kind: webhooks.kind, metadata: { name: "webhooks" }, webhooks: [],
+  };
+  initializeResourceGeneration(webhooks, configuration);
+  const changedConfiguration = structuredClone(configuration);
+  changedConfiguration.webhooks = [{ name: "validate" }];
+  updateResourceGeneration(webhooks, changedConfiguration, configuration);
+  assert.equal(changedConfiguration.metadata.generation, 2);
+
+  const slices = registry.getByPlural("endpointslices", "discovery.k8s.io", "v1")!;
+  const slice: KubernetesObject = {
+    apiVersion: slices.apiVersion, kind: slices.kind, metadata: { name: "slice", labels: { zone: "a" } },
+    addressType: "IPv4", endpoints: [], ports: [],
+  };
+  initializeResourceGeneration(slices, slice);
+  const changedSlice = structuredClone(slice);
+  changedSlice.metadata.labels = { zone: "b" };
+  updateResourceGeneration(slices, changedSlice, slice);
+  assert.equal(changedSlice.metadata.generation, 2);
+
+  const daemonSets = registry.getByPlural("daemonsets", "apps", "v1")!;
+  const invalid = (annotation: string): KubernetesObject => ({
+    apiVersion: daemonSets.apiVersion, kind: daemonSets.kind,
+    metadata: { name: "daemon", annotations: { "deprecated.daemonset.template.generation": annotation } },
+    spec: { template: {} },
+  });
+  assert.throws(() => initializeResourceGeneration(daemonSets, invalid("invalid")), /invalid DaemonSet template generation/);
+  assert.throws(() => initializeResourceGeneration(daemonSets, invalid("9223372036854775808")), /invalid DaemonSet template generation/);
+  const withoutAnnotation = invalid("1");
+  delete withoutAnnotation.metadata.annotations;
+  const next = structuredClone(withoutAnnotation);
+  updateResourceGeneration(daemonSets, next, withoutAnnotation);
+  assert.equal(next.metadata.annotations?.["deprecated.daemonset.template.generation"], "0");
+});

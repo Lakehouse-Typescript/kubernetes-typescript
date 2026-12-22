@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ApiError } from "../src/api/errors.js";
+import { ApiError, namespaceTerminating } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { DaemonSetController } from "../src/cluster/daemon-set-controller.js";
@@ -13,6 +13,7 @@ function fixture() {
     nodes: registry.getByPlural("nodes")!, revisions: registry.getByPlural("controllerrevisions", "apps", "v1")! };
   const errors: unknown[] = [];
   const controller = new DaemonSetController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
+    reconcile(resources: typeof resources, namespace?: string): Promise<void>;
     reconcileDaemonSet(set: KubernetesObject, pods: KubernetesObject[], nodes: KubernetesObject[], revisions: KubernetesObject[],
       resources: typeof resources): Promise<void>;
   };
@@ -35,7 +36,7 @@ function fixture() {
           matchExpressions: [{ key: "zone", operator: "In", values: ["east"] }],
         }] } } }, containers: [{ name: "agent", image: "agent:v1" }] } } },
   });
-  return { store, resources, errors, getSet, listPods, reconcile, ready, addNode, addSet };
+  return { store, resources, controller, errors, getSet, listPods, reconcile, ready, addNode, addSet };
 }
 
 test("DaemonSet places Pods on eligible nodes and rolls out one available Pod at a time", async () => {
@@ -59,6 +60,58 @@ test("DaemonSet places Pods on eligible nodes and rolls out one available Pod at
     assert.equal(updated.length, 2);
     assert.ok(updated.every((pod) => (pod.spec?.containers as Array<{ image: string }>)[0]?.image === "agent:v2"));
     assert.equal((await f.getSet()).status?.updatedNumberScheduled, 2);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.store.close(); }
+});
+
+test("DaemonSet replaces old and duplicate revisions after a surged Pod is ready", async () => {
+  const f = fixture();
+  try {
+    await f.addNode("a", "workers");
+    await f.addSet();
+    await f.reconcile();
+    const original = await f.getSet();
+    const spec = structuredClone(original.spec!);
+    (spec.template as { spec: { containers: Array<{ image: string }> } }).spec.containers[0]!.image = "agent:v2";
+    spec.updateStrategy = { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } };
+    await f.store.update(f.resources.daemonSets, { ...original, spec, metadata: { ...original.metadata, generation: 2 } },
+      original.metadata.resourceVersion);
+    await f.reconcile();
+    const surged = await f.listPods();
+    assert.equal(surged.length, 2);
+    const current = surged.find((pod) => (pod.spec?.containers as Array<{ image: string }>)[0]?.image === "agent:v2");
+    assert.ok(current);
+    const duplicate = structuredClone(current);
+    duplicate.metadata.name = "duplicate-updated";
+    duplicate.metadata.uid = "duplicate-updated-uid";
+    await f.store.create(f.resources.pods, duplicate);
+    await f.ready();
+    await f.reconcile();
+    const remaining = await f.listPods();
+    assert.equal(remaining.length, 1);
+    assert.equal((remaining[0]?.spec?.containers as Array<{ image: string }>)[0]?.image, "agent:v2");
+  } finally { await f.store.close(); }
+});
+
+test("DaemonSet surge creation stops when a namespace begins terminating", async () => {
+  const f = fixture();
+  try {
+    await f.addNode("a", "workers");
+    await f.addSet();
+    await f.reconcile();
+    const original = await f.getSet();
+    const spec = structuredClone(original.spec!);
+    (spec.template as { spec: { containers: Array<{ image: string }> } }).spec.containers[0]!.image = "agent:v2";
+    spec.updateStrategy = { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } };
+    await f.store.update(f.resources.daemonSets, { ...original, spec, metadata: { ...original.metadata, generation: 2 } },
+      original.metadata.resourceVersion);
+    const create = f.store.create.bind(f.store);
+    f.store.create = async (resource, object) => {
+      if (resource.kind === "Pod") throw namespaceTerminating("default");
+      return create(resource, object);
+    };
+    await f.reconcile();
+    assert.equal((await f.listPods()).length, 1);
     assert.deepEqual(f.errors, []);
   } finally { await f.store.close(); }
 });
@@ -112,6 +165,33 @@ test("DaemonSet adopts matching dependents and promotes an earlier revision on r
   } finally { await f.store.close(); }
 });
 
+test("DaemonSet indexes preserve adoption order and exclude other owners", async () => {
+  const f = fixture();
+  try {
+    await f.addNode("worker", "workers", [{ key: "dedicated", effect: "NoSchedule" }]);
+    for (const name of ["d", "c", "b", "a"]) {
+      await f.store.create(f.resources.daemonSets, { apiVersion: "apps/v1", kind: "DaemonSet",
+        metadata: { namespace: "default", name, uid: `${name}-uid` }, spec: { selector: { matchLabels: { app: "shared" } },
+          template: { metadata: { labels: { app: "shared" } }, spec: { containers: [{ name: "app", image: "example" }] } } } });
+    }
+    await f.store.create(f.resources.pods, { apiVersion: "v1", kind: "Pod", metadata: {
+      namespace: "default", name: "orphan", uid: "orphan", labels: { app: "shared" },
+    }, spec: { nodeName: "worker" } });
+    await f.store.create(f.resources.pods, { apiVersion: "v1", kind: "Pod", metadata: {
+      namespace: "default", name: "other", uid: "other", labels: { app: "shared" },
+      ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", name: "job", uid: "job", controller: true }],
+    }, spec: { nodeName: "worker" } });
+    await f.store.create(f.resources.revisions, { apiVersion: "apps/v1", kind: "ControllerRevision", metadata: {
+      namespace: "default", name: "orphan-revision", uid: "revision", labels: { app: "shared" },
+    }, data: {}, revision: 1 });
+    await f.controller.reconcile(f.resources, "default");
+    assert.deepEqual(f.errors, []);
+    assert.equal((await f.store.get(f.resources.pods, "default", "orphan"))?.metadata.ownerReferences?.[0]?.uid, "a-uid");
+    assert.equal((await f.store.get(f.resources.pods, "default", "other"))?.metadata.ownerReferences?.[0]?.uid, "job");
+    assert.equal((await f.store.get(f.resources.revisions, "default", "orphan-revision"))?.metadata.ownerReferences?.[0]?.uid, "a-uid");
+  } finally { await f.store.close(); }
+});
+
 test("DaemonSet selectors evaluate all supported match expressions", async () => {
   const f = fixture();
   try {
@@ -159,12 +239,13 @@ test("DaemonSet removes the newest duplicate Pod on a node", async () => {
     await f.reconcile();
     const original = (await f.listPods())[0];
     assert.ok(original);
-    const oldest = { ...original, metadata: { ...original.metadata, creationTimestamp: "2020-01-01T00:00:00Z" } };
+    const oldest = structuredClone(original);
+    delete oldest.metadata.creationTimestamp;
     await f.store.update(f.resources.pods, oldest, original.metadata.resourceVersion);
     const duplicate = structuredClone(oldest);
     duplicate.metadata.name = "duplicate";
     duplicate.metadata.uid = "duplicate-uid";
-    duplicate.metadata.creationTimestamp = "2021-01-01T00:00:00Z";
+    delete duplicate.metadata.creationTimestamp;
     await f.store.create(f.resources.pods, duplicate);
     await f.reconcile();
     assert.ok(await f.store.get(f.resources.pods, "default", original.metadata.name!));

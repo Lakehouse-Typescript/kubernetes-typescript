@@ -62,6 +62,41 @@ test("node statistics use CRI metadata fallbacks and keep partial swap samples",
   assert.equal(instance.resourceMetricsAvailable(), true);
 });
 
+test("node statistics omit negative and malformed CRI counters", async () => {
+  const instance = fixture({
+    async listContainerStats() {
+      return { stats: [{
+        attributes: { labels: { [podUidLabel]: "web", [containerNameLabel]: "app" } },
+        cpu: { usage_core_nano_seconds: { value: "invalid" }, usage_nano_cores: { value: -1 } },
+        memory: {
+          available_bytes: { value: "invalid" }, usage_bytes: { value: -2 },
+          working_set_bytes: { value: "0" }, rss_bytes: { value: [] },
+          page_faults: { value: "invalid" }, major_page_faults: { value: -3 },
+        },
+        swap: { swap_available_bytes: { value: -4 }, swap_usage_bytes: { value: "invalid" } },
+      }] };
+    },
+    async listPodSandboxStats() { return { stats: [] }; },
+  });
+
+  const summary = await instance.nodeStatsSummary("fallback-start") as {
+    pods: Array<{ containers: Array<{ cpu: Record<string, unknown>; memory: Record<string, unknown>; swap: Record<string, unknown> }> }>;
+  };
+  const container = summary.pods[0]?.containers[0];
+
+  assert.ok(container);
+  assert.equal(container.cpu.usageCoreNanoSeconds, undefined);
+  assert.equal(container.cpu.usageNanoCores, undefined);
+  assert.equal(container.memory.availableBytes, undefined);
+  assert.equal(container.memory.usageBytes, undefined);
+  assert.equal(container.memory.workingSetBytes, 0n);
+  assert.equal(container.memory.rssBytes, undefined);
+  assert.equal(container.memory.pageFaults, undefined);
+  assert.equal(container.memory.majorPageFaults, undefined);
+  assert.equal(container.swap.swapAvailableBytes, undefined);
+  assert.equal(container.swap.swapUsageBytes, undefined);
+});
+
 test("node statistics handle non-Error CRI failures", async (context) => {
   const logged: unknown[][] = [];
   context.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });

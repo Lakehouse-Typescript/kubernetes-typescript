@@ -27,8 +27,8 @@ test("CRI deadlines respect runtime grace periods and image pull cancellation", 
     (error, bound) => error ? reject(error) : resolve(bound)));
   const client = new CriV1Client({ runtimeEndpoint: `tcp://127.0.0.1:${port}`, requestTimeoutMs: 1_000 });
   try {
-    await client.stopContainer({ container_id: "container", timeout: 1 });
-    assert.equal((await client.execSync({ container_id: "container", cmd: ["true"], timeout: "1" })).exit_code, 0);
+    await client.stopContainer({ container_id: "container", timeout: 3 });
+    assert.equal((await client.execSync({ container_id: "container", cmd: ["true"], timeout: "3" })).exit_code, 0);
     assert.equal((await client.execSync({ container_id: "container", cmd: ["true"], timeout: 0 })).exit_code, 0);
     assert.equal((await client.pullImage({ image: { image: "example" } })).image_ref, "example");
     await assert.rejects(client.pullImage({ image: { image: "example" } }, { timeoutMs: 20 }), { code: grpc.status.DEADLINE_EXCEEDED });

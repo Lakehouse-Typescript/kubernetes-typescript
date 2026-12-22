@@ -63,6 +63,7 @@ test("webhook configuration validation reports malformed settings and skips non-
         { name: "duplicate", expression: "1" },
         {},
         { name: "broken", expression: "???" },
+        { name: "invalid-type-check", expression: "1 + true" },
       ],
       namespaceSelector: { matchExpressions: [
         null,
@@ -96,7 +97,8 @@ test("webhook configuration validation reports malformed settings and skips non-
     "webhooks[0].matchPolicy", "webhooks[0].sideEffects", "webhooks[0].timeoutSeconds",
     "webhooks[0].matchConditions[1].name",
     "webhooks[0].matchConditions[1].expression", "webhooks[0].matchConditions[2]",
-    "webhooks[0].matchConditions[3].expression", "webhooks[0].namespaceSelector.matchExpressions[1].values",
+    "webhooks[0].matchConditions[3].expression", "webhooks[0].matchConditions[4].expression",
+    "webhooks[0].namespaceSelector.matchExpressions[1].values",
     "webhooks[0].namespaceSelector.matchExpressions[2].values", "webhooks[0].namespaceSelector.matchExpressions[3].operator",
     "webhooks[0].objectSelector.matchExpressions[0].values", "webhooks[0].objectSelector.matchExpressions[1].values",
     "webhooks[0].rules[1].apiGroups", "webhooks[0].rules[1].apiVersions", "webhooks[0].rules[1].operations",

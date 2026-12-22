@@ -82,6 +82,8 @@ test("DNS watches update and remove cached resources and refresh forwarding conf
     assert.equal(internal.endpointSlicesByService.has("default/web"), true);
     await internal.refreshForwardConfig();
     assert.equal(internal.forwardConfig.stubDomains[0]?.domain, "example.test");
+    await internal.refreshForwardConfig();
+    assert.equal(internal.forwardConfig.stubDomains[0]?.domain, "example.test");
     config = "missing";
     await internal.refreshForwardConfig();
     assert.deepEqual(internal.forwardConfig.stubDomains, []);
@@ -222,6 +224,7 @@ test("local DNS lookups distinguish infrastructure, Service, Pod, and missing na
     assert.equal(lookup("db.default.svc.cluster.local", 1)?.responseCode, 3);
     assert.equal(lookup("missing.default.svc.cluster.local", 1)?.responseCode, 3);
     assert.equal(lookup("_http._tcp.missing.default.svc.cluster.local", 33)?.responseCode, 3);
+    assert.equal(lookup("_missing._tcp.web.default.svc.cluster.local", 1)?.responseCode, 3);
     assert.equal(lookup("_http._tcp.web.default.svc.cluster.local", 1)?.responseCode, 0);
     assert.deepEqual(lookup("_http._tcp.web.default.svc.cluster.local", 1)?.answers, []);
     assert.equal(lookup("missing.cluster.local", 1)?.responseCode, 3);
@@ -261,6 +264,7 @@ test("large headless Service answers honor UDP size and EDNS while TCP returns e
   withEdns.writeUInt16BE(1, 10);
   await server.listen();
   try {
+    await assert.rejects(server.listen(), /already listening/);
     const udp = await udpQuery(port, "127.0.0.1", question);
     assert.ok(udp.length <= 512);
     assert.ok((udp.readUInt16BE(2) & 0x0200) !== 0);
@@ -319,10 +323,19 @@ test("reverse DNS and headless names follow ready endpoints across address famil
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port });
   await server.listen();
   try {
-    const internals = server as unknown as { lookup(question: { name: string; type: number }): { responseCode: number; answers: Array<{ value: unknown }> } | undefined };
+    const internals = server as unknown as {
+      lookup(question: { name: string; type: number }): { responseCode: number; answers: Array<{ value: unknown }> } | undefined;
+      handleMessage(packet: Buffer, overTcp: boolean, remoteAddress: string | undefined): Promise<Buffer | undefined>;
+    };
     const lookup = (name: string, type: number) => internals.lookup({ name, type });
     const reverse = [...(ipv6Bytes("2001:db8::1") ?? [])].map((byte) => byte.toString(16).padStart(2, "0")).join("").split("").reverse().join(".") + ".ip6.arpa";
     assert.deepEqual(lookup(reverse, 12)?.answers.map((answer) => answer.value), ["db-0.db.default.svc.cluster.local"]);
+    const reversePacket = namedQuery(reverse, 12);
+    const reverseResponse = await internals.handleMessage(reversePacket, false, undefined);
+    const cachedReverseResponse = await internals.handleMessage(reversePacket, false, undefined);
+    assert.ok(reverseResponse);
+    assert.deepEqual(cachedReverseResponse, reverseResponse);
+    assert.equal(reverseResponse.readUInt16BE(6), 1);
     assert.deepEqual(lookup("2.0.0.10.in-addr.arpa", 12)?.answers.map((answer) => answer.value), ["10-0-0-2.db.default.svc.cluster.local"]);
     assert.equal(lookup("10-0-0-2.db.default.svc.cluster.local", 1)?.answers.length, 1);
     assert.equal(lookup("other.db.default.svc.cluster.local", 1)?.responseCode, 3);
@@ -369,6 +382,75 @@ test("endpoint names and SRV records resolve for ClusterIP Services", async () =
       [{ port: 8080, target: "web-0.web.default.svc.cluster.local", weight: 100 }]);
     assert.deepEqual(lookup("_stream._sctp.web.default.svc.cluster.local", 33).answers.map((answer) => answer.value),
       [{ port: 80, target: "web.default.svc.cluster.local", weight: 100 }]);
+  } finally { server.close(); }
+});
+
+test("DNS ignores unusable EndpointSlice entries and validates SRV ports", () => {
+  const api = { list: async () => ({ items: [] }) } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], endpointPodNames: true });
+  const internal = server as unknown as {
+    endpointSlicesByService: Map<string, Map<string, KubernetesObject>>;
+    serviceEndpoints(service: KubernetesObject): Array<{ address: string; hostname: string }>;
+    reverseTargets(address: string): string[];
+    serviceSrvAnswers(service: KubernetesObject, portName: string, protocolName: string): {
+      answers: Array<{ value: unknown }>;
+      additional: Array<{ value: unknown }>;
+    };
+  };
+  const service: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "db", namespace: "ns" },
+    spec: { clusterIP: "None", ports: [{ name: "sql", port: "5432" }] } };
+  const ignoredFamily: KubernetesObject = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
+    metadata: { name: "ignored", namespace: "ns" }, addressType: "FQDN",
+    endpoints: [{ addresses: ["10.0.0.9"] }] };
+  const slice: KubernetesObject = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
+    metadata: { name: "db-1", namespace: "ns" }, addressType: "IPv4", ports: [{ name: "sql", port: 5432 }],
+    endpoints: [
+      null as unknown as Record<string, unknown>,
+      { addresses: "invalid" },
+      { addresses: [null, "not-an-ip", "2001:db8::1"], conditions: { ready: true } },
+      { addresses: ["10.0.0.1"], targetRef: { name: "db-0" } },
+      { addresses: ["10.0.0.1"], targetRef: { name: "db-0" } },
+      { addresses: ["10.0.0.2"], conditions: { ready: false } },
+      { addresses: ["10.0.0.3"] },
+    ] };
+  const trailingIpv6Slice: KubernetesObject = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
+    metadata: { name: "edge-1", namespace: "ns" }, addressType: "IPv6", endpoints: [{ addresses: ["2001:db8::"] }] };
+  internal.endpointSlicesByService.set("ns/db", new Map([["ignored", ignoredFamily], ["db-1", slice]]));
+  internal.endpointSlicesByService.set("ns/edge", new Map([["edge-1", trailingIpv6Slice]]));
+  try {
+    const endpoints = internal.serviceEndpoints(service);
+    assert.deepEqual(endpoints.map(({ address, hostname }) => [address, hostname]), [
+      ["10.0.0.1", "db-0"], ["10.0.0.1", "db-0"], ["10.0.0.3", "10-0-0-3"],
+    ]);
+    const srv = internal.serviceSrvAnswers(service, "sql", "tcp");
+    assert.deepEqual(srv.answers.map((answer) => answer.value), [
+      { port: 5432, target: "db-0.db.ns.svc.cluster.local", weight: 33 },
+      { port: 5432, target: "10-0-0-3.db.ns.svc.cluster.local", weight: 33 },
+    ]);
+    assert.equal(srv.additional.length, 2);
+    assert.deepEqual(internal.serviceSrvAnswers(service, "sql", "tcp", "missing"), { answers: [], additional: [] });
+    assert.deepEqual(internal.serviceSrvAnswers(service, "missing", "tcp"), { answers: [], additional: [] });
+    assert.deepEqual(internal.serviceSrvAnswers({ ...service, spec: { type: "ExternalName", ports: [{ name: "sql", port: 5432 }] } },
+      "sql", "tcp"), { answers: [], additional: [] });
+    assert.deepEqual(internal.serviceSrvAnswers({ ...service, spec: { ports: [{ name: "sql", port: 65_536 }] } },
+      "sql", "tcp"), { answers: [], additional: [] });
+    const edgeService: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "edge", namespace: "ns" },
+      spec: { clusterIP: "None" } };
+    assert.deepEqual(internal.serviceEndpoints(edgeService).map(({ address, hostname }) => [address, hostname]), [
+      ["2001:db8::", "2001-db8--0"],
+    ]);
+
+    const invalidPortSlice = (port: unknown): KubernetesObject => ({ ...slice,
+      metadata: { name: "db-invalid-port", namespace: "ns" },
+      ports: [{ name: "sql", port }],
+      endpoints: [{ hostname: "db-0", addresses: ["10.0.0.1"] }],
+    });
+    const invalidPortService = { ...service, spec: { clusterIP: "None" } };
+    for (const port of [undefined, 0, 65_536, 5_432.5, "5432"]) {
+      internal.endpointSlicesByService.set("ns/db", new Map([["invalid", invalidPortSlice(port)]]));
+      assert.deepEqual(internal.serviceSrvAnswers(invalidPortService, "sql", "tcp"), { answers: [], additional: [] });
+    }
+    assert.deepEqual(internal.reverseTargets("not-an-ip"), []);
   } finally { server.close(); }
 });
 
@@ -609,6 +691,7 @@ test("DNS local CNAMEs preserve targets for denied clients and stub domains use 
     services: Map<string, KubernetesObject>;
     forwardConfig: { stubDomains: Array<{ domain: string; resolvers: Array<{ address: string; family: number }> }>; upstreams: [] };
     handleMessage(packet: Buffer, overTcp: boolean, remoteAddress: string | undefined): Promise<Buffer | undefined>;
+    resolveCname(packet: Buffer, question: { name: string; type: number }, initial: Array<{ type: number; value: unknown }>, allowed: boolean): Promise<Array<{ type: number; value: unknown }>>;
     forward(packet: Buffer, overTcp: boolean, resolvers?: Array<{ address: string; family: number }>): Promise<Buffer>;
   };
   internal.services.set("default/alias", { apiVersion: "v1", kind: "Service", metadata: { name: "alias", namespace: "default" },
@@ -634,7 +717,62 @@ test("DNS local CNAMEs preserve targets for denied clients and stub domains use 
     assert.ok(allowedStub);
     assert.equal(allowedStub.readUInt16BE(2) & 15, 0);
     assert.equal(forwarded.length, 1);
+    const initial = [{ type: 5, value: "unavailable.example.test" }];
+    const question = { name: "alias.default.svc.cluster.local", type: 1 };
+    assert.deepEqual(await internal.resolveCname(namedQuery(question.name), question, initial, true), initial);
+    internal.forward = async () => { throw new Error("upstream unavailable"); };
+    assert.deepEqual(await internal.resolveCname(namedQuery(question.name), question, initial, true), initial);
   } finally { server.close(); }
+});
+
+test("DNS forwarding skips malformed and mismatched upstream questions", async () => {
+  const api = {} as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], forwardPolicy: "sequential" });
+  type Resolver = { address: string; family: 4 };
+  const internal = server as unknown as {
+    upstreamPool: {
+      order(resolvers: Resolver[]): Resolver[];
+      generation: number;
+      succeeded(resolver: Resolver, generation: number): void;
+      failed(resolver: Resolver, generation: number): void;
+      stop(): void;
+    };
+    forward(packet: Buffer, overTcp: boolean, resolvers: Resolver[]): Promise<Buffer>;
+    forwardUdp(packet: Buffer, resolver: Resolver): Promise<Buffer>;
+  };
+  const originalPool = internal.upstreamPool;
+  internal.upstreamPool = {
+    order: (resolvers) => resolvers,
+    generation: 0,
+    succeeded() {},
+    failed() {},
+    stop() {},
+  };
+  const resolvers: Resolver[] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map((address) => ({ address, family: 4 }));
+  const attempts: string[] = [];
+  internal.forwardUdp = async (packet, resolver) => {
+    attempts.push(resolver.address);
+    if (resolver.address === "192.0.2.1") {
+      const malformed = Buffer.alloc(13);
+      malformed.writeUInt16BE(packet.readUInt16BE(0), 0);
+      malformed.writeUInt16BE(0x8180, 2);
+      malformed.writeUInt16BE(1, 4);
+      malformed[12] = 0xc0;
+      return malformed;
+    }
+    const response = Buffer.from(packet);
+    response.writeUInt16BE(resolver.address === "192.0.2.2" ? 0x4321 : packet.readUInt16BE(0), 0);
+    response.writeUInt16BE(0x8180, 2);
+    return response;
+  };
+  try {
+    const response = await internal.forward(query(), false, resolvers);
+    assert.equal(response.readUInt16BE(2), 0x8180);
+    assert.deepEqual(attempts, resolvers.map((resolver) => resolver.address));
+  } finally {
+    internal.upstreamPool = originalPool;
+    server.close();
+  }
 });
 
 test("DNS lookup covers infrastructure records, service boundaries, and local CNAME chains", async () => {

@@ -12,6 +12,7 @@ interface WatchMessageProcessor {
     queue: { push(change: StoreChange): boolean },
     saveRevision: (revision: bigint) => void,
     getLastRevision?: () => bigint | undefined,
+    cache?: object,
   ): Promise<void>;
 }
 
@@ -26,6 +27,33 @@ function processor(): WatchMessageProcessor {
   return new EtcdV3ObjectStore() as unknown as WatchMessageProcessor;
 }
 
+test("etcd watch reports retry failures without logging credentials", async (context) => {
+  const controller = new AbortController();
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => {
+    errors.push(args);
+    controller.abort();
+  });
+  const store = new EtcdV3ObjectStore();
+  const watch = store as unknown as {
+    openWatch(): Promise<never>;
+    consumeWatch(options: WatchOptions, queue: object, signal: AbortSignal, closed: () => boolean,
+      saveRevision: (revision: bigint) => void, revision: () => bigint | undefined, fail: (error: unknown) => void): Promise<void>;
+  };
+  context.mock.method(watch, "openWatch", async () => {
+    throw new TypeError("sensitive credential", { cause: { code: "UND_ERR_INVALID_ARG" } });
+  });
+  try {
+    await watch.consumeWatch({ resource }, {}, controller.signal, () => controller.signal.aborted,
+      () => undefined, () => undefined, () => assert.fail("Unexpected terminal failure"));
+    assert.deepEqual(errors, [["etcd watch failed; retrying", {
+      resource: "configmaps", error: "TypeError", code: "UND_ERR_INVALID_ARG",
+    }]]);
+  } finally {
+    await store.close();
+  }
+});
+
 test("etcd watch accepts omitted PUT types and commits the complete response revision", async () => {
   const changes: StoreChange[] = [];
   const revisions: bigint[] = [];
@@ -37,6 +65,25 @@ test("etcd watch accepts omitted PUT types and commits the complete response rev
   assert.deepEqual(changes.map((change) => change.type), ["ADDED", "DELETED"]);
   assert.equal(changes[1]?.object.metadata.resourceVersion, "11");
   assert.deepEqual(revisions, [11n]);
+});
+
+test("decoded watch revisions are reused only for the same key and revision", async () => {
+  const changes: StoreChange[] = [];
+  const key = (name: string) => Buffer.from(name).toString("base64");
+  const events = [
+    { kv: { key: key("a"), value: value("a"), create_revision: "10", mod_revision: "10" } },
+    { kv: { key: key("b"), value: value("b"), create_revision: "9", mod_revision: "11" },
+      prev_kv: { key: key("b"), value: value("b-before"), mod_revision: "10" } },
+    { kv: { key: key("b"), value: value("b-new"), create_revision: "9", mod_revision: "12" },
+      prev_kv: { key: key("b"), value: value("b-older"), mod_revision: "9" } },
+  ];
+  const options: WatchOptions = { resource, includeInitialState: false, projectedObjectsOwned: true,
+    projectLiveChange: (change) => ({ object: structuredClone(change.object),
+      ...(change.previous === undefined ? {} : { previous: structuredClone(change.previous) }) }) };
+  await processor().processWatchMessage(JSON.stringify({ events }), options,
+    { push: (change) => { changes.push(change); return true; } }, () => {}, () => undefined, {});
+  assert.equal(changes[1]?.previous?.metadata.name, "b-before");
+  assert.equal(changes[2]?.previous?.metadata.name, "b-older");
 });
 
 test("a failed decode leaves the whole etcd transaction revision available for replay", async () => {
@@ -54,6 +101,18 @@ test("a failed decode leaves the whole etcd transaction revision available for r
   events[1] = { kv: { value: value("second"), create_revision: "12", mod_revision: "12" } };
   await processor().processWatchMessage(JSON.stringify({ events }), { resource }, queue, (revision) => revisions.push(revision));
   assert.deepEqual(revisions, [12n]);
+});
+
+test("complete revision bookmarks follow every event in an etcd response", async () => {
+  const changes: Array<{ type: string; revision: string }> = [];
+  const events = ["first", "second"].map((name) => ({
+    kv: { value: value(name), create_revision: "12", mod_revision: "12" },
+  }));
+  await processor().processWatchMessage(JSON.stringify({ events }),
+    { resource, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true },
+    { push: (change) => { changes.push(change); return true; } }, () => {});
+  assert.deepEqual(changes.map((change) => [change.type, change.revision]),
+    [["ADDED", "12"], ["ADDED", "12"], ["BOOKMARK", "12"]]);
 });
 
 test("etcd watch requests a relist when a deletion cannot be reconstructed", async () => {

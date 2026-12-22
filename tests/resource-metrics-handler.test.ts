@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
 import { execFile, spawnSync } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -76,6 +79,43 @@ test("resource metrics aggregate node samples, cache requests and filter Pod con
   } finally {
     await store.close();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("resource metrics convert string response chunks into bytes", async () => {
+  const originalRequest = http.request;
+  const response = new EventEmitter() as import("node:http").IncomingMessage;
+  response.statusCode = 200;
+  const outgoing = Object.assign(new EventEmitter(), {
+    setTimeout: () => outgoing,
+    end: () => outgoing,
+    destroy: () => outgoing,
+  }) as unknown as import("node:http").ClientRequest;
+  http.request = ((
+    _options: unknown,
+    onResponse: (value: import("node:http").IncomingMessage) => void,
+  ) => {
+    queueMicrotask(() => {
+      onResponse(response);
+      response.emit("data", JSON.stringify({ node: { usage: "available" } }));
+      response.emit("end");
+    });
+    return outgoing;
+  }) as typeof http.request;
+  syncBuiltinESMExports();
+  const store = new MemoryObjectStore();
+  try {
+    const handler = new ResourceMetricsHandler({ store, registry: new ResourceRegistry(), nodeStreamScheme: "http",
+      nodeStreamPreferredAddressTypes: ["InternalIP"], sendJson: () => undefined });
+    const summary = await (handler as unknown as {
+      fetchNodeStatsSummary(node: KubernetesObject): Promise<Record<string, unknown>>;
+    }).fetchNodeStatsSummary({ apiVersion: "v1", kind: "Node", metadata: { name: "node" },
+      status: { addresses: [{ type: "InternalIP", address: "node.test" }] } });
+    assert.deepEqual(summary, { node: { usage: "available" } });
+  } finally {
+    http.request = originalRequest;
+    syncBuiltinESMExports();
+    await store.close();
   }
 });
 

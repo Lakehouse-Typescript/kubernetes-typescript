@@ -204,7 +204,7 @@ test("core proxies forward HTTP and upgrades with scoped credentials and validat
     assert.notEqual(record.headers["x-forwarded-for"], "forged");
     assert.equal(record.headers["x-forwarded-uri"], pod + "/hello%20world");
     const html = await send(pod + "/html");
-    assert.equal(html.headers.get("access-control-allow-origin"), "*");
+    assert.equal(html.headers.get("access-control-allow-origin"), null);
     assert.equal(await html.text(), '<a href="' + pod + '/rewriteme">test</a>');
     const redirect = await fetch(base + pod + "/redirect", { redirect: "manual", headers: { authorization: "Bearer admin-token" } });
     assert.equal(redirect.status, 302);

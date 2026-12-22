@@ -63,4 +63,6 @@ test("sandbox carries host namespaces, port protocols, groups and SELinux settin
   const host = runtime.buildSandboxConfig(pod, { ...spec, hostNetwork: true }, "uid", "ns", "web", 2);
   assert.deepEqual(host.port_mappings, []);
   assert.equal((host.linux.security_context.namespace_options as Value).network, "NODE");
+  const shared = runtime.buildSandboxConfig(pod, { shareProcessNamespace: true, containers: [{ name: "app" }] }, "uid", "ns", "web", 2);
+  assert.equal((shared.linux.security_context.namespace_options as Value).pid, "POD");
 });

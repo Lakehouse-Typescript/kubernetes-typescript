@@ -27,6 +27,11 @@ test("cron rejects malformed fields and embedded time zones", () => {
   }
 });
 
+test("cron steps extend single values and weekday ranges can cross Sunday", () => {
+  assert.deepEqual([...parseCronSchedule("5/10 * * * *").minute], [5, 15, 25, 35, 45, 55]);
+  assert.deepEqual([...parseCronSchedule("0 0 * * 6-1").dayOfWeek], [6, 0, 1]);
+});
+
 test("cron occurrences follow calendar days and the local time zone", () => {
   const weekdays = parseCronSchedule("30 9 * * MON-FRI");
   const friday = Date.parse("2024-03-29T08:30:00Z");
@@ -41,4 +46,16 @@ test("cron occurrences follow calendar days and the local time zone", () => {
   const second = Date.parse("2024-11-03T06:30:00Z");
   assert.equal(nextCronOccurrence(repeatedHour, first, "America/New_York"), second);
   assert.equal(previousCronOccurrence(repeatedHour, second - 1, "America/New_York"), first);
+});
+
+test("monthly cron schedules skip nonmatching months and dates", () => {
+  const firstOfFebruary = parseCronSchedule("0 0 1 2 *");
+  assert.equal(nextCronOccurrence(firstOfFebruary, Date.parse("2024-01-02T00:00:00Z"), "UTC"),
+    Date.parse("2024-02-01T00:00:00Z"));
+});
+
+test("cron occurrence search crosses a historically skipped local date", () => {
+  const schedule = parseCronSchedule("0 0 1 * *");
+  const previous = previousCronOccurrence(schedule, Date.parse("2011-12-30T10:30:00Z"), "Pacific/Apia");
+  assert.equal(previous, Date.parse("2011-12-01T10:00:00Z"));
 });

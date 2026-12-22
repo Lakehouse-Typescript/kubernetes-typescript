@@ -77,10 +77,30 @@ test("static memory allocation reuses init memory and restores NUMA assignments"
 
     const statePath = join(dir, "memory_manager_state");
     const envelope = JSON.parse(await fs.readFile(statePath, "utf8")) as { data: Record<string, unknown>; checksum: string };
+    const validData = structuredClone(envelope.data);
     envelope.data.capacity = "changed";
     envelope.checksum = checkpointDigest(envelope.data);
     await fs.writeFile(statePath, JSON.stringify(envelope));
     await assert.rejects(create(), /checkpoint or topology differs/);
+
+    const invalidAssignments: Array<[Record<string, unknown>, RegExp]> = [
+      [{ broken: {} }, /Invalid Memory Manager checkpoint assignment/],
+      [{ broken: { containers: { app: { nodes: [], resources: { memory: "1" } } }, charges: {} } }, /checkpoint affinity/],
+      [{ broken: { containers: { app: { nodes: [0], resources: { memory: "0" } } }, charges: {} } }, /checkpoint resource/],
+      [{ broken: { containers: { app: { nodes: [0], resources: { "hugepages-2Mi": "1" } } }, charges: {} } }, /Unknown Memory Manager checkpoint resource/],
+      [{ broken: { containers: {}, charges: { "2": { memory: "1" } } } }, /checkpoint node/],
+      [{ broken: { containers: { app: { nodes: [0], resources: { memory: "7340034" } } }, charges: { "0": { memory: "7340033" } } } }, /checkpoint exceeds node capacity/],
+      [{ broken: { containers: { app: { nodes: [0], resources: { memory: "1" } } }, charges: { "0": { memory: "2" } } } }, /checkpoint charge/],
+      [{
+        first: { containers: { app: { nodes: [0, 1], resources: { memory: "1" } } }, charges: {} },
+        second: { containers: { app: { nodes: [0], resources: { memory: "1" } } }, charges: {} },
+      }, /NUMA memory group conflicts/],
+    ];
+    for (const [entries, error] of invalidAssignments) {
+      const data = { ...validData, entries };
+      await fs.writeFile(statePath, JSON.stringify({ data, checksum: checkpointDigest(data) }));
+      await assert.rejects(create(), error);
+    }
     await assert.rejects(MemoryManager.create({ policy: "None" }, 0n, dir, {}, topology), /policy differs/);
     await fs.rm(statePath);
     assert.equal(await MemoryManager.create({ policy: "None" }, 0n, dir, {}, topology), undefined);
@@ -124,7 +144,8 @@ test("pod-level memory follows the configured topology scope", async () => {
   try {
     for (const scope of ["container", "pod"] as const) {
       const topology = Reflect.construct(TopologyManager, ["restricted", scope, [0, 1], new Map(), false, 8]) as TopologyManager;
-      const manager = Reflect.construct(MemoryManager, [capacities, join(dir, scope),
+      const statePath = join(dir, scope);
+      const manager = Reflect.construct(MemoryManager, [capacities, statePath,
         { policy: "Static", podLevelResourceManagers: true }, {}, topology]) as MemoryManager;
       const plan = manager.plan(workload);
       const competing = manager.plan(pod("other", [container("app", "1Mi")]));
@@ -137,8 +158,18 @@ test("pod-level memory follows the configured topology scope", async () => {
       assert.equal(manager.affinity("work", "shared"), scope === "pod" ? "0" : undefined);
       competing.allocateWithoutCpu();
       await assert.rejects(competing.commit(), /state changed during allocation/);
+      if (scope === "pod") {
+        const recovered = Reflect.construct(MemoryManager, [capacities, statePath,
+          { policy: "Static", podLevelResourceManagers: true }, {}, topology]) as MemoryManager;
+        (recovered as unknown as { restore(checkpoint: string): void }).restore(await fs.readFile(statePath, "utf8"));
+        const existing = recovered.plan(workload);
+        assert.ok(existing && !existing.needsAllocation);
+        assert.deepEqual(existing.hints(), [{ nodes: [0], preferred: true }]);
+      }
       await manager.removePod("work");
+      await manager.removePod("missing");
       assert.deepEqual(manager.podMemory("work"), []);
+      await manager.prune(new Set());
     }
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

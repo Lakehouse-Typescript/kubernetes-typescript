@@ -10,6 +10,7 @@ import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { RbacAuthorizer } from "../src/auth/rbac-authorizer.js";
 import type { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
+import { matchesTrustBundleSelector } from "../src/node/cluster-trust-bundle.js";
 import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { PodVolumeManager } from "../src/node/pod-volume-manager.js";
 import { withoutMemoryMounts } from "./helpers/volume-mounts.js";
@@ -17,6 +18,18 @@ import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 const certificate = rootCertificates[0]!;
+const nonCaCertificate = `-----BEGIN CERTIFICATE-----
+MIIBhTCCASqgAwIBAgIUdJbK7BOd136seQoTT9GNtZTfgK0wCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwObm9uLWNhLmV4YW1wbGUwHhcNMjYxMjIxMTYwMzEyWhcNMzYx
+MjE4MTYwMzEyWjAZMRcwFQYDVQQDDA5ub24tY2EuZXhhbXBsZTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABIQay+zfL8WjbbYOaDUl4LMu1G0FborsMUHdhnFhGSJE
+HchelOcajOfZNeGUHqcadpwqi/pprLdtIhjW+6dhd7SjUDBOMB0GA1UdDgQWBBQP
+iuXf8qwF0NasoUxLczqLg470QTAfBgNVHSMEGDAWgBQPiuXf8qwF0NasoUxLczqL
+g470QTAMBgNVHRMBAf8EAjAAMAoGCCqGSM49BAMCA0kAMEYCIQDV6nryxTCGr2yn
+S6mrMaZMgIEwmgNm4hvzG3AZurAYYQIhAKTb4oqi8C3OKeK8/ennJlkVQt+rYs+5
+8TXqcPWKlTKT
+-----END CERTIFICATE-----
+`;
 
 test("trust bundle API versions share storage and relocate legacy beta objects", async () => {
   const store = new MemoryObjectStore(), registry = new ResourceRegistry();
@@ -59,6 +72,36 @@ function bundle(name: string, signerName?: string, labels?: Record<string, strin
   };
 }
 
+test("trust bundle selectors match labels and supported expressions", () => {
+  const value: KubernetesObject = {
+    apiVersion: "certificates.k8s.io/v1", kind: "ClusterTrustBundle",
+    metadata: { name: "roots", labels: { team: "platform", visibility: "public" } },
+  };
+  assert.equal(matchesTrustBundleSelector(value, null), false);
+  assert.equal(matchesTrustBundleSelector(value, {}), true);
+  assert.equal(matchesTrustBundleSelector(value, { matchLabels: { team: "platform" } }), true);
+  assert.equal(matchesTrustBundleSelector(value, { matchLabels: { team: "security" } }), false);
+  assert.equal(matchesTrustBundleSelector(value, { matchLabels: "invalid" }), true);
+
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [
+    { key: "team", operator: "In", values: ["platform"] },
+    { key: "environment", operator: "NotIn", values: ["development"] },
+    { key: "visibility", operator: "Exists" },
+    { key: "owner", operator: "DoesNotExist" },
+  ] }), true);
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [{ key: "team", operator: "In", values: ["security"] }] }), false);
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [{ key: "team", operator: "In", values: "invalid" }] }), false);
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [{ key: "team", operator: "NotIn", values: ["platform"] }] }), false);
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [{ key: "owner", operator: "Exists" }] }), false);
+  assert.equal(matchesTrustBundleSelector(value, { matchExpressions: [{ key: "visibility", operator: "DoesNotExist" }] }), false);
+  assert.throws(() => matchesTrustBundleSelector(value, { matchExpressions: [null] }), /invalid trust bundle label selector/);
+  assert.throws(() => matchesTrustBundleSelector(value, { matchExpressions: [{ key: 1, operator: "Exists" }] }), /invalid trust bundle label selector/);
+  assert.throws(() => matchesTrustBundleSelector(value, { matchExpressions: [{ key: "team", operator: "Equals" }] }), /invalid trust bundle label selector operator/);
+  assert.equal(matchesTrustBundleSelector({ ...value, metadata: { name: "unlabeled" } }, {
+    matchExpressions: [{ key: "team", operator: "DoesNotExist" }],
+  }), true);
+});
+
 test("trust bundle validation checks signer prefixes and unique CA certificates", () => {
   validateClusterTrustBundle(bundle("roots"));
   validateClusterTrustBundle(bundle("example.com:signer:roots", "example.com/signer"));
@@ -72,6 +115,24 @@ test("trust bundle validation checks signer prefixes and unique CA certificates"
   } }), (error) => error instanceof ApiError && error.details.causes?.some((cause) =>
     cause.field === "spec.trustBundle" && cause.message === "certificate does not parse as X.509") === true);
   assert.equal(normalizeTrustBundles([certificate, certificate]), normalizeTrustBundles([certificate]));
+});
+
+test("trust bundle validation rejects malformed PEM and signer-name components", () => {
+  const invalidBundle = (trustBundle: string) => validateClusterTrustBundle({
+    ...bundle("roots"), spec: { trustBundle },
+  });
+  assert.throws(() => invalidBundle("-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n"), /only CERTIFICATE blocks/);
+  assert.throws(() => invalidBundle(certificate.replace("-----BEGIN CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n")), /PEM block headers are forbidden/);
+  assert.throws(() => invalidBundle("-----BEGIN CERTIFICATE-----\nYR==\n-----END CERTIFICATE-----\n"), /invalid PEM data/);
+
+  for (const signerName of ["invalid/signer", "/signer", "example.com/"]) {
+    assert.throws(() => validateClusterTrustBundle(bundle("roots", signerName)), ApiError);
+  }
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), metadata: {} } as KubernetesObject), ApiError);
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: null } as unknown as KubernetesObject), ApiError);
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: { trustBundle: null } }), ApiError);
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: { trustBundle: "x".repeat(1024 * 1024 + 1) } }), ApiError);
+  assert.throws(() => validateClusterTrustBundle({ ...bundle("roots"), spec: { trustBundle: nonCaCertificate } }), /certificate must be a CA/);
 });
 
 test("projected trust bundles select, deduplicate and refresh certificates", async () => {
@@ -91,6 +152,7 @@ test("projected trust bundles select, deduplicate and refresh certificates", asy
     spec: { volumes: [{ name: "trust", projected: { sources: [
       { clusterTrustBundle: { signerName: "example.com/signer", labelSelector: { matchLabels: { version: "live" } }, path: "roots.pem" } },
       { clusterTrustBundle: { name: "missing", optional: true, path: "empty.pem" } },
+      { clusterTrustBundle: { signerName: "example.com/signer", optional: true, path: "unselected.pem" } },
     ] } }] },
   };
   try {
@@ -98,11 +160,33 @@ test("projected trust bundles select, deduplicate and refresh certificates", asy
     const path = join(directory, "uid", "volumes", "trust");
     assert.equal(await readFile(join(path, "roots.pem"), "utf8"), normalizeTrustBundles([certificate]));
     assert.equal(await readFile(join(path, "empty.pem"), "utf8"), "");
+    assert.equal(await readFile(join(path, "unselected.pem"), "utf8"), "");
     bundles[0]!.spec = { signerName: "example.com/signer", trustBundle: rootCertificates[1]! };
     await manager.prepare(pod);
     assert.equal(await readFile(join(path, "roots.pem"), "utf8"), normalizeTrustBundles([certificate, rootCertificates[1]!]));
     bundles = [];
     await assert.rejects(manager.prepare(pod), /matched no bundles/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("projected trust bundle sources require one valid selector", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cluster-trust-selector-"));
+  const api = { get: async () => bundle("roots"), list: async () => ({ items: [] }) } as unknown as KubernetesApiClient;
+  const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));
+  const cases: Array<{ name: string; source: Record<string, unknown> }> = [
+    { name: "missing selector", source: { path: "roots.pem" } },
+    { name: "both selectors", source: { name: "roots", signerName: "example.com/signer", path: "roots.pem" } },
+    { name: "name and label selector", source: { name: "roots", labelSelector: { matchLabels: { version: "live" } }, path: "roots.pem" } },
+  ];
+  try {
+    for (const [index, entry] of cases.entries()) {
+      await assert.rejects(manager.prepare({ apiVersion: "v1", kind: "Pod", metadata: {
+        name: entry.name, namespace: "default", uid: `pod-${index}`,
+      }, spec: { volumes: [{ name: "trust", projected: { sources: [{ clusterTrustBundle: entry.source }] } }] } }),
+      /requires either name or signerName with an optional labelSelector/);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

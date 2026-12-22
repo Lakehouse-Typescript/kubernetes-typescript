@@ -210,3 +210,74 @@ test("container outcomes preserve termination messages, timestamps and stop sign
     assert.equal((await instance.readContainerOutcome("id", "web", "web:1", 2, {}, pod())).state, "waiting");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("container outcomes fill missing identity and runtime metadata safely", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-outcome-fallbacks-"));
+  const termination = join(directory, "termination");
+  let status: Record<string, unknown> = {};
+  const handlerFeatures = { stopSignals: false };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podDataDirectory: directory, podLogsDirectory: directory, handlerFeatures,
+    cri: { async containerStatus() { return { status }; }, async ensureCompatible() { return { runtime_name: "containerd" }; } },
+  }) as unknown as {
+    readContainerOutcome(id: string, name: string, image: string, attempt: number, spec: Record<string, unknown>, pod: KubernetesObject):
+      Promise<{ state: string; exitCode?: number; status: Record<string, unknown> }>;
+  };
+  try {
+    await writeFile(termination, "fallback termination message");
+    status = { state: "CONTAINER_EXITED", image_id: "sha256:image", started_at: "1700000000000000000",
+      mounts: [{ container_path: "/dev/termination-log", host_path: termination }] };
+    const exited = await instance.readContainerOutcome("id", "web", "web:1", 0,
+      { terminationMessagePath: "/dev/termination-log" }, { ...pod(), metadata: {} });
+    assert.equal(exited.state, "terminated");
+    assert.equal(exited.exitCode, 0);
+    assert.equal(exited.status.imageID, "sha256:image");
+    assert.equal(exited.status.stopSignal, undefined);
+    assert.deepEqual(exited.status.state, { terminated: {
+      exitCode: 0, reason: "Completed", message: "fallback termination message", containerID: "containerd://id",
+      image: "web:1", imageID: "sha256:image", startedAt: "2023-11-14T22:13:20.000Z",
+    } });
+
+    status = { state: "CONTAINER_EXITED", exit_code: 17 };
+    const failed = await instance.readContainerOutcome("id", "web", "web:1", 0,
+      { terminationMessagePath: "" }, pod());
+    assert.deepEqual(failed.status.state, { terminated: {
+      exitCode: 17, reason: "Error", message: "", containerID: "containerd://id", image: "web:1", imageID: "",
+    } });
+
+    handlerFeatures.stopSignals = true;
+    status = { state: "CONTAINER_RUNNING", image_id: "sha256:running", started_at: "1700000000000000000",
+      stop_signal: "SIGNAL_SIGTERM" };
+    const running = await instance.readContainerOutcome("id", "web", "web:1", 0, {}, pod());
+    assert.equal(running.state, "running");
+    assert.equal(running.status.ready, true);
+    assert.equal(running.status.stopSignal, "SIGTERM");
+    assert.deepEqual(running.status.state, { running: { startedAt: "2023-11-14T22:13:20.000Z" } });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("container outcomes omit out-of-range timestamps and use the CRI ID prefix fallback", async () => {
+  const status: Record<string, unknown> = {
+    state: "CONTAINER_RUNNING",
+    image_ref: "sha256:runtime-image",
+    started_at: "90071992547409910000000000",
+    finished_at: "-1",
+  };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    handlerFeatures: { stopSignals: false },
+    cri: {
+      async containerStatus() { return { status }; },
+      async ensureCompatible() { return { runtime_name: "" }; },
+    },
+  }) as unknown as {
+    readContainerOutcome(id: string, name: string, image: string, attempt: number, spec: Record<string, unknown>, pod: KubernetesObject):
+      Promise<{ state: string; status: Record<string, unknown> }>;
+  };
+
+  const outcome = await instance.readContainerOutcome("id", "web", "web:1", 0, {}, pod());
+
+  assert.equal(outcome.state, "running");
+  assert.equal(outcome.status.containerID, "cri://id");
+  assert.equal(outcome.status.imageID, "sha256:runtime-image");
+  assert.deepEqual(outcome.status.state, { running: {} });
+});

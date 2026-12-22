@@ -48,6 +48,18 @@ test("security context policies and Windows options follow the declared OS", () 
     assert.ok(podSecurityContextCauses({ securityContext: { windowsOptions: { runAsUserName } } }, "spec")
       .some((cause) => cause.field === "spec.securityContext.windowsOptions.runAsUserName"));
   }
+  const emptyAppArmor = podSecurityContextCauses({ securityContext: {
+    appArmorProfile: { type: "Localhost", localhostProfile: "" },
+  } }, "spec");
+  assert.equal(emptyAppArmor[0]?.field, "spec.securityContext.appArmorProfile.localhostProfile");
+  const oversizedAppArmor = podSecurityContextCauses({ securityContext: {
+    appArmorProfile: { type: "Localhost", localhostProfile: "a".repeat(4096) },
+  } }, "spec");
+  assert.equal(oversizedAppArmor[0]?.field, "spec.securityContext.appArmorProfile.localhostProfile");
+  const invalidDomain = podSecurityContextCauses({ securityContext: {
+    windowsOptions: { runAsUserName: "bad/domain\\user" },
+  } }, "spec");
+  assert.equal(invalidDomain[0]?.field, "spec.securityContext.windowsOptions.runAsUserName");
 });
 
 test("existing privileged capability combinations remain updatable", () => {

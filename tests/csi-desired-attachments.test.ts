@@ -102,6 +102,46 @@ test("CSI reports missing sources and waits for node registration before attachi
   } finally { await store.close(); }
 });
 
+test("CSI reconciliation skips unbound, malformed and non-attachable Pod volumes", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const resource = (plural: string, group = "") => registry.getByPlural(plural, group, "v1")!;
+  const pods = resource("pods"), claims = resource("persistentvolumeclaims"), volumes = resource("persistentvolumes");
+  const drivers = resource("csidrivers", "storage.k8s.io"), attachments = resource("volumeattachments", "storage.k8s.io");
+  const driver = "example.csi.test", noAttachDriver = "example.no-attach.test";
+  const manager = new CsiControllerManager(store, registry);
+  const internal = manager as unknown as { reconcile(signal: AbortSignal): Promise<void> };
+  const object = (apiVersion: string, kind: string, name: string, spec: Message, namespace?: string): KubernetesObject =>
+    ({ apiVersion, kind, metadata: { name, ...(namespace === undefined ? {} : { namespace }) }, spec });
+  try {
+    await store.create(volumes, object("v1", "PersistentVolume", "no-csi", {}));
+    await store.create(volumes, object("v1", "PersistentVolume", "empty-driver", { csi: { driver: "", volumeHandle: "handle" } }));
+    await store.create(volumes, object("v1", "PersistentVolume", "empty-handle", { csi: { driver, volumeHandle: "" } }));
+    await store.create(volumes, object("v1", "PersistentVolume", "no-attach", { csi: { driver: noAttachDriver, volumeHandle: "handle" } }));
+    await store.create(drivers, object("storage.k8s.io/v1", "CSIDriver", noAttachDriver, { attachRequired: false }));
+
+    for (const [claimName, volumeName] of [
+      ["no-volume", undefined], ["no-csi", "no-csi"], ["empty-driver", "empty-driver"],
+      ["empty-handle", "empty-handle"], ["no-attach", "no-attach"],
+    ] as const) {
+      await store.create(claims, object("v1", "PersistentVolumeClaim", claimName,
+        volumeName === undefined ? {} : { volumeName }, "ns"));
+    }
+    await store.create(claims, object("v1", "PersistentVolumeClaim", "pod-ephemeral",
+      { volumeName: "no-csi" }, "ns"));
+    await store.create(pods, object("v1", "Pod", "scheduled", { nodeName: "node", volumes: [
+      ...["no-volume", "no-csi", "empty-driver", "empty-handle", "no-attach", "missing"].map((claimName) => ({
+        name: claimName, persistentVolumeClaim: { claimName },
+      })),
+      { name: "ephemeral", ephemeral: { volumeClaimTemplate: {} } },
+      { ephemeral: { volumeClaimTemplate: {} } },
+      { name: "inline-missing", csi: {} },
+    ] }, "ns"));
+    await store.create(pods, object("v1", "Pod", "unscheduled", { volumes: [{ name: "disk", csi: {} }] }, "ns"));
+    await internal.reconcile(new AbortController().signal);
+    assert.deepEqual((await store.list(attachments)).items, []);
+  } finally { await store.close(); }
+});
+
 async function syncWithAbort(manager: { reconcile(signal: AbortSignal): Promise<void> }) {
   await manager.reconcile(AbortSignal.abort());
 }

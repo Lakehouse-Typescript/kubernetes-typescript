@@ -14,6 +14,29 @@ test("semantic version parsing matches the Kubernetes normalization rules", () =
   }
 });
 
+test("Kubernetes semver compares mixed and uneven prerelease identifiers", () => {
+  assert.equal(KubernetesSemver.parse("1.2-alpha", true), undefined);
+  assert.ok(KubernetesSemver.parse("1.2", true));
+  const numeric = KubernetesSemver.parse("1.2.3-1");
+  const text = KubernetesSemver.parse("1.2.3-alpha");
+  const laterText = KubernetesSemver.parse("1.2.3-beta");
+  const shorter = KubernetesSemver.parse("1.2.3-alpha");
+  const longer = KubernetesSemver.parse("1.2.3-alpha.1");
+  const stable = KubernetesSemver.parse("1.2.3");
+  assert.ok(numeric && text && shorter && longer);
+  assert.ok(laterText);
+  assert.ok(stable);
+  assert.equal(numeric.compare(text), -1n);
+  assert.equal(text.compare(numeric), 1n);
+  assert.equal(laterText.compare(text), 1n);
+  assert.equal(numeric.compare(numeric), 0n);
+  assert.equal(stable.compare(text), 1n);
+  assert.equal(text.compare(stable), -1n);
+  assert.equal(shorter.compare(longer), -1n);
+  assert.equal(longer.compare(shorter), 1n);
+  assert.equal(shorter.compare(shorter), 0n);
+});
+
 test("semantic version CEL handles prereleases, build metadata and normalization", async () => {
   const expressions = [
     'semver("1.2.3").major() == 1 && semver("1.2.3").minor() == 2 && semver("1.2.3").patch() == 3',

@@ -53,6 +53,7 @@ async function readJson(request: IncomingMessage): Promise<JsonObject> {
 export class FakeEtcdGateway {
   private readonly server: Server;
   private readonly values = new Map<string, StoredValue>();
+  private readonly versions = new Map<string, Array<{ revision: bigint; value?: StoredValue }>>();
   private readonly watchers = new Set<Watcher>();
   private readonly plannedResponses: PlannedResponse[] = [];
   private readonly authorizations: string[] = [];
@@ -72,6 +73,10 @@ export class FakeEtcdGateway {
 
   get watchCount(): number {
     return this.watchCountValue;
+  }
+
+  get activeWatchCount(): number {
+    return this.watchers.size;
   }
 
   async listen(): Promise<string> {
@@ -111,12 +116,14 @@ export class FakeEtcdGateway {
   seed(key: string, value: string | undefined, revision = "1"): void {
     const parsedRevision = BigInt(revision);
     if (parsedRevision > this.revision) this.revision = parsedRevision;
-    this.values.set(key, {
+    const stored: StoredValue = {
       key,
       ...(value === undefined ? {} : { value }),
       create_revision: revision,
       mod_revision: revision,
-    });
+    };
+    this.values.set(key, stored);
+    this.recordVersion(key, parsedRevision, stored);
   }
 
   value(key: string): StoredValue | undefined {
@@ -148,6 +155,20 @@ export class FakeEtcdGateway {
     for (const watcher of this.watchers) {
       watcher.response.write(JSON.stringify({ result: { canceled: true, compact_revision: revision } }) + "\n");
     }
+  }
+
+  sendWatchMessage(message: JsonObject): void {
+    this.sendWatchMessages([message]);
+  }
+
+  sendWatchMessages(messages: JsonObject[]): void {
+    const line = messages.map((message) => JSON.stringify(message)).join("\n") + "\n";
+    for (const watcher of this.watchers) watcher.response.write(line);
+  }
+
+  sendWatchText(text: string): void {
+    const line = text.endsWith("\n") ? text : text + "\n";
+    for (const watcher of this.watchers) watcher.response.write(line);
   }
 
   private readonly requestCounts = new Map<string, number>();
@@ -190,7 +211,11 @@ export class FakeEtcdGateway {
     }
     const key = decode(body.key);
     const end = typeof body.range_end === "string" ? decode(body.range_end) : undefined;
-    const matches = [...this.values.values()].filter((entry) => end === undefined
+    const values = requestedRevision === undefined ? [...this.values.values()] : [...this.versions.values()].flatMap((versions) => {
+      const version = versions.findLast((entry) => entry.revision <= BigInt(requestedRevision));
+      return version?.value === undefined ? [] : [version.value];
+    });
+    const matches = values.filter((entry) => end === undefined
       ? entry.key === key
       : entry.key >= key && (end === "\u0000" || entry.key < end));
     matches.sort((left, right) => compareKeys(left.key, right.key));
@@ -251,6 +276,7 @@ export class FakeEtcdGateway {
           ...(put.lease === undefined ? {} : { lease: String(put.lease) }),
         };
         this.values.set(key, stored);
+        this.recordVersion(key, this.revision, stored);
         this.publish(key, stored, previous, this.revision);
         continue;
       }
@@ -260,6 +286,7 @@ export class FakeEtcdGateway {
         const previous = this.values.get(key);
         if (previous !== undefined) {
           this.values.delete(key);
+          this.recordVersion(key, this.revision);
           this.publish(key, undefined, previous, this.revision);
         }
       }
@@ -290,6 +317,12 @@ export class FakeEtcdGateway {
       if (revision < watcher.startRevision || key < watcher.key || key >= watcher.rangeEnd) continue;
       watcher.response.write(JSON.stringify({ result: { header: { revision: revision.toString() }, events: [event] } }) + "\n");
     }
+  }
+
+  private recordVersion(key: string, revision: bigint, value?: StoredValue): void {
+    const versions = this.versions.get(key) ?? [];
+    versions.push({ revision, value });
+    this.versions.set(key, versions);
   }
 
   private toKeyValue(value: StoredValue): JsonObject {

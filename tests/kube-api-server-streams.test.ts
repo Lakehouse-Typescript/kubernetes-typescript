@@ -140,6 +140,37 @@ test("API streaming upgrades return shutdown and malformed-URL errors cleanly", 
   assert.match(malformed, /request URL is invalid/);
 });
 
+test("API streaming upgrades complete audit events when authentication fails", async () => {
+  const events: string[] = [];
+  const session = {
+    setUser(user: unknown) { events.push(user === undefined ? "anonymous" : "user"); },
+    record(stage: string) { events.push(stage); },
+  };
+  const api = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    rejectingNewRequests: false,
+    activeRequests: 0,
+    activeUpgradeSockets: new Set<Duplex>(),
+    auditLogger: { enabled: true, start() { events.push("start"); return session; } },
+    async auditRequestContext() { return {}; },
+    authenticator: { async authenticate() { throw new Error("authentication unavailable"); } },
+    notifyRequestDrainWaiters() {},
+  }) as unknown as {
+    handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
+    activeRequests: number;
+  };
+  const socket = new PassThrough();
+  const chunks: Buffer[] = [];
+  socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const ended = new Promise<void>((resolve) => socket.once("end", resolve));
+
+  await api.handleUpgrade({ url: "/api/v1/pods", headers: {} } as IncomingMessage, socket, Buffer.alloc(0));
+  await ended;
+
+  assert.match(Buffer.concat(chunks).toString("utf8"), /^HTTP\/1\.1 503 Service Unavailable/m);
+  assert.deepEqual(events, ["start", "anonymous", "RequestReceived", "ResponseStarted", "ResponseComplete"]);
+  assert.equal(api.activeRequests, 0);
+});
+
 test("API streaming boundary returns InternalError when upgrade handling fails unexpectedly", async () => {
   const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   const internal = api as unknown as {
@@ -351,4 +382,48 @@ test("Pod connect admission rejects invalid routes, methods, and dry-run request
   }, user), /proxy subresource not found/);
   await assert.rejects(server.openPodLogStream(new URL("http://kubernetes.default"), {}, new PassThrough()),
     /Pod logs require a namespaced Pod path/);
+});
+
+test("stream admission reinvokes policies after webhook changes and validates proxy options", async () => {
+  const reinvocations: boolean[] = [];
+  let mutateWebhookResult = (object: KubernetesObject) => ({ ...object, command: ["echo"] });
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    async runMutatingAdmissionPolicies(...args: unknown[]) {
+      const reinvocable = args[9] as Set<string>;
+      const reinvocation = args[10] === true;
+      reinvocations.push(reinvocation);
+      if (!reinvocation) reinvocable.add("rewrite-stream-options");
+      return args[4] as KubernetesObject;
+    },
+    async runAdmissionWebhooks(configuration: string, _resource: unknown, _route: unknown, _operation: unknown,
+      object: KubernetesObject | undefined) {
+      if (configuration === "mutatingwebhookconfigurations" && object !== undefined) return mutateWebhookResult(object);
+      return object;
+    },
+    async runValidatingAdmissionPolicies() {},
+  }) as unknown as {
+    admitPodConnect(request: { method?: string }, url: URL, route: unknown, user: unknown): Promise<URL>;
+    admitProxyConnect(request: { method?: string }, route: unknown, user: unknown): Promise<{
+      proxyPath?: string[];
+    }>;
+  };
+  const user = { username: "admin", groups: ["system:masters"], extra: {} };
+  const podRoute = { resource: { group: "", plural: "pods", kind: "Pod" }, namespace: "default", name: "web", subresource: "exec" };
+  const proxyRoute = { resource: { group: "", plural: "pods", kind: "Pod" }, subresource: "proxy", proxyPath: ["before"] };
+
+  const podUrl = await server.admitPodConnect({ method: "GET" },
+    new URL("http://kubernetes.default/api/v1/namespaces/default/pods/web/exec?command=sh"), podRoute, user);
+  assert.deepEqual(reinvocations, [false, true]);
+  assert.equal(podUrl.searchParams.get("command"), "echo");
+
+  reinvocations.length = 0;
+  mutateWebhookResult = (object) => ({ ...object, path: "after/rewrite" });
+  const admittedProxy = await server.admitProxyConnect({ method: "GET" }, proxyRoute, user);
+  assert.deepEqual(admittedProxy.proxyPath, ["after", "rewrite"]);
+  assert.deepEqual(reinvocations, [false, true]);
+
+  reinvocations.length = 0;
+  mutateWebhookResult = (object) => ({ ...object, kind: "InvalidProxyOptions" });
+  await assert.rejects(server.admitProxyConnect({ method: "GET" }, proxyRoute, user), /admission returned invalid proxy options/);
+  assert.deepEqual(reinvocations, [false, true]);
 });

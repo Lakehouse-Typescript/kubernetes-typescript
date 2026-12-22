@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
+import { validateContainerHandlers } from "../src/api/container-handlers.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
+import type { StatusCause } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
 const pods = registry.getByPlural("pods")!;
@@ -48,6 +50,54 @@ test("Probe handlers validate unions, ports, headers and timing", () => {
     [{ livenessProbe: { exec: { command: ["true"] }, terminationGracePeriodSeconds: 0 } }, ".livenessProbe.terminationGracePeriodSeconds"],
   ];
   for (const [container, field] of cases) assert.throws(() => normalize(container), invalid(base + field), field);
+});
+
+test("handler validation covers malformed probe and lifecycle action records", () => {
+  assert.throws(() => normalize({ livenessProbe: "invalid" }), invalid("spec.containers[0].livenessProbe"));
+  assert.throws(() => normalize({ readinessProbe: { tcpSocket: "invalid" } }),
+    invalid("spec.containers[0].readinessProbe.tcpSocket"));
+  assert.throws(() => normalize({ readinessProbe: { httpGet: { path: "", port: 0 } } }),
+    invalid("spec.containers[0].readinessProbe.httpGet.port"));
+  assert.throws(() => normalize({ lifecycle: "invalid" }), invalid("spec.containers[0].lifecycle"));
+  assert.doesNotThrow(() => normalize({ readinessProbe: {
+    httpGet: { path: "/ready", port: 8080, scheme: "HTTP" },
+  } }));
+
+  const withGrace = (seconds: unknown) => normalizeObject({ metadata: { name: "sleep" }, spec: {
+    terminationGracePeriodSeconds: 10,
+    containers: [{ name: "app", image: "app", lifecycle: { preStop: { sleep: { seconds } } } }],
+  } }, pods, "ns");
+  assert.doesNotThrow(() => withGrace(10));
+  assert.throws(() => withGrace(11), invalid("spec.containers[0].lifecycle.preStop.sleep"));
+});
+
+test("container handler validation accepts valid records and skips malformed containers", () => {
+  const causes: StatusCause[] = [];
+  validateContainerHandlers({ terminationGracePeriodSeconds: 10,
+    containers: [null,
+      { livenessProbe: "invalid", lifecycle: "invalid" },
+      { readinessProbe: { tcpSocket: "invalid" }, lifecycle: { postStart: "invalid" } },
+      { readinessProbe: { httpGet: { path: "/ready", port: 8080, scheme: "HTTP" } },
+        lifecycle: { preStop: { sleep: { seconds: 10 } } } },
+      { readinessProbe: { httpGet: { path: "", port: 0 } } },
+      { lifecycle: { preStop: { sleep: {} } } },
+      { lifecycle: { preStop: { sleep: { seconds: 11 } } } },
+      { readinessProbe: { grpc: { port: 50051, mode: "Plaintext" } } },
+      { readinessProbe: { grpc: { port: 0, mode: "Other" } } },
+    ],
+    initContainers: [null],
+  }, "spec", causes);
+  const fields = new Set(causes.map((cause) => cause.field));
+  for (const field of [
+    "spec.containers[1].livenessProbe", "spec.containers[1].lifecycle",
+    "spec.containers[2].readinessProbe.tcpSocket", "spec.containers[2].lifecycle.postStart",
+    "spec.containers[4].readinessProbe.httpGet.path", "spec.containers[4].readinessProbe.httpGet.port",
+    "spec.containers[6].lifecycle.preStop.sleep", "spec.containers[8].readinessProbe.grpc.port",
+    "spec.containers[8].readinessProbe.grpc.mode",
+  ]) assert.ok(fields.has(field), field);
+  assert.equal(fields.has("spec.containers[3].readinessProbe.httpGet.path"), false);
+  assert.equal(fields.has("spec.containers[3].lifecycle.preStop.sleep"), false);
+  assert.equal(fields.has("spec.containers[5].lifecycle.preStop.sleep"), false);
 });
 
 test("Lifecycle hooks and non-sidecar init containers follow Pod validation", () => {

@@ -70,3 +70,24 @@ test("resize preemption respects extender decisions", async () => {
     assert.deepEqual(victims, [["small"]]);
   } finally { await store.close(); }
 });
+
+test("scheduler reconciliation includes deferred resize Pods on their assigned node", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!;
+  const preempted: string[][] = [];
+  const scheduler = new DefaultScheduler(store, registry, { resizePreemption: true,
+    async onPreemptResize(_pod, nodeName, victims) { assert.equal(nodeName, "node"); preempted.push(victims.map((v) => String(v.metadata.name))); },
+  });
+  const incoming = pod("large", 100, "3");
+  incoming.status = { phase: "Running", conditions: [{ type: "PodResizePending", status: "True", reason: "Deferred" }],
+    containerStatuses: [{ name: "app", allocatedResources: { cpu: "1" }, resources: { requests: { cpu: "1" } } }] };
+  const reconcile = () => (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
+  try {
+    await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "node" },
+      status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" } } });
+    await store.create(pods, pod("small", 10, "2"));
+    await store.create(pods, incoming);
+    await reconcile();
+    assert.deepEqual(preempted, [["small"]]);
+  } finally { await store.close(); }
+});

@@ -3,8 +3,24 @@ import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
-import type { StoreChange } from "../src/storage/object-store.js";
+import type { ObjectStore, StoreChange, StoreWatchEvent, WatchSubscription } from "../src/storage/object-store.js";
 import { runWatchLoop } from "../src/storage/watch-loop.js";
+
+function change(name: string, revision: string): StoreChange {
+  return {
+    type: "ADDED",
+    revision,
+    object: { apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace: "default" } },
+  };
+}
+
+function watchStore(subscription: WatchSubscription): ObjectStore {
+  return { watch: async () => subscription } as unknown as ObjectStore;
+}
+
+function subscription(initial: StoreChange[], events: AsyncIterable<StoreWatchEvent>, close: () => void): WatchSubscription {
+  return { initial, resourceVersion: "0", events, close };
+}
 
 test("shared watch loop observes changes and closes when aborted", async () => {
   const store = new MemoryObjectStore();
@@ -121,4 +137,55 @@ test("shared watch loop survives a failing error callback", async (context) => {
   assert.equal(logged.length, 1);
   assert.equal(logged[0]?.[0], "watch loop error handler failed");
   assert.match(String(logged[0]?.[1]), /error reporter failed/);
+});
+
+test("shared watch loop stops initial delivery when cancellation arrives between changes", async () => {
+  const resource = new ResourceRegistry().getByPlural("configmaps");
+  assert.ok(resource);
+  const controller = new AbortController();
+  const first = change("first", "1");
+  const second = change("second", "2");
+  const initial = [first, second];
+  Object.defineProperty(initial, Symbol.iterator, {
+    value: function* () {
+      yield first;
+      controller.abort();
+      yield second;
+    },
+  });
+  let delivered = 0;
+  let closed = false;
+  const events: AsyncIterable<StoreWatchEvent> = { async *[Symbol.asyncIterator]() {} };
+
+  await runWatchLoop(watchStore(subscription(initial, events, () => { closed = true; })), { resource }, controller.signal, {
+    onChange: () => { delivered += 1; },
+    onError: (error) => { throw error; },
+  });
+
+  assert.equal(delivered, 1);
+  assert.equal(closed, true);
+});
+
+test("shared watch loop skips bookmarks and stops event delivery after cancellation", async () => {
+  const resource = new ResourceRegistry().getByPlural("configmaps");
+  assert.ok(resource);
+  const controller = new AbortController();
+  const first = change("first", "1");
+  const second = change("second", "2");
+  async function* events(): AsyncGenerator<StoreWatchEvent> {
+    yield { type: "BOOKMARK", revision: "1" };
+    yield first;
+    controller.abort();
+    yield second;
+  }
+  let delivered = 0;
+  let closed = false;
+
+  await runWatchLoop(watchStore(subscription([], events(), () => { closed = true; })), { resource }, controller.signal, {
+    onChange: () => { delivered += 1; },
+    onError: (error) => { throw error; },
+  });
+
+  assert.equal(delivered, 1);
+  assert.equal(closed, true);
 });

@@ -25,6 +25,25 @@ test("host port reservations include sidecars and respect protocol and address",
   assert.equal(hostPortsForPod(hostNetwork)[0]?.port, 80);
 });
 
+test("host port discovery skips malformed containers and invalid port ranges", () => {
+  assert.deepEqual(hostPortsForPod({ apiVersion: "v1", kind: "Pod", metadata: { name: "missing-spec" } }), []);
+  assert.deepEqual(hostPortsForPod({ apiVersion: "v1", kind: "Pod", metadata: { name: "missing-containers" },
+    spec: { containers: "invalid" } }), []);
+  const result = hostPortsForPod({ apiVersion: "v1", kind: "Pod", metadata: { name: "malformed" }, spec: {
+    hostNetwork: false,
+    initContainers: [null, { restartPolicy: "Never", ports: [{ hostPort: 9000 }] },
+      { restartPolicy: "Always", ports: "invalid" }],
+    containers: [null, { ports: "invalid" }, { ports: [null,
+      { hostPort: "1234", containerPort: "80" },
+      { hostPort: 1.5 },
+      { hostPort: 70_000 },
+      { containerPort: 80 },
+      { hostPort: 1234, protocol: "", hostIP: 2 },
+    ] }],
+  } });
+  assert.deepEqual(result, [{ hostIP: "", protocol: "TCP", port: 1234 }]);
+});
+
 test("node admission rejects a conflicting directly assigned Pod once", async () => {
   const activePods = new Map<string, KubernetesObject>();
   const pendingPods = new Map<string, unknown>();

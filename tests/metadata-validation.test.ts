@@ -51,9 +51,49 @@ test("managed field sets recognize resets and validate field managers", () => {
   ]);
 });
 
+test("managed fields accept reset values and reject malformed field-set keys", () => {
+  assert.equal(isManagedFieldsReset([{ fieldsV1: null, time: null, manager: "" }]), true);
+  assert.equal(isManagedFieldsReset([{ fieldsV1: {}, manager: "editor" }]), false);
+  const entry = { manager: "editor", operation: "Apply", apiVersion: "v1", fieldsType: "FieldsV1" };
+  assert.equal(canDecodeManagedFields([{ ...entry, fieldsV1: { "x:unknown": 1 } }]), true);
+  assert.equal(canDecodeManagedFields([{ ...entry, operation: "Update" }]), true);
+  assert.equal(canDecodeManagedFields([null]), false);
+  for (const fieldsV1 of [{ x: {} }, { "i:not-an-index": {} }, { "k:{bad-json": {} }, { "v:not-json": {} }]) {
+    assert.equal(canDecodeManagedFields([{ ...entry, fieldsV1 }]), false, JSON.stringify(fieldsV1));
+  }
+
+  const malformed = object({ name: "config", namespace: "", ownerReferences: [null, {}], managedFields: [null, {}] });
+  const fields = metadataCauses(malformed, true).map((cause) => cause.field);
+  for (const field of [
+    "metadata.namespace", "metadata.ownerReferences[0]", "metadata.ownerReferences[1].apiVersion",
+    "metadata.managedFields[0]", "metadata.managedFields[1].operation",
+  ]) assert.ok(fields.includes(field), field);
+
+  const reset = object({ name: "config", namespace: "default", managedFields: [] });
+  assert.deepEqual(metadataCauses(reset, true), []);
+  assert.ok(metadataCauses(object({ name: "config" }), true).some((cause) => cause.field === "metadata.namespace"));
+  const previousWithoutFinalizers = object({ name: "config", namespace: "default", deletionTimestamp: "2026-01-01T00:00:00Z" });
+  assert.deepEqual(metadataCauses(object({ name: "config", namespace: "default", generation: 0 }), true,
+    previousWithoutFinalizers), []);
+});
+
 test("annotation size limits count UTF-8 bytes", () => {
   const value = object({ name: "config", namespace: "default", annotations: { "example.com/note": "é".repeat(131_072) } });
   assert.ok(metadataCauses(value, true).some((cause) => cause.field === "metadata.annotations" && cause.reason === "FieldValueTooLong"));
   value.metadata.annotations = { "example.com/note": "é".repeat(100) };
   assert.deepEqual(metadataCauses(value, true), []);
+});
+
+test("metadata rejects malformed reference collections", () => {
+  const malformed = object({
+    name: "config",
+    namespace: "default",
+    ownerReferences: "invalid" as unknown as KubernetesObject["metadata"]["ownerReferences"],
+    managedFields: "invalid" as unknown as KubernetesObject["metadata"]["managedFields"],
+    finalizers: "invalid" as unknown as KubernetesObject["metadata"]["finalizers"],
+  });
+  const fields = metadataCauses(malformed, true).map((cause) => cause.field);
+  for (const field of ["metadata.ownerReferences", "metadata.managedFields", "metadata.finalizers"]) {
+    assert.ok(fields.includes(field), field);
+  }
 });

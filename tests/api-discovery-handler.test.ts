@@ -19,7 +19,7 @@ class ResponseCapture {
   json(): Record<string, unknown> { return this.body as Record<string, unknown>; }
 }
 
-function fixture() {
+function fixture(serviceAccountTokens: Options["serviceAccountTokens"] = undefined) {
   const registry = new ResourceRegistry();
   let shuttingDown = false, storageReady = true, revision = 0;
   let document = { swagger: "2.0", info: { title: "test", version: "v1" }, paths: {} };
@@ -55,7 +55,7 @@ function fixture() {
       discovery: (extra: string[], paths: Record<string, unknown>) => ({ body: JSON.stringify({ extra, paths }), hash: "index" }),
       document: (path: string) => path === "api/v1" ? { body: '{"local":true}', hash: "local" } : undefined,
     },
-    serviceAccountTokens: undefined,
+    serviceAccountTokens,
     metrics: { render: (active: number) => "requests " + active + "\n" },
     isShuttingDown: () => shuttingDown, activeRequests: () => 2,
     sendJson: (response: ServerResponse, status: number, value: unknown, headers?: Record<string, string>) => {
@@ -81,6 +81,8 @@ function fixture() {
 
 test("health and metrics reflect shutdown, storage and read methods", async () => {
   const f = fixture();
+  assert.equal((await f.request("/version")).response.statusCode, 200);
+  assert.equal((await f.request("/version", "HEAD")).response.statusCode, 200);
   for (const path of ["/healthz", "/livez", "/readyz"]) {
     const { response } = await f.request(path);
     assert.equal(response.statusCode, 200);
@@ -94,7 +96,27 @@ test("health and metrics reflect shutdown, storage and read methods", async () =
   f.shutdown();
   await assert.rejects(f.request("/readyz"), (error: unknown) => error instanceof ApiError && /terminating/.test(error.message));
   assert.equal((await f.request("/livez")).response.statusCode, 200);
+  await assert.rejects(f.request("/healthz/extra"), (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
   assert.equal((await f.request("/unhandled")).handled, false);
+});
+
+test("OpenID discovery serves enabled documents and enforces read methods", async () => {
+  const serviceAccountTokens = {
+    openIdDiscoveryEnabled: true,
+    openIdConfiguration: () => ({ issuer: "https://issuer.example.test" }),
+    jsonWebKeySet: () => ({ keys: [{ kid: "current" }] }),
+  } as NonNullable<Options["serviceAccountTokens"]>;
+  const f = fixture(serviceAccountTokens);
+  const discovery = (await f.request("/.well-known/openid-configuration")).response;
+  assert.equal(discovery.statusCode, 200);
+  assert.equal(discovery.json().issuer, "https://issuer.example.test");
+  assert.equal(discovery.headers["cache-control"], "public, max-age=3600");
+  const keys = (await f.request("/openid/v1/jwks")).response;
+  assert.deepEqual((keys.json().keys as Array<{ kid: string }>).map(({ kid }) => kid), ["current"]);
+  await assert.rejects(f.request("/.well-known/openid-configuration", "POST"),
+    (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
+  await assert.rejects(f.request("/openid/v1/jwks", "POST"),
+    (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
 });
 
 test("discovery negotiates legacy and aggregated forms across local and remote versions", async () => {
@@ -121,6 +143,26 @@ test("discovery negotiates legacy and aggregated forms across local and remote v
   for (const path of ["/api/v2", "/apis/missing.example", "/apis/remote.example/v99"]) {
     await assert.rejects(f.request(path), (error: unknown) => error instanceof ApiError && error.reason === "NotFound");
   }
+});
+
+test("built-in discovery exposes short names and all categories", async () => {
+  const f = fixture();
+  type Entry = { name: string; shortNames: string[]; categories: string[] };
+  const entries = (await f.request("/apis/apps/v1")).response.json().resources as Entry[];
+  assert.deepEqual(entries.find((entry) => entry.name === "deployments")?.shortNames, ["deploy"]);
+  assert.deepEqual(entries.find((entry) => entry.name === "deployments")?.categories, ["all"]);
+  assert.deepEqual(entries.find((entry) => entry.name === "daemonsets")?.shortNames, ["ds"]);
+  const batch = (await f.request("/apis/batch/v1")).response.json().resources as Entry[];
+  assert.deepEqual(batch.find((entry) => entry.name === "cronjobs")?.shortNames, ["cj"]);
+  assert.deepEqual(batch.find((entry) => entry.name === "jobs")?.categories, ["all"]);
+  const core = (await f.request("/api/v1")).response.json().resources as Entry[];
+  assert.deepEqual(core.find((entry) => entry.name === "pods")?.categories, ["all"]);
+  assert.deepEqual(core.find((entry) => entry.name === "secrets")?.shortNames, []);
+  const aggregated = (await f.request("/apis", "GET", { accept: aggregatedDiscoveryMediaType })).response.json();
+  const groups = aggregated.items as Array<{ metadata: { name: string }; versions: Array<{ resources: Array<{ resource: string; shortNames: string[]; categories: string[] }> }> }>;
+  const deployment = groups.find((group) => group.metadata.name === "apps")?.versions[0]?.resources.find((resource) => resource.resource === "deployments");
+  assert.deepEqual(deployment?.shortNames, ["deploy"]);
+  assert.deepEqual(deployment?.categories, ["all"]);
 });
 
 test("OpenAPI negotiates encodings, cache validation, hashes and remote routes", async () => {

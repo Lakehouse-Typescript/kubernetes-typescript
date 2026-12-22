@@ -10,6 +10,7 @@ import type { KubernetesObject } from "../src/api/types.js";
 import { bootstrapSystemRbac } from "../src/auth/system-rbac-bootstrap.js";
 import { RbacAuthorizer } from "../src/auth/rbac-authorizer.js";
 import { NodeAuthorization, nodeIdentity } from "../src/auth/node-authorization.js";
+import { kubeletClientSigner } from "../src/cluster/certificate-signing.js";
 import type { AuthorizationAttributes } from "../src/auth/rbac-authorizer.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
@@ -291,7 +292,8 @@ test("bootstrap replaces only the old default network bindings", async () => {
     await store.create(bindings, {
       apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRoleBinding",
       metadata: { name, labels: { "kubernetes.io/bootstrapping": "rbac-defaults" },
-        annotations: { "rbac.authorization.kubernetes.io/autoupdate": "true" } },
+        annotations: { "rbac.authorization.kubernetes.io/autoupdate": "true" },
+        ...(name === "system:dns" ? { finalizers: ["protect"] } : {}) },
       roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name },
       subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: "system:nodes" },
         ...(name === "system:dns" ? [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: "custom" }] : [])],
@@ -303,6 +305,220 @@ test("bootstrap replaces only the old default network bindings", async () => {
   await bootstrapSystemRbac(store, registry);
   assert.ok(await store.get(bindings, undefined, "system:dns"));
   assert.equal(await store.get(bindings, undefined, "system:node-network-policy"), undefined);
+});
+
+test("RBAC bootstrap repairs partial defaults and tolerates concurrent writes", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const roles = registry.getByPlural("clusterroles", "rbac.authorization.k8s.io")!;
+  const bindings = registry.getByPlural("clusterrolebindings", "rbac.authorization.k8s.io")!;
+  const apiVersion = "rbac.authorization.k8s.io/v1";
+  try {
+    await store.create(roles, { apiVersion, kind: "ClusterRole", metadata: { name: "admin" }, rules: [],
+      aggregationRule: "malformed" } as unknown as KubernetesObject);
+    await store.create(roles, { apiVersion, kind: "ClusterRole", metadata: { name: "view", annotations: {
+      "rbac.authorization.kubernetes.io/autoupdate": "false",
+    } }, rules: "malformed" } as unknown as KubernetesObject);
+    await store.create(roles, { apiVersion, kind: "ClusterRole", metadata: { name: "edit" }, rules: [
+      { apiGroups: [""], resources: ["pods"], verbs: ["get"] },
+    ] });
+    await store.create(bindings, { apiVersion, kind: "ClusterRoleBinding", metadata: { name: "system:node-runtimeclass" },
+      roleRef: "malformed", subjects: [] } as unknown as KubernetesObject);
+    await store.create(bindings, { apiVersion, kind: "ClusterRoleBinding", metadata: { name: "system:node-cluster-trust-bundle" },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "system:node-cluster-trust-bundle" }, subjects: [null] });
+    await store.create(bindings, { apiVersion, kind: "ClusterRoleBinding", metadata: { name: "system:discovery" },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "system:discovery" },
+      subjects: "malformed" } as unknown as KubernetesObject);
+    for (const name of ["system:dns", "system:node-network-policy"]) {
+      await store.create(bindings, { apiVersion, kind: "ClusterRoleBinding", metadata: { name,
+        labels: { "kubernetes.io/bootstrapping": "rbac-defaults" },
+        annotations: { "rbac.authorization.kubernetes.io/autoupdate": "true" } },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name },
+      subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: "system:nodes" }] });
+    }
+
+    let racedPrime = false, racedPublicInfo = false, racedCreate = false;
+    const create = store.create.bind(store);
+    store.create = async (resource, object) => {
+      const created = await create(resource, object);
+      if (!racedPrime && resource.kind === "ClusterRole" && object.metadata.name === "system:aggregate-to-view") {
+        racedPrime = true;
+        throw new ApiError("AlreadyExists", "concurrent legacy default create");
+      }
+      if (!racedPublicInfo && resource.kind === "ClusterRoleBinding" && object.metadata.name === "system:public-info-viewer") {
+        racedPublicInfo = true;
+        throw new ApiError("AlreadyExists", "concurrent public binding create");
+      }
+      if (!racedCreate && resource.kind === "ClusterRole" && object.metadata.name === "system:node-network-policy") {
+        racedCreate = true;
+        throw new ApiError("AlreadyExists", "concurrent bootstrap create");
+      }
+      return created;
+    };
+    let racedDelete = false;
+    const remove = store.delete.bind(store);
+    store.delete = async (resource, namespace, name, expectedResourceVersion) => {
+      if (!racedDelete && name === "system:dns") {
+        racedDelete = true;
+        throw new ApiError("Conflict", "concurrent legacy binding update");
+      }
+      return remove(resource, namespace, name, expectedResourceVersion);
+    };
+
+    await bootstrapSystemRbac(store, registry);
+    assert.equal(racedPrime, true);
+    assert.equal(racedPublicInfo, true);
+    assert.equal(racedCreate, true);
+    assert.equal(racedDelete, true);
+    assert.equal((await store.get(roles, undefined, "view"))?.rules, "malformed");
+    assert.ok(Array.isArray((await store.get(roles, undefined, "admin"))?.aggregationRule?.clusterRoleSelectors));
+    assert.ok((await store.get(roles, undefined, "system:aggregate-to-edit"))?.rules?.length);
+    assert.equal((await store.get(bindings, undefined, "system:node-runtimeclass"))?.roleRef &&
+      (await store.get(bindings, undefined, "system:node-runtimeclass"))?.roleRef?.name, "system:node-runtimeclass");
+    assert.ok((await store.get(bindings, undefined, "system:node-cluster-trust-bundle"))?.subjects?.length > 1);
+    assert.ok(await store.get(bindings, undefined, "system:public-info-viewer"));
+    assert.ok(await store.get(bindings, undefined, "system:dns"));
+    assert.equal(await store.get(bindings, undefined, "system:node-network-policy"), undefined);
+  } finally {
+    await store.close();
+  }
+});
+
+test("RBAC bootstrap reports an exhausted create conflict", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const create = store.create.bind(store);
+  store.create = async (resource, object) => {
+    if (resource.kind === "ClusterRole" && object.metadata.name === "admin") {
+      throw new ApiError("Conflict", "persistent concurrent update");
+    }
+    return create(resource, object);
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(store, registry), /Unable to reconcile ClusterRole admin/);
+  } finally {
+    await store.close();
+  }
+});
+
+test("RBAC bootstrap surfaces non-retryable failures and protected binding conflicts", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const bindings = registry.getByPlural("clusterrolebindings", "rbac.authorization.k8s.io")!;
+  const create = store.create.bind(store);
+  store.create = async (resource, object) => {
+    if (resource.kind === "ClusterRole" && object.metadata.name === "admin") throw new Error("store unavailable");
+    return create(resource, object);
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(store, registry), /store unavailable/);
+  } finally {
+    await store.close();
+  }
+
+  const protectedStore = new MemoryObjectStore();
+  try {
+    await protectedStore.create(bindings, { apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRoleBinding",
+      metadata: { name: "system:node-runtimeclass", finalizers: ["protect"] }, roleRef: { name: "old" }, subjects: [] });
+    await assert.rejects(bootstrapSystemRbac(protectedStore, registry), /Cannot recreate RBAC binding with finalizers/);
+  } finally {
+    await protectedStore.close();
+  }
+});
+
+test("RBAC bootstrap skips unavailable resources and propagates legacy delete failures", async () => {
+  const registry = new ResourceRegistry();
+  const rolesUnavailable = {
+    getByPlural(plural: string, group?: string, version?: string) {
+      return plural === "roles" ? undefined : registry.getByPlural(plural, group, version);
+    },
+  } as unknown as ResourceRegistry;
+  const store = new MemoryObjectStore();
+  await bootstrapSystemRbac(store, rolesUnavailable);
+  await store.close();
+
+  const deleteStore = new MemoryObjectStore();
+  const bindings = registry.getByPlural("clusterrolebindings", "rbac.authorization.k8s.io")!;
+  await deleteStore.create(bindings, { apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRoleBinding",
+    metadata: { name: "system:dns", labels: { "kubernetes.io/bootstrapping": "rbac-defaults" },
+      annotations: { "rbac.authorization.kubernetes.io/autoupdate": "true" } },
+    roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "system:dns" },
+    subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: "system:nodes" }] });
+  const remove = deleteStore.delete.bind(deleteStore);
+  deleteStore.delete = async (resource, namespace, name, expectedResourceVersion) => {
+    if (name === "system:dns") throw new Error("legacy delete unavailable");
+    return remove(resource, namespace, name, expectedResourceVersion);
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(deleteStore, registry), /legacy delete unavailable/);
+  } finally {
+    await deleteStore.close();
+  }
+});
+
+test("RBAC bootstrap reports namespace-qualified role retry failures", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const create = store.create.bind(store);
+  store.create = async (resource, object) => {
+    if (resource.kind === "Role") throw new ApiError("Conflict", "persistent role update");
+    return create(resource, object);
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(store, registry), /Unable to reconcile Role kube-public\/system:controller:bootstrap-signer/);
+  } finally {
+    await store.close();
+  }
+});
+
+test("RBAC bootstrap propagates failures while priming legacy defaults", async () => {
+  const registry = new ResourceRegistry();
+  const roles = registry.getByPlural("clusterroles", "rbac.authorization.k8s.io")!;
+  const roleStore = new MemoryObjectStore();
+  await roleStore.create(roles, { apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRole",
+    metadata: { name: "edit" }, rules: [] });
+  const createRole = roleStore.create.bind(roleStore);
+  roleStore.create = async (resource, object) => {
+    const created = await createRole(resource, object);
+    if (object.metadata.name === "system:aggregate-to-edit") throw new Error("legacy role create unavailable");
+    return created;
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(roleStore, registry), /legacy role create unavailable/);
+  } finally {
+    await roleStore.close();
+  }
+
+  const bindingStore = new MemoryObjectStore();
+  const bindings = registry.getByPlural("clusterrolebindings", "rbac.authorization.k8s.io")!;
+  await bindingStore.create(bindings, { apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRoleBinding",
+    metadata: { name: "system:discovery" }, roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "system:discovery" },
+    subjects: [{ kind: "Group", name: "system:authenticated" }] });
+  const createBinding = bindingStore.create.bind(bindingStore);
+  bindingStore.create = async (resource, object) => {
+    const created = await createBinding(resource, object);
+    if (object.metadata.name === "system:public-info-viewer") throw new Error("legacy binding create unavailable");
+    return created;
+  };
+  try {
+    await assert.rejects(bootstrapSystemRbac(bindingStore, registry), /legacy binding create unavailable/);
+  } finally {
+    await bindingStore.close();
+  }
+});
+
+test("RBAC bootstrap primes the public-info binding from discovery", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const bindings = registry.getByPlural("clusterrolebindings", "rbac.authorization.k8s.io")!;
+  await store.create(bindings, { apiVersion: "rbac.authorization.k8s.io/v1", kind: "ClusterRoleBinding",
+    metadata: { name: "system:discovery", labels: { source: "discovery" }, annotations: { source: "bootstrap" } },
+    roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "system:discovery" },
+    subjects: [{ kind: "Group", name: "system:authenticated" }] });
+  try {
+    await bootstrapSystemRbac(store, registry);
+    const binding = await store.get(bindings, undefined, "system:public-info-viewer");
+    assert.equal(binding?.metadata.labels?.source, "discovery");
+    assert.equal(binding?.metadata.annotations?.source, "bootstrap");
+    assert.ok(binding?.subjects?.some((subject) => subject.name === "system:authenticated"));
+  } finally {
+    await store.close();
+  }
 });
 
 test("node admission restricts writes and Pod-bound token audiences", async () => {
@@ -353,6 +569,49 @@ test("node admission restricts writes and Pod-bound token audiences", async () =
   await restriction.token(node, "ns", "app", token("other"), async () => true);
   await assert.rejects(restriction.token(node, "ns", "other", token("api"), async () => true), ApiError);
   await assert.rejects(restriction.token(node, "ns", "app", { spec: {} }, async () => true), ApiError);
+});
+
+test("node restrictions enforce eviction, CSINode, ResourceSlice and CSI token boundaries", async () => {
+  const { store, registry, auth } = await fixture();
+  const restriction = auth.nodeRestriction;
+  const pods = registry.getByPlural("pods")!;
+  const csinodes = registry.getByPlural("csinodes", "storage.k8s.io")!;
+  const resourceSlices = registry.getByPlural("resourceslices", "resource.k8s.io")!;
+  const drivers = registry.getByPlural("csidrivers", "storage.k8s.io")!;
+  const eviction = (name: string) => ({ apiVersion: "policy/v1", kind: "Eviction", metadata: { name, namespace: "ns" } });
+  try {
+    await restriction.write(node, pods, eviction("app"), undefined, "eviction", "create");
+    await assert.rejects(restriction.write(node, pods, eviction("other"), undefined, "eviction", "create"), ApiError);
+    await assert.rejects(restriction.write(node, pods, eviction("missing"), undefined, "eviction", "create"), ApiError);
+
+    const csiNode: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "CSINode", metadata: { name: "worker" },
+      spec: { drivers: [{ name: "example.csi", nodeID: "node-id" }] } };
+    await restriction.write(node, csinodes, csiNode, undefined, "status", "update");
+    await restriction.write(node, csinodes, structuredClone(csiNode), csiNode, "status", "update");
+    await assert.rejects(restriction.write(node, csinodes, { ...csiNode, spec: { drivers: [] } }, csiNode, "status", "update"), ApiError);
+
+    const slice: KubernetesObject = { apiVersion: "resource.k8s.io/v1", kind: "ResourceSlice", metadata: { name: "worker-slice" },
+      spec: { nodeName: "worker" } };
+    await restriction.write(node, resourceSlices, slice, undefined, undefined, "create");
+    await assert.rejects(restriction.write(node, resourceSlices, { ...slice, spec: { nodeName: "other" } }, undefined), ApiError);
+    await assert.rejects(restriction.write(node, resourceSlices, slice, { ...slice, spec: { nodeName: "other" } }), ApiError);
+
+    await assert.rejects(restriction.write(node, registry.getByPlural("certificatesigningrequests", "certificates.k8s.io")!, {
+      apiVersion: "certificates.k8s.io/v1", kind: "CertificateSigningRequest", metadata: { name: "bad" },
+      spec: { signerName: kubeletClientSigner, request: "not-a-certificate-request" },
+    }, undefined, undefined, "create"), ApiError);
+
+    await store.create(drivers, { apiVersion: "storage.k8s.io/v1", kind: "CSIDriver", metadata: { name: "example.csi" },
+      spec: { tokenRequests: [{ audience: "storage.example" }] } });
+    const csiPod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "csi-app", namespace: "ns", uid: "csi-pod-uid" },
+      spec: { nodeName: "worker", serviceAccountName: "app", volumes: [{ name: "disk", csi: { driver: "example.csi" } }] } };
+    await store.create(pods, csiPod);
+    await restriction.token(node, "ns", "app", { spec: { audiences: ["storage.example"], boundObjectRef: {
+      apiVersion: "v1", kind: "Pod", name: "csi-app", uid: "csi-pod-uid",
+    } } }, async () => false);
+  } finally {
+    await store.close();
+  }
 });
 
 test("node credentials can register, renew leases and request only bound tokens through the API", async () => {

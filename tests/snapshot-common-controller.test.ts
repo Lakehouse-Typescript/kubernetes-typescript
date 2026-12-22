@@ -145,6 +145,110 @@ test("snapshot binding discovers late CRDs and drives CSI creation and deletion"
   }
 });
 
+test("snapshot watch reports a startup failure and stops cleanly after abort", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  registerSnapshots(registry);
+  const stop = new AbortController();
+  const messages: unknown[][] = [];
+  let failed = false;
+  const originalWatch = store.watch.bind(store);
+  context.mock.method(store, "watch", (...args: Parameters<typeof store.watch>) => {
+    if (!failed) {
+      failed = true;
+      throw new Error("watch startup failed");
+    }
+    return originalWatch(...args);
+  });
+  context.mock.method(console, "error", (...args: unknown[]) => { messages.push(args); });
+  const controller = new SnapshotCommonController(store, registry, finalizingUpdate(store));
+  const running = controller.run(stop.signal);
+  try {
+    await eventually(async () => messages.length > 0);
+    assert.equal(messages[0]?.[0], "snapshot reconciliation failed");
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
+});
+
+test("snapshot watch closes when startup is aborted after listener registration", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  registerSnapshots(registry);
+  const stop = new AbortController();
+  const signal = stop.signal;
+  const addEventListener = signal.addEventListener.bind(signal);
+  Object.defineProperty(signal, "addEventListener", {
+    configurable: true,
+    value: (...args: Parameters<AbortSignal["addEventListener"]>) => {
+      addEventListener(...args);
+      stop.abort();
+    },
+  });
+  try {
+    await new SnapshotCommonController(store, registry, finalizingUpdate(store)).run(signal);
+    assert.equal(signal.aborted, true);
+  } finally {
+    stop.abort();
+    await store.close();
+  }
+});
+
+test("snapshot controller waits for a complete group snapshot API set", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  registerSnapshots(registry);
+  registry.registerCustomResourceDefinition({
+    apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+    metadata: { name: "volumegroupsnapshots.groupsnapshot.storage.k8s.io" },
+    spec: { group: "groupsnapshot.storage.k8s.io", scope: "Namespaced",
+      names: { plural: "volumegroupsnapshots", kind: "VolumeGroupSnapshot" },
+      versions: [{ name: "v1beta2", served: true, storage: true,
+        schema: { openAPIV3Schema: { type: "object", "x-kubernetes-preserve-unknown-fields": true } } }] },
+  });
+  try {
+    await new SnapshotCommonController(store, registry, finalizingUpdate(store), true).reconcile();
+  } finally { await store.close(); }
+});
+
+test("snapshot reconciliation tolerates driver status values it cannot normalize", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  registerSnapshots(registry);
+  const snapshots = registry.getByPlural("volumesnapshots", group)!;
+  const contents = registry.getByPlural("volumesnapshotcontents", group)!;
+  try {
+    await store.create(snapshots, { apiVersion: group + "/v1", kind: "VolumeSnapshot",
+      metadata: { name: "daily", namespace: "ns", uid: "snapshot-uid" },
+      spec: { source: { volumeSnapshotContentName: "imported" } } });
+    await store.create(contents, { apiVersion: group + "/v1", kind: "VolumeSnapshotContent",
+      metadata: { name: "imported" }, spec: { driver, deletionPolicy: "Retain",
+        source: { snapshotHandle: "snapshot-id" },
+        volumeSnapshotRef: { name: "daily", namespace: "ns", uid: "snapshot-uid" } },
+      status: { readyToUse: true, creationTime: "not-a-number", restoreSize: "1Gi", error: { message: "driver error" } } });
+    const controller = new SnapshotCommonController(store, registry, finalizingUpdate(store));
+    await controller.reconcile();
+    let status = (await store.get(snapshots, "ns", "daily"))?.status;
+    assert.equal(status?.creationTime, undefined);
+    assert.equal(status?.restoreSize, undefined);
+    assert.deepEqual(status?.error, { message: "driver error" });
+
+    let content = (await store.get(contents, undefined, "imported"))!;
+    content = await store.update(contents, { ...content, status: { readyToUse: true, creationTime: "0",
+      restoreSize: 1024 } }, content.metadata.resourceVersion);
+    await controller.reconcile();
+    status = (await store.get(snapshots, "ns", "daily"))?.status;
+    assert.equal(status?.creationTime, undefined);
+    assert.equal(status?.restoreSize, "1024");
+    assert.equal(status?.error, undefined);
+
+    for (const creationTime of ["9".repeat(30), "9".repeat(400)]) {
+      content = await store.update(contents, { ...content, status: { readyToUse: true, creationTime } },
+        content.metadata.resourceVersion);
+      await controller.reconcile();
+      assert.equal((await store.get(snapshots, "ns", "daily"))?.status?.creationTime, undefined);
+    }
+  } finally { await store.close(); }
+});
+
 test("shared source protection and pre-provisioned retention respect snapshot identity", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   registerSnapshots(registry);

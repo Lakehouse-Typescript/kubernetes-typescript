@@ -78,7 +78,7 @@ images with an unverifiable user name receive `CreateContainerConfigError`.
 Repeated node warnings update the existing Event count and last timestamp.
 The node creates a fresh Event when the previous one has expired.
 
-The node exposes `/stats/summary` and the Prometheus `/metrics/resource` endpoint for CPU, memory, and available swap measurements. Resource metrics include sample timestamps and a scrape error gauge. Both endpoints share a short stats cache and use the node stats authentication settings.
+The node exposes `/stats/summary` and the Prometheus `/metrics/resource` endpoint for CPU, memory, and available swap measurements. Resource metrics include sample timestamps and a scrape error gauge. CPU and memory summaries and resource metrics share a five-second cache of resource samples. A full summary also supplies resource requests from its cache. The node releases each cached sample when its window expires. The node stats authentication settings apply to both endpoints.
 
 The control plane serves `metrics.k8s.io/v1` and `v1beta1` from these node samples. Discovery prefers `v1` at emulation version 1.37 and retains the beta version for existing clients.
 
@@ -248,6 +248,13 @@ The `ServiceAccountNodeAudienceRestriction` feature gate defaults to enabled. To
 
 Set `KUBERNETES_NODE_NETWORK_API_TOKEN` to a separate credential for the bundled DNS and network-policy services. Bind its ServiceAccount to `system:dns` and `system:node-network-policy` with ClusterRoleBindings. These services read cluster-wide Pod and Namespace data. The node API credential remains scoped to kubelet operations.
 
+The built-in network-policy backends retain the Pod fields used for policy
+selection, addresses and named ports. They read Pod snapshots in pages. Healthy
+watches resume from a completed resource version and replay the latest revision
+when needed. A safety relist runs every 45 to 60 minutes. Expired versions and
+incomplete events prompt an earlier relist.
+Pods with identical generated rules share a kernel chain and its counters.
+
 ## Pod hostnames and hosts files
 
 The node mounts a Pod-specific `/etc/hosts` file when the Pod has an address.
@@ -288,6 +295,10 @@ Use `PATCH` or `PUT` on `pods/<name>/resize` to update CPU and memory requests a
 The node advertises `InPlacePodLevelResourcesVerticalScaling` in `status.declaredFeatures`. Bound Pod updates to Pod-level resources require that declaration. Set `KUBERNETES_NODE_POD_LEVEL_RESIZE=false` to disable Pod-level resizing on a node. The scheduler accounts for requested, allocated, and reported resources while a resize is in progress. The node reports `PodResizePending` when capacity is unavailable and `PodResizeInProgress` while applying the change.
 
 ## Container logs
+
+Local storage checks reuse successful container log paths for up to 60 seconds.
+The cache holds up to 4,096 paths and refreshes entries when containers disappear
+or their log directories become unreadable.
 
 Non-following log tails return up to the requested number of CRI records while the container continues writing. Following requests continue with newly written records.
 
@@ -442,6 +453,26 @@ starts the container. Explicit container environment variables take precedence
 and can reference Service variables during expansion.
 
 ## HTTP probes and lifecycle hooks
+
+The node checks for due probes each second. Liveness probes default to a
+10-second period, three consecutive failures, and a one-second timeout.
+Configure a shorter period when a workload needs faster detection.
+
+~~~yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 1
+  failureThreshold: 3
+  timeoutSeconds: 1
+  terminationGracePeriodSeconds: 2
+~~~
+
+The example detects an endpoint that fails immediately in about three seconds.
+Probe timeouts, container shutdown, and restart backoff can add time before the
+replacement is running. The probe's termination grace period overrides the Pod's
+value.
 
 HTTP and HTTP/2 checks follow redirects to the same hostname for up to ten
 requests. A redirect to another hostname returns the original response.

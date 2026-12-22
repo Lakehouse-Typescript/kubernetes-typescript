@@ -19,6 +19,8 @@ The Service endpoint controller processes up to five Services concurrently by de
 Set `KUBERNETES_CONCURRENT_SERVICE_ENDPOINT_SYNCS` to a value from 1 through 50 to tune
 the worker count. Updates for the same Service remain ordered, and a retry for one
 Service leaves other Services available to workers.
+Pod watches retain endpoint fields and queue changes to those fields. Selector
+changes retain the previous labels so both sets of Services are reconciled.
 
 PriorityClass admission validates user-defined and system-critical classes, enforces
 default-class uniqueness and immutable values, and resolves each Pod's priority and
@@ -74,6 +76,8 @@ reconciliation after restart, and resync cleans mounts for UIDs absent from the 
 configured static Pod sources. The control plane assigns the newest default StorageClass
 to claims and binds compatible static PersistentVolumes to Immediate claims by class,
 capacity, access modes, selectors, and volume mode, recording both sides of the binding.
+Each reconciliation indexes volume names and claim reservations. Stable bindings reuse
+their snapshots, and changes refresh the volume and claim lists before reclamation.
 The scheduler checks persistent-volume node affinity, selects topology-compatible static
 volumes for WaitForFirstConsumer claims, prebinds each selected volume, and publishes
 the selected-node annotation for external dynamic provisioners.
@@ -194,6 +198,8 @@ ReplicationControllers. It claims matching orphan Pods, releases Pods that no lo
 match a selector, scales owned Pods to the desired replica count, honors Pod finalizers
 during cleanup, and reports observed, fully labeled, ready, available, and terminating
 replica status.
+Scale-down groups sibling controllers and uses a bounded Pod label index to
+evaluate node distribution. The index follows Pod changes during the pass.
 
 Deployments, ReplicaSets, ReplicationControllers, StatefulSets, and custom resources
 configured with scale paths expose scale subresources. Scale reads return desired and
@@ -219,6 +225,10 @@ retries conflicting updates, and reads selectors from the scale response for agg
 targets. It combines usable metric recommendations, applies replica bounds and the
 default utilization tolerance, publishes HPA metric status, stabilizes recommendations,
 and enforces configured scaling policies.
+
+Each reconciliation cycle reads one Pod snapshot per namespace and releases it
+after the namespace’s autoscalers have been processed. Scale targets and metrics
+are read for each autoscaler. Metrics callbacks receive independent Pod objects.
 
 CPU scaling follows the Kubernetes readiness rules: the initial five minute period
 accepts samples only after a full metric window has elapsed since the Ready transition.
@@ -263,6 +273,7 @@ validates event times, series, reporting fields, and immutable fields on updates
 Events expire one hour after their last write by default. Set
 `KUBERNETES_API_EVENT_TTL_SECONDS` to change the retention period in seconds, or to `0`
 to retain Events indefinitely. Expiration produces deletion notifications for watchers.
+The in-memory store shares an expiration timer and processes due Events in batches.
 
 ## Workload scheduling
 
@@ -325,10 +336,22 @@ the v1 representation for scheduling.
 
 The owner-reference garbage collector watches built-in and custom resources, validates
 owner identity by API type, namespace, and UID, and cascades deletion across dependent
-objects. Delete requests support `Background`, `Foreground`, and `Orphan` propagation;
+objects. Fresh ownership checks read metadata, and periodic sweeps queue dependents
+that need reconciliation. Watch changes also queue affected dependents. Delete requests
+support `Background`, `Foreground`, and `Orphan` propagation;
 foreground deletion honors `blockOwnerDeletion`, while orphan deletion removes the
 selected owner's references and internal deletion releases Service allocations and
 cleans up CRD objects.
+
+Pod garbage collection reads selection fields from Pods and Nodes, then checks
+the current full Pod before deletion. Terminated Pods are selected in eviction
+and creation-time order.
+
+Node lifecycle checks read Leases in paged snapshots and confirm stale Leases
+before marking Nodes unknown. Node and Pod scans use the fields needed for
+reconciliation and read full objects before updates. Taint eviction follows
+the same scan pattern and validates current objects before deletion. The server
+processes up to 16 evictions concurrently.
 
 Namespace creation adds the `kubernetes` finalizer and starts in the `Active` phase.
 Deletion begins with Pods, followed by namespaced content in local and aggregated APIs.
@@ -348,6 +371,10 @@ requests contribute their conservative requested-device totals, while generated 
 claims are deduplicated against the Pod's extended-resource requests. Claims without an
 explicit StorageClass are accounted against the active default class. Pod quota scopes
 and priority-class selectors are evaluated during usage accounting.
+Each namespace reads the resource types its quotas track. Usage watches follow active
+quota specifications and request a fresh reconciliation when they open.
+Pod request and limit calculations are shared across each quota evaluation and reuse
+read-only Pod fields.
 
 Quota accounting identifies built-in resources by API group and resource name.
 VolumeAttributesClass selectors consider the requested, current, and target classes
@@ -405,11 +432,14 @@ The Deployment controller manages `apps/v1` rollouts through ReplicaSets. It sup
 RollingUpdate surge and availability limits, Recreate sequencing, pause and resume,
 revision annotations and rollback targets, progress deadlines, availability status, and
 revision-history cleanup.
+Each pass compares ReplicaSet templates with a shared Deployment template and copies
+changed objects when writing status or revision data.
 
 The DaemonSet controller evaluates node selectors, required node affinity, and taints,
 then places one node-bound Pod where the DaemonSet should run. It supports
 `RollingUpdate` and `OnDelete`, availability and surge limits, ControllerRevision
-history, and per-node status.
+history, and per-node status. Each pass indexes owned and orphan dependents and
+shares node placement results between rollout and status.
 
 The StatefulSet controller assigns stable Pod names and ordinals, creates matching
 persistent volume claims, and reconciles ordered or parallel scaling. It supports
@@ -417,18 +447,28 @@ rolling partitions, `maxUnavailable`, `OnDelete` updates, and gated `Recreate` u
 that wait for old Pods to terminate before creating replacements. It also manages
 ControllerRevision history, min-ready availability, and PVC retention through owner
 references. `MaxUnavailableStatefulSet` is enabled by default at version 1.37 and
-controls the rolling update budget.
+controls the rolling update budget. Each pass groups Pods and claims by stable
+name and revisions by owner. Resource writes refresh the namespace snapshots
+before status is calculated. Stable claims use their observed ownership references.
+
+The disruption budget controller shares owner-scale lookups within each pass.
+ReplicaSets resolve through their Deployment when available, and each pass reads
+the current controller scales.
 
 The `batch/v1` Job controller runs indexed and non-indexed completions with parallelism,
 backoff, per-index retries, Pod failure and success policies, active deadlines,
 suspension, terminal status, and TTL cleanup. It records terminated Pod UIDs before
 releasing their tracking finalizers, carries retry counts into replacement Pods, and
 supports external controllers through the immutable `managedBy` field. Indexed ranges
-use compact interval storage. The CronJob controller parses standard five-field
+use compact interval storage. Each reconciliation pass groups owned Pods by Job UID
+and narrows orphan candidates by label. Adopted and created Pods are included in the
+Job’s status calculation, and active Pod deletions refresh the namespace snapshot.
+The CronJob controller parses standard five-field
 schedules and macros, honors IANA time zones, starting deadlines,
 `Allow`/`Forbid`/`Replace` concurrency, missed schedules, active and success status, and
 successful or failed Job history limits. CronJob-created Jobs carry deterministic
-schedule names and the scheduled-time annotation.
+schedule names and the scheduled-time annotation. Each pass indexes owned Jobs
+and shares bounded schedule and time-zone parsing results.
 
 ## API discovery
 

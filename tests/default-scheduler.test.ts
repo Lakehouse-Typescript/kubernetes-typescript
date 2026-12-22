@@ -90,6 +90,39 @@ test("scheduler retries storage and watch failures and binds a pending Pod", asy
   }
 });
 
+test("scheduler reconnects a closed node watch and resumes scheduling", { timeout: 10_000 }, async () => {
+  class DisconnectingNodeWatchStore extends MemoryObjectStore {
+    nodeWatches = 0;
+    override async watch(options: WatchOptions): Promise<WatchSubscription> {
+      const subscription = await super.watch(options);
+      if (options.resource.plural !== "nodes" || this.nodeWatches++ > 0) return subscription;
+      return { ...subscription, events: { async *[Symbol.asyncIterator]() {
+        yield* [];
+        throw new Error("temporary node watch disconnect");
+      } } };
+    }
+  }
+  const registry = new ResourceRegistry(), store = new DisconnectingNodeWatchStore();
+  const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!;
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "node" },
+    status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
+  await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+    spec: { containers: [{ name: "web", image: "example" }] } });
+  const errors: unknown[] = [], controller = new AbortController();
+  const running = new DefaultScheduler(store, registry, { onError: (error) => errors.push(error) }).run(controller.signal);
+  try {
+    const deadline = Date.now() + 4_000;
+    while (store.nodeWatches < 2 || (await store.get(pods, "default", "web"))?.spec?.nodeName !== "node") {
+      if (Date.now() > deadline) assert.fail("scheduler did not reconnect its node watch");
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(errors.some((error) => error instanceof Error && error.message === "temporary node watch disconnect"));
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
 test("scheduler retries when a node arrives while the scheduling snapshot is being read", { timeout: 10_000 }, async () => {
   let snapshotCaptured!: () => void, releaseSnapshot!: () => void, nodeWatchReady!: () => void, nodeEventDelivered!: () => void;
   const captured = new Promise<void>((resolve) => { snapshotCaptured = resolve; });

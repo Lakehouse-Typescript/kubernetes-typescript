@@ -14,7 +14,9 @@ test("API server rejects incompatible and incomplete configuration", async () =>
   const verificationKeyFile = join(directory, "verification.key");
   const authenticationConfigFile = join(directory, "authentication.json");
   const tokenWebhookConfigFile = join(directory, "token-webhook.json");
+  const tokenAuthFile = join(directory, "tokens.csv");
   const podSecurityConfigFile = join(directory, "pod-security.yaml");
+  const egressSelectorConfigFile = join(directory, "egress-selector.json");
   await writeFile(caFile, rootCertificates[0]!);
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   await writeFile(signingKeyFile, keys.privateKey.export({ type: "pkcs8", format: "pem" }));
@@ -25,11 +27,16 @@ test("API server rejects incompatible and incomplete configuration", async () =>
   await writeFile(tokenWebhookConfigFile, JSON.stringify({ apiVersion: "v1", kind: "Config", "current-context": "default",
     contexts: [{ name: "default", context: { cluster: "review" } }],
     clusters: [{ name: "review", cluster: { server: "http://127.0.0.1:1/review" } }] }));
+  await writeFile(tokenAuthFile, "test-token,limited-user,,\n");
+  await writeFile(egressSelectorConfigFile, JSON.stringify({ apiVersion: "apiserver.k8s.io/v1beta1",
+    kind: "EgressSelectorConfiguration", egressSelections: [] }));
   await writeFile(podSecurityConfigFile, "apiVersion: pod-security.admission.config.k8s.io/v1\nkind: PodSecurityConfiguration\ndefaults:\n  enforce: baseline\n");
   const base: KubeApiServerOptions = { host: "127.0.0.1", port: 0 };
   const scenarios: Array<{ name: string; options: Partial<KubeApiServerOptions>; message: RegExp }> = [
     { name: "invalid advertise address", options: { advertiseAddress: "localhost" }, message: /concrete IP address/ },
     { name: "wildcard advertise address", options: { advertiseAddress: "0.0.0.0" }, message: /concrete IP address/ },
+    { name: "wildcard CORS origin", options: { corsAllowedOrigins: ["*"] }, message: /explicit HTTP or HTTPS origins/ },
+    { name: "malformed CORS origin", options: { corsAllowedOrigins: ["not an origin"] }, message: /explicit HTTP or HTTPS origins/ },
     { name: "invalid advertise port", options: { advertisePort: 0 }, message: /advertise port/ },
     { name: "empty node address preference", options: { nodeStreamPreferredAddressTypes: [] }, message: /preferred address types/ },
     { name: "unsupported node address preference", options: { nodeStreamPreferredAddressTypes: ["InternalIP", "Unknown"] }, message: /preferred address types/ },
@@ -89,6 +96,7 @@ test("API server rejects incompatible and incomplete configuration", async () =>
       tokenWebhookTimeoutMs: 1000,
       tokenWebhookVersion: "v1",
       authenticationConfigFile,
+      egressSelectorConfigFile,
       requestHeaderClientCaFile: caFile,
       requestHeaderAllowedNames: ["front-proxy"],
       requestHeaderUsernameHeaders: ["x-remote-user"],
@@ -99,8 +107,24 @@ test("API server rejects incompatible and incomplete configuration", async () =>
       tlsKeyFile: "unused.key",
     });
     await configured.close();
+    const tokenWebhookTimeoutOnly = new KubeApiServer({ ...base, tokenWebhookConfigFile, tokenWebhookTimeoutMs: 1000 });
+    await tokenWebhookTimeoutOnly.close();
+    const tokenWebhookCacheOnly = new KubeApiServer({ ...base, tokenWebhookConfigFile, tokenWebhookCacheTtlMs: 0 });
+    await tokenWebhookCacheOnly.close();
+    const authenticationWithoutIssuer = new KubeApiServer({ ...base, authenticationConfigFile });
+    await authenticationWithoutIssuer.close();
     const configuredFromFile = new KubeApiServer({ ...base, podSecurityConfigFile });
     await configuredFromFile.close();
+
+    assert.throws(() => new KubeApiServer({ host: "192.0.2.1", port: 0 }), /authentication method is required/);
+    for (const options of [
+      { bearerToken: "admin-token" },
+      { tokenAuthFile },
+      { tokenWebhookConfigFile },
+      { authenticationConfigFile },
+    ]) {
+      assert.throws(() => new KubeApiServer({ ...base, host: "192.0.2.1", ...options }), /TLS is required/);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

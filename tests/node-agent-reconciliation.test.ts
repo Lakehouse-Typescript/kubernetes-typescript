@@ -83,6 +83,27 @@ test("assigned Pod resync preserves static and pending cleanup identities", asyn
   assert.deepEqual([...versions], [["running", "3"]]);
 });
 
+test("assigned Pod resync keeps pending cleanup after recoverable runtime failures", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const pending = new Map([["deleted", 30]]);
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node", podVersions: new Map(), pendingDeletedPods: pending, staticPods: { getPods: () => [] },
+    api: { async list() { return { metadata: { resourceVersion: "13" }, items: [] }; } },
+    podRuntime: {
+      async refreshResourceHealth() {}, async retirePod() { throw new Error("runtime cleanup unavailable"); },
+      async cleanupOrphanedPodSandboxes() {}, async pruneResourceAssignments() {}, async cleanupOrphanedPodVolumes() {},
+      async cleanupOrphanedPodLogs() { throw new Error("log directory unavailable"); },
+    },
+    draPlugins: { async reconcileActivePods() {} }, queueAssignedPod() {},
+  }) as unknown as { resyncAssignedPods(signal: AbortSignal): Promise<string> };
+
+  assert.equal(await agent.resyncAssignedPods(new AbortController().signal), "13");
+  assert.deepEqual([...pending], [["deleted", 30]]);
+  assert.ok(errors.some((values) => String(values[0]).includes("Pod runtime cleanup retry failed")));
+  assert.ok(errors.some((values) => String(values[0]).includes("Pod log cleanup failed")));
+});
+
 test("node registration handles concurrent creation and shutdown status conflicts", async () => {
   const node: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "node", uid: "node-uid", resourceVersion: "4" },
     status: { conditions: [{ type: "Ready", status: "True" }, { type: "MemoryPressure", status: "False" }] } };
@@ -135,6 +156,27 @@ test("node shutdown groups Pods by priority and records lifecycle events", async
   assert.match(String(events[1]?.message), /cancellation/);
 });
 
+test("node shutdown contains Pod failures and continues after the grace period", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    gracefulNodeShutdown: { periods: [{ priority: 0, shutdownGracePeriodSeconds: 0 }] },
+    podRuntime: {
+      desiredPods: () => [pod("failure"), pod("slow")],
+      async shutdownPod(uid: string) {
+        if (uid === "failure") throw new Error("runtime refused shutdown");
+        return new Promise<void>(() => {});
+      },
+    },
+    staticPods: { getPods: () => [] },
+  }) as unknown as { shutdownPods(signal: AbortSignal): Promise<void> };
+
+  await agent.shutdownPods(new AbortController().signal);
+
+  assert.ok(errors.some((values) => String(values[0]).includes("Pod shutdown failed for failure")));
+  assert.ok(errors.some((values) => String(values[0]).includes("continued after the grace period")));
+});
+
 test("periodic node work retries transient errors and propagates permanent errors", async (context) => {
   context.mock.method(console, "error", () => {});
   const agent = Object.create(NodeAgent.prototype) as { runPeriodic(signal: AbortSignal, ms: number, label: string, action: () => Promise<void>): Promise<void> };
@@ -149,6 +191,19 @@ test("periodic node work retries transient errors and propagates permanent error
   await assert.rejects(agent.runPeriodic(new AbortController().signal, 1, "sample", async () => {
     throw new Error("invalid configuration");
   }), /invalid configuration/);
+});
+
+test("container log rotation contains a recoverable runtime failure", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    containerLogMaxSizeBytes: 1024, containerLogMaxFiles: 3,
+    podRuntime: { async rotatePodContainerLogs() { throw new Error("log directory is read-only"); } },
+    async runPeriodic(_signal: AbortSignal, _interval: number, _label: string, action: () => Promise<void>) { await action(); },
+  }) as unknown as { runContainerLogRotationLoop(signal: AbortSignal): Promise<void> };
+
+  await agent.runContainerLogRotationLoop(new AbortController().signal);
+  assert.match(String(errors[0]?.[0]), /Container log rotation failed/);
 });
 
 test("node lease, status, probe and deadline loops stop with their shared signal", async () => {

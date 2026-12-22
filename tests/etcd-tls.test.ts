@@ -3,6 +3,7 @@ import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_proces
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:https";
 import { createServer as createTcpServer } from "node:net";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
@@ -10,6 +11,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { EtcdV3ObjectStore } from "../src/storage/etcd-v3-object-store.js";
+import { EtcdHttpTransport } from "../src/storage/etcd-http-transport.js";
 import { saveEtcdSnapshot, verifyEtcdSnapshot } from "../src/storage/etcd-snapshot.js";
 
 const execute = promisify(execFile);
@@ -51,6 +53,7 @@ test("etcd HTTP transport rotates client credentials and reconnects watches", { 
   const directory = await mkdtemp(join(tmpdir(), "etcd-tls-"));
   let server: Server | undefined;
   let store: EtcdV3ObjectStore | undefined;
+  let transport: EtcdHttpTransport | undefined;
   let watch: Awaited<ReturnType<EtcdV3ObjectStore["watch"]>> | undefined;
   try {
     const ca = await issue(directory, "ca", true);
@@ -60,11 +63,15 @@ test("etcd HTTP transport rotates client credentials and reconnects watches", { 
     const certFile = join(directory, "active.crt"), keyFile = join(directory, "active.key");
     await Promise.all([copyFile(first.cert, certFile), copyFile(first.key, keyFile)]);
     const requests: Array<{ path?: string; name?: string }> = [];
+    let heldResponse: ServerResponse | undefined;
     server = createServer({ key: await readFile(serving.key), cert: await readFile(serving.cert), ca: await readFile(ca.cert),
       requestCert: true, rejectUnauthorized: true }, (request, response) => {
       const socket = request.socket as TLSSocket;
       requests.push({ path: request.url, name: socket.getPeerCertificate().subject.CN });
-      if (request.url === "/v3/watch") {
+      if (request.url === "/held") {
+        heldResponse = response;
+        response.writeHead(200).write("start");
+      } else if (request.url === "/v3/watch") {
         response.writeHead(200, { "content-type": "application/json" });
         response.write('{"result":{"created":true}}\n');
       } else {
@@ -80,7 +87,12 @@ test("etcd HTTP transport rotates client credentials and reconnects watches", { 
     assert.throws(() => new EtcdV3ObjectStore({ endpoints: [endpoint], tls: { certificateFile: certFile } }), /both/);
     store = new EtcdV3ObjectStore({ endpoints: [endpoint], tls: { caFile: ca.cert, certificateFile: certFile,
       keyFile, reloadIntervalMs: 100 } });
+    transport = new EtcdHttpTransport([endpoint], { caFile: ca.cert, certificateFile: certFile,
+      keyFile, reloadIntervalMs: 100 });
     assert.equal(await store.currentRevision(), "1");
+    const held = await transport.fetch(endpoint + "/held", {});
+    const heldBody = held.text();
+    void heldBody.catch(() => undefined);
     const resource = new ResourceRegistry().getByPlural("configmaps")!;
     watch = await store.watch({ resource, resourceVersion: "1", includeInitialState: false });
     await until(() => requests.some((request) => request.path === "/v3/watch" && request.name === "client-a"));
@@ -93,9 +105,17 @@ test("etcd HTTP transport rotates client credentials and reconnects watches", { 
       await store!.currentRevision();
       return requests.some((request) => request.path === "/v3/watch" && request.name === "client-b");
     });
+    await until(async () => {
+      await (await transport!.fetch(endpoint + "/probe", {})).text();
+      return requests.some((request) => request.path === "/probe" && request.name === "client-b");
+    });
+    assert.ok(heldResponse);
+    heldResponse.end("finish");
+    assert.equal(await heldBody, "startfinish");
   } finally {
     watch?.close();
     await store?.close();
+    await transport?.close();
     if (server) await new Promise<void>((resolve) => { server!.close(() => resolve()); server!.closeAllConnections(); });
     await rm(directory, { recursive: true, force: true });
   }

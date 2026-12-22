@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
+import { KubernetesApiError } from "../src/node/kubernetes-api-client.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 
 type Value = Record<string, unknown>;
@@ -67,6 +68,35 @@ test("probe reconciliation uses the active Pod and reports failed work", async (
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(errors[0]?.[0], "probe-triggered Pod reconciliation failed");
   assert.match(String(errors[0]?.[1]), /reconcile failed/);
+});
+
+test("deleted Pod cleanup failures are logged for retry", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const current = pod();
+  current.spec = { nodeName: "node-1", containers: [{ name: "app" }] };
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", activePods: new Map([["uid", current]]), retiredPods: new Map(), retirements: new Map(),
+    deadlineExceededPods: new Set(), evictionsInProgress: new Set(), shutdownPodStatuses: new Map(), evictedPods: new Set(),
+    admissionRejections: new Map(), pendingPods: new Map(), reconciliations: new Map(), reconciliationControllers: new Map(),
+    hostIp: "192.0.2.1", hostIps: ["192.0.2.1"], podQosOptions: {},
+    withResourceHealth(_pod: KubernetesObject, status: Value) { return status; },
+    api: { async patchStatus() { throw new KubernetesApiError(404, "NotFound", "Pod disappeared"); } },
+    async reconcilePod(pod: KubernetesObject, signal?: AbortSignal) {
+      await writeStatus.call(runtime, pod, { ...pod.status }, signal);
+    },
+    async retirePod() { throw new Error("container cleanup unavailable"); },
+  }) as unknown as PodRuntimeReconciler;
+  const writeStatus = (PodRuntimeReconciler.prototype as unknown as {
+    writeStatus(pod: KubernetesObject, status: Value, signal?: AbortSignal): Promise<void>;
+  }).writeStatus;
+  const internal = runtime as unknown as { requestReconciliation(pod: KubernetesObject): void };
+
+  internal.requestReconciliation(current);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(errors[0]?.[0], "Deleted Pod runtime cleanup will retry during resync");
+  assert.match(String(errors[0]?.[1]), /container cleanup unavailable/);
 });
 
 async function containerRuntime(stopSignals: boolean) {
@@ -268,6 +298,121 @@ test("node pressure eviction ranks memory use and process counts", async () => {
   assert.equal(evicted.length, priorCalls);
 });
 
+test("node pressure leaves critical, terminating, retired, and ineligible Pods untouched", async () => {
+  const evicted: string[] = [];
+  const inProgress = new Set(["in-progress"]);
+  const alreadyEvicted = new Set(["already-evicted"]);
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker",
+    evictionsInProgress: inProgress,
+    evictedPods: alreadyEvicted,
+    async evictPod(current: KubernetesObject) { evicted.push(String(current.metadata.uid)); },
+  }) as Runtime;
+  const makePod = (uid: string, overrides: Partial<KubernetesObject> = {}): KubernetesObject => ({
+    apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "default", uid },
+    spec: { nodeName: "worker", priority: 0, containers: [{ name: "app" }] },
+    status: { phase: "Running" },
+    ...overrides,
+  });
+  const critical = makePod("critical", { spec: { nodeName: "worker", priority: 2_000_000_000 } });
+  const terminating = makePod("terminating", { metadata: {
+    name: "terminating", namespace: "default", uid: "terminating", deletionTimestamp: "2026-12-22T00:00:00Z",
+  } });
+  const succeeded = makePod("succeeded", { status: { phase: "Succeeded" } });
+  const failed = makePod("failed", { status: { phase: "Failed" } });
+  const elsewhere = makePod("elsewhere", { spec: { nodeName: "other", containers: [{ name: "app" }] } });
+  const missingUid = makePod("missing-uid", { metadata: { name: "missing-uid", namespace: "default" } });
+
+  await runtime.evictForNodePressure([
+    critical,
+    terminating,
+    succeeded,
+    failed,
+    elsewhere,
+    missingUid,
+    makePod("already-evicted"),
+    makePod("in-progress"),
+  ], "memory", new Map());
+
+  assert.deepEqual(evicted, []);
+});
+
+test("node pressure orders missing samples, malformed priorities, and equal-request usage", async () => {
+  const evicted: string[] = [];
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker",
+    evictionsInProgress: new Set<string>(),
+    evictedPods: new Set<string>(),
+    async evictPod(current: KubernetesObject) { evicted.push(String(current.metadata.uid)); },
+  }) as Runtime;
+  const makePod = (uid: string, priority: unknown = 0, withStatus = true): KubernetesObject => ({
+    apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "default", uid },
+    spec: { nodeName: "worker", priority, containers: [{ name: "app", resources: { requests: { memory: "100" } } }] },
+    ...(withStatus ? { status: { phase: "Running" } } : {}),
+  });
+  const usage = (bytes: bigint) => ({ memoryBytes: bytes, imageFilesystemBytes: 0n, nodeFilesystemBytes: 0n });
+
+  const missingSample = makePod("missing-sample", 0, false);
+  const sampled = makePod("sampled");
+  await runtime.evictForNodePressure([sampled, missingSample], "memory", new Map([["sampled", usage(200n)]]));
+  assert.equal(evicted.at(-1), "missing-sample");
+  await runtime.evictForNodePressure([missingSample, sampled], "memory", new Map([["sampled", usage(200n)]]));
+  assert.equal(evicted.at(-1), "missing-sample");
+
+  const noSampleA = makePod("no-sample-a");
+  const noSampleB = makePod("no-sample-b");
+  await runtime.evictForNodePressure([noSampleA, noSampleB], "memory", new Map());
+  assert.equal(evicted.at(-1), "no-sample-a");
+
+  const malformedPriority = makePod("malformed-priority", "invalid");
+  const higherPriority = makePod("higher-priority", 1);
+  await runtime.evictForNodePressure([higherPriority, malformedPriority], "memory", new Map([
+    ["malformed-priority", usage(200n)],
+    ["higher-priority", usage(200n)],
+  ]));
+  assert.equal(evicted.at(-1), "malformed-priority");
+
+  const lowPriority = makePod("low-priority", 0);
+  const highPriority = makePod("high-priority", 1);
+  await runtime.evictForNodePressure([highPriority, lowPriority], "pid", new Map(), new Map([
+    ["low-priority", 1],
+    ["high-priority", 20],
+  ]));
+  assert.equal(evicted.at(-1), "low-priority");
+
+  const unknownCountA = makePod("unknown-count-a");
+  const unknownCountB = makePod("unknown-count-b");
+  const knownCount = makePod("known-count");
+  await runtime.evictForNodePressure([unknownCountA, unknownCountB], "pid", new Map(), new Map());
+  assert.equal(evicted.at(-1), "unknown-count-a");
+  await runtime.evictForNodePressure([knownCount, unknownCountA], "pid", new Map(), new Map([["known-count", 5]]));
+  assert.equal(evicted.at(-1), "unknown-count-a");
+  await runtime.evictForNodePressure([unknownCountA, knownCount], "pid", new Map(), new Map([["known-count", 5]]));
+  assert.equal(evicted.at(-1), "unknown-count-a");
+
+  const belowRequest = makePod("below-request");
+  const aboveRequest = makePod("above-request");
+  const thresholdUsage = new Map([["below-request", usage(50n)], ["above-request", usage(150n)]]);
+  await runtime.evictForNodePressure([belowRequest, aboveRequest], "memory", thresholdUsage);
+  assert.equal(evicted.at(-1), "above-request");
+  await runtime.evictForNodePressure([aboveRequest, belowRequest], "memory", thresholdUsage);
+  assert.equal(evicted.at(-1), "above-request");
+
+  const smallerSurplus = makePod("smaller-surplus");
+  const largerSurplus = makePod("larger-surplus");
+  const surplusUsage = new Map([["smaller-surplus", usage(200n)], ["larger-surplus", usage(300n)]]);
+  await runtime.evictForNodePressure([smallerSurplus, largerSurplus], "memory", surplusUsage);
+  assert.equal(evicted.at(-1), "larger-surplus");
+  await runtime.evictForNodePressure([largerSurplus, smallerSurplus], "memory", surplusUsage);
+  assert.equal(evicted.at(-1), "larger-surplus");
+
+  const missingSpec = makePod("missing-spec");
+  delete missingSpec.spec;
+  const priorCalls = evicted.length;
+  await runtime.evictForNodePressure([missingSpec], "memory", new Map());
+  assert.equal(evicted.length, priorCalls);
+});
+
 test("pod reconciliation reports unsupported volume features and resumes restart-all requests", async () => {
   const failedStatuses: Value[] = [], warnings: string[] = [], terminations: string[] = [];
   const unsupportedRuntime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
@@ -312,4 +457,131 @@ test("pod reconciliation reports unsupported volume features and resumes restart
   restarting.status = { conditions: [{ type: "AllContainersRestarting", status: "True" }] };
   await restartRuntime.reconcilePod(restarting);
   assert.deepEqual(restarts, ["sandbox"]);
+});
+
+test("runtime class, DNS and image inspection errors are reported with their context", async () => {
+  const warnings: Array<{ reason: string; message: string }> = [];
+  let runtimeClass: unknown = {};
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    runtimeClassInImage: false,
+    api: { async get() { return runtimeClass; } },
+    cri: { async imageStatus() { throw new Error("image inspection unavailable"); } },
+    recordPodWarningEvent(_pod: KubernetesObject, reason: string, message: string) { warnings.push({ reason, message }); },
+  }) as unknown as {
+    runtimeHandlerForPod(spec: Value): Promise<string>;
+    ensureImageForPod(pod: KubernetesObject, image: string, policy: string, sandboxConfig: Value, signal?: AbortSignal):
+      Promise<{ reason?: string; message?: string }>;
+  };
+  await assert.rejects(runtime.runtimeHandlerForPod({ runtimeClassName: "isolated" }), /does not define a CRI handler/);
+  runtimeClass = { handler: "isolated" };
+  assert.equal(await runtime.runtimeHandlerForPod({ runtimeClassName: "isolated" }), "isolated");
+
+  const current = pod();
+  const resolution = await runtime.ensureImageForPod(current, "registry.example/app:v1", "IfNotPresent", {});
+  assert.deepEqual(resolution, { reason: "ErrImageInspect", message: "image inspection unavailable" });
+  assert.deepEqual(warnings, [{ reason: "InspectFailed", message: "image inspection unavailable" }]);
+  await assert.rejects(runtime.ensureImageForPod(current, "registry.example/app:v1", "IfNotPresent", {}, AbortSignal.abort()),
+    /image inspection unavailable/);
+
+  const dns = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    resolvConf: join(tmpdir(), "kubernetes-typescript-missing-resolver-config-" + process.pid),
+  }) as unknown as { podDnsConfig(spec: Value, namespace: string): unknown };
+  assert.throws(() => dns.podDnsConfig({}, "default"), /Could not load node resolver configuration/);
+});
+
+test("image volume status and rejected Pod events keep status reporting bounded", async (context) => {
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    imageVolumeWithDigest: false,
+  }) as unknown as {
+    withVolumeMountStatus(outcome: { status: Value }, container: Value, prepared: {
+      imageSpecs: Map<string, { image?: string }>;
+      recursiveReadOnlySupported: boolean;
+    }): { status: Value };
+    recordPodEvent(pod: KubernetesObject, type: "Normal" | "Warning", reason: string, message: string): void;
+  };
+  const status = runtime.withVolumeMountStatus({ status: { containerID: "runtime-id" } }, {
+    volumeMounts: [{ name: "image", mountPath: "/image", readOnly: true, recursiveReadOnly: "Enabled" }],
+  }, { imageSpecs: new Map([["image", { image: "registry.example/image@sha256:digest" }]]), recursiveReadOnlySupported: true });
+  assert.deepEqual(status.status.volumeMounts, [{ name: "image", mountPath: "/image", readOnly: true,
+    recursiveReadOnly: "Enabled" }]);
+
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  Object.assign(runtime, { podEvents: { normal() { return Promise.reject(new Error("event store unavailable")); } } });
+  runtime.recordPodEvent(pod(), "Normal", "Started", "container started");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(errors[0]?.[0], "Pod default/web event could not be recorded");
+  assert.match(String(errors[0]?.[1]), /event store unavailable/);
+});
+
+test("eviction event write failures do not block Pod reconciliation", async (context) => {
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker",
+    api: { async create() { throw new Error("event API unavailable"); } },
+  }) as unknown as { recordEvictionEvent(pod: KubernetesObject, message: string): Promise<void> };
+  await runtime.recordEvictionEvent(pod(), "memory pressure");
+  assert.equal(errors[0]?.[0], "Pod default/web eviction event could not be recorded");
+  assert.match(String(errors[0]?.[1]), /event API unavailable/);
+});
+
+test("init and application container reconciliation propagate restart-all requests", async () => {
+  const restarts: string[] = [];
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    async ensureContainer(_pod: KubernetesObject, container: Value) {
+      return { state: "running", status: { name: container.name, resources: {}, allocatedResources: {} } };
+    },
+    withVolumeMountStatus(outcome: Value) { return outcome; },
+    async applyProbes(_pod: KubernetesObject, _container: Value, outcome: Value) {
+      return { ...outcome, restartAllRequested: true };
+    },
+    async restartAllContainers(_pod: KubernetesObject, sandboxId: string) { restarts.push(sandboxId); },
+  }) as unknown as {
+    reconcileInitContainers(context: Value): Promise<{ complete: boolean }>;
+    reconcileApplicationContainers(context: Value, containers: Value[], restartRequested: boolean): Promise<{ complete: boolean }>;
+  };
+  const context: Value = {
+    pod: pod(), spec: { containers: [{ name: "app" }], restartPolicy: "Always" }, previousStatus: {}, baseStatus: {},
+    sandbox: { id: "sandbox", config: {} }, name: "web", namespace: "default", uid: "uid", podIp: "10.0.0.2",
+    preparedVolumes: { imageSpecs: new Map(), recursiveReadOnlySupported: false }, resizeAdmission: { admitted: true },
+    initContainers: [{ name: "init", image: "example/init" }],
+  };
+  assert.equal((await runtime.reconcileInitContainers(context)).complete, false);
+  assert.equal((await runtime.reconcileApplicationContainers(context, [{ name: "app", image: "example/app" }], false)).complete, false);
+  assert.deepEqual(restarts, ["sandbox", "sandbox"]);
+});
+
+test("host-network sandbox preparation preserves the Pod's assigned addresses", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pod-runtime-host-network-"));
+  let volumeOptions: Value | undefined;
+  const preparedVolumes = { volumes: new Map(), imageSpecs: new Map(), recursiveReadOnlySupported: false };
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    podDataDirectory: join(directory, "pods"),
+    hostIp: "192.0.2.10",
+    hostIps: ["192.0.2.10", "2001:db8::10"],
+    volumeSetupFailures: new Set(),
+    cri: { async podSandboxStatus() { return { status: { network: { ip: "10.0.0.2" } } }; } },
+    async ensureSandbox() { return { id: "sandbox", config: {} }; },
+    buildSandboxConfig() { return {}; },
+    volumeManager: { async prepare(_pod: KubernetesObject, _signal: AbortSignal | undefined, options: Value) {
+      volumeOptions = options;
+      return preparedVolumes;
+    } },
+  }) as unknown as {
+    preparePodSandbox(pod: KubernetesObject, spec: Value, uid: string, namespace: string, name: string, previousStatus: Value):
+      Promise<{ podIp: string | undefined; baseStatus: Value }>;
+  };
+  const current = pod();
+  current.spec = { hostNetwork: true, containers: [{ name: "app" }] };
+  try {
+    const result = await runtime.preparePodSandbox(current, current.spec, "uid", "default", "web", {
+      podIP: "198.51.100.20", podIPs: [{ ip: "198.51.100.20" }, { ip: "2001:db8::20" }],
+    });
+    assert.equal(result.podIp, "198.51.100.20");
+    assert.deepEqual(result.baseStatus.podIPs, [{ ip: "198.51.100.20" }, { ip: "2001:db8::20" }]);
+    assert.equal(volumeOptions?.hostIP, "192.0.2.10");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

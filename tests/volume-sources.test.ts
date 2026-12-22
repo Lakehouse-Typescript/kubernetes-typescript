@@ -3,6 +3,8 @@ import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { validateLegacyVolumeSources } from "../src/api/legacy-volume-sources.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
+import { validateVolumeSource } from "../src/api/volume-sources.js";
+import type { StatusCause } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
 const pods = registry.getByPlural("pods")!, volumes = registry.getByPlural("persistentvolumes")!;
@@ -78,4 +80,31 @@ test("legacy volume sources validate required fields, names and endpoint forms",
     "spec.quobyte.tenant", "spec.storageos.volumeName", "spec.storageos.volumeNamespace",
     "spec.storageos.secretRef.name", "spec.storageos.secretRef.namespace"]) assert.ok(fields.includes(field), field);
   assert.ok(causes.some((cause) => cause.field === "spec.quobyte.tenant" && cause.reason === "FieldValueRequired"));
+});
+
+test("volume sources validate iSCSI initiators, secret namespaces, and malformed items", () => {
+  const causes: StatusCause[] = [];
+  validateVolumeSource({ hostPath: "invalid" }, "spec.volumes[0]", causes, false, "data");
+  validateVolumeSource({ hostPath: {} }, "spec.volumes[1]", causes, false, "data");
+  validateVolumeSource({ hostPath: { path: "/data/../other", type: "Unknown" } }, "spec.volumes[2]", causes, false, "data");
+  validateVolumeSource({ secret: { secretName: "secret", items: [null, { key: "token", path: "token", mode: 1_000 }] } },
+    "spec.volumes[3]", causes, false, "data");
+  validateVolumeSource({ iscsi: {
+    targetPortal: "x".repeat(70), iqn: "iqn.2016-04.example.com:disk", lun: 0, initiatorName: "invalid",
+  } }, "spec.volumes[4]", causes, false, "data");
+  validateVolumeSource({ csi: {
+    driver: "example.com", volumeHandle: "disk", nodePublishSecretRef: { name: "secret", namespace: "Bad_Name" },
+  } }, "spec.volumes[5]", causes, true, "data");
+  validateVolumeSource({ emptyDir: { sizeLimit: "1Gi" } }, "spec.volumes[6]", causes, false, "data");
+  validateVolumeSource({ emptyDir: { sizeLimit: "-0" } }, "spec.volumes[7]", causes, false, "data");
+
+  for (const field of [
+    "spec.volumes[1].hostPath.path",
+    "spec.volumes[2].hostPath.path",
+    "spec.volumes[2].hostPath.type",
+    "spec.volumes[3].secret.items[1].mode",
+    "spec.volumes[4].iscsi.initiatorName",
+    "spec.volumes[4].iscsi.targetPortal",
+    "spec.volumes[5].csi.nodePublishSecretRef.namespace",
+  ]) assert.ok(causes.some((cause) => cause.field === field), field);
 });

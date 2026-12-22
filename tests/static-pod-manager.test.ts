@@ -99,7 +99,7 @@ test("file static Pods retain identity and replace their mirrors when the manife
   try {
     await mkdir(join(directory, "nested"));
     await writeFile(join(directory, ".ignored"), "invalid: [");
-    await writeFile(file, JSON.stringify(manifest("web")));
+    await writeFile(file, JSON.stringify(manifest("web", { tolerations: [{ operator: "Exists", effect: "NoExecute" }] })));
     await symlink(file, join(directory, ".hidden-link"));
     await manager.sync(signal);
     const initial = manager.getPods()[0];
@@ -189,6 +189,7 @@ test("invalid static manifests leave the running Pod untouched", async () => {
       [{ apiVersion: "v1", kind: "Pod", metadata: {} }, /metadata.name/],
       [manifest("Invalid_Name"), /DNS subdomain/],
       [manifest("web", { serviceAccountName: "app" }), /serviceAccountName/],
+      [manifest("web", { serviceAccount: "legacy" }), /serviceAccount/],
       [manifest("web", { imagePullSecrets: [{ name: "secret" }] }), /imagePullSecrets/],
       [manifest("web", { initContainers: [{ envFrom: [{ configMapRef: { name: "config" } }] }] }), /initContainers\[0\].envFrom/],
       [manifest("web", { ephemeralContainers: [{ env: [{ valueFrom: { secretKeyRef: {} } }] }] }), /ephemeralContainers\[0\].env/],
@@ -204,6 +205,61 @@ test("invalid static manifests leave the running Pod untouched", async () => {
     await writeFile(file, "kind: Pod\nkind: Pod\n");
     await assert.rejects(internal.syncOnce(signal), /unique/i);
     assert.deepEqual(state.terminated, []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("static Pod sync retains state while reporting recoverable runtime and mirror failures", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "static-pod-recovery-"));
+  const file = join(directory, "pod.json"), state = fixture();
+  const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker", manifestPath: file });
+  const errors: unknown[][] = [];
+  const reportError = console.error;
+  console.error = (...values: unknown[]) => { errors.push(values); };
+  try {
+    await writeFile(file, JSON.stringify(manifest("web")));
+    Object.assign(state.runtime, { async reconcile() { throw new Error("runtime unavailable"); } });
+    Object.assign(state.api, { async list() { throw new Error("mirror API unavailable"); } });
+    await manager.sync(signal);
+    assert.equal(manager.getPods()[0]?.metadata.name, "web-worker");
+    assert.deepEqual(errors.map(([message]) => String(message)), [
+      "static Pod system/web-worker runtime reconciliation failed",
+      "static Pod system/web-worker mirror synchronization failed",
+    ]);
+
+    const invalidFile = join(directory, "invalid.json");
+    await writeFile(invalidFile, "kind: Pod\nkind: Pod\n");
+    await new StaticPodManager(state.api, state.runtime, { nodeName: "worker", manifestPath: invalidFile }).sync(signal);
+    assert.equal(errors.length, 3);
+    assert.equal(errors[2]?.[0], "static Pod synchronization will retry");
+  } finally {
+    console.error = reportError;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("static Pod manifest paths reject non-file targets and retain unexpected stat errors", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "static-pod-paths-"));
+  const parentFile = join(directory, "not-a-directory");
+  const managerWithInternalSync = (manifestPath: string) => {
+    const state = fixture();
+    const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker", manifestPath });
+    return (manager as unknown as { syncOnce(signal: AbortSignal): Promise<void> }).syncOnce(signal);
+  };
+  try {
+    await writeFile(parentFile, "file");
+    await assert.rejects(managerWithInternalSync(join(parentFile, "pod.json")), /ENOTDIR/);
+    if (process.platform !== "win32") {
+      const socketPath = join(directory, "manifest.sock");
+      const server = createServer();
+      await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+      try {
+        await assert.rejects(managerWithInternalSync(socketPath), /not a regular file or directory/);
+      } finally {
+        await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      }
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -272,5 +328,104 @@ test("static Pod mirror synchronization tolerates deletion and creation races", 
     });
     const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker" });
     assert.equal(await internal(manager).ensureMirrorPod(pod, signal), undefined);
+  }
+});
+
+test("static Pod mirror creation reports name conflicts and handles raced mirror responses", async () => {
+  const pod = manifest("web-worker");
+  pod.metadata.annotations = { [hashAnnotation]: "current-hash" };
+  const ensure = (manager: StaticPodManager) => (manager as unknown as {
+    ensureMirrorPod(pod: KubernetesObject, signal: AbortSignal): Promise<KubernetesObject | undefined>;
+  }).ensureMirrorPod(pod, signal);
+
+  {
+    const state = fixture();
+    state.mirrors.set("system/web-worker", manifest("web-worker"));
+    const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker" });
+    await assert.rejects(ensure(manager), /already exists and is not a mirror Pod/);
+  }
+
+  for (const outcome of ["changed-mirror", "read-error"] as const) {
+    const state = fixture();
+    const api = state.api as unknown as {
+      list(path: string, ...args: unknown[]): Promise<{ items: KubernetesObject[] }>;
+      create(path: string, object: KubernetesObject, signal?: AbortSignal): Promise<KubernetesObject>;
+    };
+    let listCount = 0;
+    Object.assign(api, {
+      async list() {
+        listCount++;
+        if (listCount === 1) return { items: [] };
+        if (outcome === "read-error") throw new KubernetesApiError(503, "ServiceUnavailable", "mirror read unavailable");
+        const changed = structuredClone(pod);
+        changed.metadata.annotations = { [mirrorAnnotation]: "newer-hash" };
+        return { items: [changed] };
+      },
+      async create() { throw new KubernetesApiError(409, "Conflict", "mirror appeared during creation"); },
+    });
+    const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker" });
+    if (outcome === "read-error") await assert.rejects(ensure(manager), /mirror read unavailable/);
+    else assert.equal(await ensure(manager), undefined);
+  }
+});
+
+test("static Pod mirror cleanup drops stale entries and retries failed deletions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "static-pod-mirror-cleanup-"));
+  const file = join(directory, "pod.json"), state = fixture();
+  const manager = new StaticPodManager(state.api, state.runtime, { nodeName: "worker", manifestPath: file });
+  const internal = manager as unknown as { pendingMirrorDeletes: Map<string, unknown> };
+  const api = state.api as unknown as {
+    delete(path: string, options: { preconditions?: { uid?: string } }): Promise<void>;
+  };
+  const deleteMirror = api.delete.bind(state.api);
+  const capture = console.error;
+  const errors: unknown[] = [];
+  try {
+    await writeFile(file, JSON.stringify(manifest("web")));
+    await manager.sync(signal);
+    await deleteMirror("/api/v1/namespaces/system/pods/web-worker", {});
+    await rm(file);
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 0);
+
+    await writeFile(file, JSON.stringify(manifest("web")));
+    await manager.sync(signal);
+    await rm(file);
+    Object.assign(api, { async delete() { throw new KubernetesApiError(404, "NotFound", "mirror already disappeared"); } });
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 0);
+    Object.assign(api, { delete: deleteMirror });
+
+    await writeFile(file, JSON.stringify(manifest("web")));
+    await manager.sync(signal);
+    const replaced = state.mirrors.get("system/web-worker");
+    assert.ok(replaced);
+    replaced.metadata.annotations = { ...replaced.metadata.annotations, [mirrorAnnotation]: "newer-hash" };
+    state.mirrors.set("system/web-worker", replaced);
+    await rm(file);
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 0);
+
+    await writeFile(file, JSON.stringify(manifest("web")));
+    await manager.sync(signal);
+    await rm(file);
+    console.error = (...values: unknown[]) => { errors.push(values); };
+    Object.assign(api, { async delete() { throw new KubernetesApiError(500, "InternalError", "temporary delete failure"); } });
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 1);
+    assert.equal(errors.length, 1);
+
+    Object.assign(api, { async delete() { throw new KubernetesApiError(409, "Conflict", "mirror changed during deletion"); } });
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 1);
+    assert.equal(errors.length, 1);
+
+    Object.assign(api, { delete: deleteMirror });
+    await manager.sync(signal);
+    assert.equal(internal.pendingMirrorDeletes.size, 0);
+    assert.equal(state.mirrors.size, 0);
+  } finally {
+    console.error = capture;
+    await rm(directory, { recursive: true, force: true });
   }
 });

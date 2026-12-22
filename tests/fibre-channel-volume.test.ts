@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -121,15 +122,33 @@ test("Fibre Channel raw blocks and PersistentVolume claims use the discovered de
   const api = { get: async (path: string) => path.endsWith("/claim") ? claim : volume };
   const manager = new PodVolumeManager(api as unknown as KubernetesApiClient, fake.pods, {} as CsiNodePluginManager,
     "node", false, undefined, undefined, undefined, undefined, fake.mounter);
+  const inlinePod: KubernetesObject = { apiVersion: "v1", kind: "Pod",
+    metadata: { name: "inline-app", namespace: "ns", uid: "inline-pod-uid" },
+    spec: { volumes: [{ name: "inline-data", fc: { targetWWNs: ["500123456789abcd"], lun: 3, fsType: "ext4" } }] } };
   const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "app", namespace: "ns", uid: "pod-uid" },
     spec: { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "claim" } }] } };
   try {
+    const inline = await manager.prepare(inlinePod);
+    assert.deepEqual(inline.volumes.get("inline-data"), {
+      path: join(fake.pods, "inline-pod-uid", "volumes", "kubernetes.io~fc", "inline-data", "mount"),
+      kind: "fc", readOnly: false, selinuxRelabel: true,
+    });
+    await manager.cleanupPod("inline-pod-uid");
+
+    const mountsBeforeBlockClaim = fake.commands.filter((call) => call.command === "mount").length;
     const prepared = await manager.prepare(pod);
     assert.deepEqual(prepared.volumes.get("data"), { path: "/dev/dm-0", kind: "fc", readOnly: false, selinuxRelabel: false, block: true });
-    assert.equal(fake.commands.some((call) => call.command === "mount"), false);
+    assert.equal(fake.commands.filter((call) => call.command === "mount").length, mountsBeforeBlockClaim);
     await manager.cleanupPod("pod-uid");
     assert.equal(fake.commands.some((call) => call.command === "multipath"), true);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("orphaned volume scans tolerate an absent Pod data directory", async () => {
+  const podDataDirectory = join(tmpdir(), "missing-pod-volume-data-" + randomUUID());
+  const manager = new PodVolumeManager({} as KubernetesApiClient, podDataDirectory, {} as CsiNodePluginManager, "node", false);
+  assert.deepEqual(await manager.orphanedCsiPodUids(new Set()), []);
+  assert.deepEqual(await manager.orphanedPodVolumeUids(new Set()), []);
 });
 
 test("single-path Fibre Channel preserves mounted devices and applies ownership to a writable Pod", { skip: process.platform !== "linux" }, async () => {

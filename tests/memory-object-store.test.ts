@@ -26,6 +26,22 @@ test("memory storage rejects invalid event expiration TTLs", () => {
   assert.doesNotThrow(() => new MemoryObjectStore(10_000, 9_223_372_036));
 });
 
+test("memory storage validates history limits and keeps current reads with zero retention", async () => {
+  for (const limit of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new MemoryObjectStore(limit), /history limit must be a nonnegative integer/);
+  }
+
+  const store = new MemoryObjectStore(0);
+  try {
+    const created = await store.create(configMaps, configMap("retained-currently"));
+    assert.deepEqual((await store.listAtRevision(configMaps, "default", created.metadata.resourceVersion!)).items, [created]);
+    await assert.rejects(store.listAtRevision(configMaps, "default", "0"), apiError("Gone"));
+    await assert.rejects(store.watch({ resource: configMaps, resourceVersion: "0" }), apiError("Gone"));
+  } finally {
+    await store.close();
+  }
+});
+
 test("memory storage validates reads and reconstructs lists at retained revisions", async () => {
   const store = new MemoryObjectStore();
   assert.equal(await store.currentRevision(), "0");
@@ -95,6 +111,32 @@ test("memory storage validates reads and reconstructs lists at retained revision
   await store.close();
 });
 
+test("memory list snapshots reconstruct older revisions and honor their cursor", async () => {
+  const store = new MemoryObjectStore();
+  try {
+    const first = await store.create(configMaps, configMap("first"));
+    await store.create(configMaps, configMap("second"));
+    const historical = await store.openListSnapshot(configMaps, "default", {
+      limit: 1, revision: first.metadata.resourceVersion,
+    });
+    const oldNames: string[] = [];
+    for await (const page of historical.pages) oldNames.push(...page.map((object) => object.metadata.name!));
+    assert.deepEqual(oldNames, ["first"]);
+
+    const current = await store.openListSnapshot(configMaps, "default", {
+      limit: 1, after: { namespace: "default", name: "first" },
+    });
+    const laterNames: string[] = [];
+    for await (const page of current.pages) laterNames.push(...page.map((object) => object.metadata.name!));
+    assert.deepEqual(laterNames, ["second"]);
+
+    const empty = await store.openListSnapshot(registry.getByPlural("nodes")!, undefined, { limit: 1 });
+    const emptyPages: KubernetesObject[][] = [];
+    for await (const page of empty.pages) emptyPages.push(page);
+    assert.deepEqual(emptyPages, []);
+  } finally { await store.close(); }
+});
+
 test("memory transactions validate the whole batch before committing and reuse one revision", async () => {
   const store = new MemoryObjectStore();
   assert.deepEqual(await store.transact([]), []);
@@ -159,6 +201,31 @@ test("memory transactions validate the whole batch before committing and reuse o
   await store.close();
 });
 
+test("memory transactions publish one completion bookmark per changed resource", async () => {
+  const store = new MemoryObjectStore();
+  const configWatch = await store.watch({ resource: configMaps, allowBookmarks: true, bookmarkCompleteRevisions: true });
+  const secretWatch = await store.watch({ resource: secrets, allowBookmarks: true, bookmarkCompleteRevisions: true });
+  try {
+    const configEvents = configWatch.events[Symbol.asyncIterator]();
+    const secretEvents = secretWatch.events[Symbol.asyncIterator]();
+    const [configMapResult, secretResult] = await store.transact([
+      { type: "create", resource: configMaps, object: configMap("transaction-map") },
+      { type: "create", resource: secrets, object: {
+        apiVersion: "v1", kind: "Secret", metadata: { name: "transaction-secret", namespace: "default" },
+      } },
+    ]);
+    assert.equal(configMapResult?.metadata.resourceVersion, secretResult?.metadata.resourceVersion);
+    assert.equal((await configEvents.next()).value?.type, "ADDED");
+    assert.deepEqual((await configEvents.next()).value, { type: "BOOKMARK", revision: "1" });
+    assert.equal((await secretEvents.next()).value?.type, "ADDED");
+    assert.deepEqual((await secretEvents.next()).value, { type: "BOOKMARK", revision: "1" });
+  } finally {
+    configWatch.close();
+    secretWatch.close();
+    await store.close();
+  }
+});
+
 test("memory watches replay only matching changes and reject invalid, future, and compacted revisions", async () => {
   const store = new MemoryObjectStore();
   await store.create(configMaps, configMap("other-scope", "other"));
@@ -217,7 +284,16 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
     const event = await pending;
     assert.equal(event.value?.type, "BOOKMARK");
     assert.equal(event.value?.revision, "1");
+    const secondWatch = await store.watch({ resource: configMaps, allowBookmarks: true });
+    const plainWatch = await store.watch({ resource: configMaps });
     watch.close();
+    watch.close();
+    plainWatch.close();
+    assert.equal(intervalCleared, false);
+    const secondPending = secondWatch.events[Symbol.asyncIterator]().next();
+    bookmark?.();
+    assert.equal((await secondPending).value?.type, "BOOKMARK");
+    secondWatch.close();
     assert.equal(intervalCleared, true);
 
     const createdEvent = await store.create(events, {
@@ -225,6 +301,7 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
     });
     assert.ok(createdEvent.metadata.resourceVersion);
     assert.equal(timeouts.length, 1);
+    now += 500;
     const updatedEvent = await store.update(events, { ...createdEvent, reason: "Updated" }, createdEvent.metadata.resourceVersion);
     assert.equal(timeouts.length, 2);
     assert.equal(timeoutCleared, 1);
@@ -316,6 +393,76 @@ test("memory size estimates stop after the configured sample limit", async () =>
   }
   assert.ok(await store.estimatedAverageObjectSize(configMaps) > 0);
   await store.close();
+});
+
+test("memory watch event mutations cannot change stored or historical objects", async () => {
+  const store = new MemoryObjectStore();
+  const watch = await store.watch({ resource: configMaps, namespace: "default" });
+  const iterator = watch.events[Symbol.asyncIterator]();
+  try {
+    const created = await store.create(configMaps, configMap("immutable-watch", "default", "before"));
+    const added = (await iterator.next()).value;
+    assert.equal(added?.type, "ADDED");
+    if (added?.type === "ADDED") {
+      (added.object.data as Record<string, unknown>).value = "mutated-added-event";
+    }
+
+    const updated = await store.update(configMaps, configMap("immutable-watch", "default", "after"), created.metadata.resourceVersion);
+    const modified = (await iterator.next()).value;
+    assert.equal(modified?.type, "MODIFIED");
+    if (modified?.type === "MODIFIED") {
+      (modified.object.data as Record<string, unknown>).value = "mutated-current-event";
+      (modified.previous!.data as Record<string, unknown>).value = "mutated-previous-event";
+    }
+
+    assert.equal((await store.get(configMaps, "default", "immutable-watch"))?.data?.value, "after");
+    assert.equal((await store.listAtRevision(configMaps, "default", created.metadata.resourceVersion!)).items[0]?.data?.value, "before");
+    assert.equal((await store.listAtRevision(configMaps, "default", updated.metadata.resourceVersion!)).items[0]?.data?.value, "after");
+  } finally {
+    watch.close();
+    await store.close();
+  }
+});
+
+test("memory Pod versions isolate callers and retain history", async () => {
+  const store = new MemoryObjectStore();
+  const pods = registry.getByPlural("pods")!;
+  try {
+    const created = await store.create(pods, { apiVersion: "v1", kind: "Pod",
+      metadata: { name: "pod", namespace: "default" }, spec: { nodeName: "one", containers: [{ name: "app" }] } });
+    const updated = await store.update(pods, { ...created, status: { phase: "Running" } }, created.metadata.resourceVersion);
+    const [transaction] = await store.transact([{ type: "update", resource: pods,
+      object: { ...updated, status: { phase: "Pending" } }, expectedResourceVersion: updated.metadata.resourceVersion! }]);
+    assert.ok(transaction);
+    const changed = await store.update(pods, { ...transaction, spec: { nodeName: "two", containers: [{ name: "app" }] } },
+      transaction.metadata.resourceVersion);
+    created.spec!.nodeName = "mutated";
+    updated.spec!.nodeName = "mutated";
+    changed.spec!.nodeName = "mutated";
+    assert.equal((await store.listAtRevision(pods, "default", created.metadata.resourceVersion!)).items[0]?.spec?.nodeName, "one");
+    assert.equal((await store.listAtRevision(pods, "default", updated.metadata.resourceVersion!)).items[0]?.spec?.nodeName, "one");
+    assert.equal((await store.get(pods, "default", "pod"))?.spec?.nodeName, "two");
+  } finally { await store.close(); }
+});
+
+test("memory Pod updates preserve references shared between spec and status", async () => {
+  const store = new MemoryObjectStore();
+  const pods = registry.getByPlural("pods")!;
+  try {
+    const created = await store.create(pods, { apiVersion: "v1", kind: "Pod",
+      metadata: { name: "pod", namespace: "default" }, spec: { value: { count: 1 } } });
+    const shared = { count: 1 };
+    const updated = await store.update(pods, { ...created, spec: { value: shared }, status: { shared } }, created.metadata.resourceVersion);
+    assert.equal(updated.spec?.value, updated.status?.shared);
+    assert.notEqual(updated.spec?.value, shared);
+    const [transaction] = await store.transact([{ type: "update", resource: pods, object: updated,
+      expectedResourceVersion: updated.metadata.resourceVersion! }]);
+    assert.equal(transaction?.spec?.value, transaction?.status?.shared);
+    const stored = await store.get(pods, "default", "pod");
+    assert.equal(stored?.spec?.value, stored?.status?.shared);
+    shared.count = 2;
+    assert.deepEqual(stored?.spec?.value, { count: 1 });
+  } finally { await store.close(); }
 });
 
 test("memory transactions detect an operation that changes between validation and commit", async () => {

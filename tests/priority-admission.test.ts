@@ -54,3 +54,103 @@ test("PodGroup priority policy follows the feature setting", async () => {
     await assert.rejects(enabled.validateWrite(groups, second, undefined, "create"), /does not|must be/);
   } finally { await store.close(); }
 });
+
+test("priority admission validates submitted priority and preemption policy fields", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const pods = registry.getByPlural("pods")!, classes = registry.getByPlural("priorityclasses", "scheduling.k8s.io", "v1")!;
+  const admission = new PriorityAdmission(store, registry);
+  const pod = (spec: Record<string, unknown>): KubernetesObject => ({ apiVersion: "v1", kind: "Pod",
+    metadata: { name: "web" }, spec });
+  try {
+    await assert.rejects(admission.mutateForCreate(pods, pod({ preemptionPolicy: "Never" })), /does not match the default/);
+    await assert.rejects(admission.validateWrite(pods, pod({ priorityClassName: "missing" }), undefined, "create"),
+      /no PriorityClass/);
+
+    await store.create(classes, { apiVersion: classes.apiVersion, kind: classes.kind, metadata: { name: "fixed" },
+      value: 10, preemptionPolicy: "Never" });
+    await assert.rejects(admission.validateWrite(pods,
+      pod({ priorityClassName: "fixed", priority: 11, preemptionPolicy: "Never" }), undefined, "create"), /priority must match/);
+    await assert.rejects(admission.validateWrite(pods,
+      pod({ priorityClassName: "fixed", priority: 10, preemptionPolicy: "PreemptLowerPriority" }), undefined, "create"),
+    /preemptionPolicy must match/);
+
+    await store.create(classes, { apiVersion: classes.apiVersion, kind: classes.kind, metadata: { name: "unrestricted" }, value: 20 });
+    await assert.rejects(admission.validateWrite(pods,
+      pod({ priorityClassName: "unrestricted", priority: 20, preemptionPolicy: "Other" }), undefined, "create"),
+    /preemptionPolicy must be Never or PreemptLowerPriority/);
+
+    await store.create(classes, { apiVersion: classes.apiVersion, kind: classes.kind, metadata: { name: "z-default" },
+      value: 5, globalDefault: true });
+    await store.create(classes, { apiVersion: classes.apiVersion, kind: classes.kind, metadata: { name: "a-default" },
+      value: 5, globalDefault: true });
+    const selectedDefault = pod({});
+    await admission.mutateForCreate(pods, selectedDefault);
+    assert.equal(selectedDefault.spec?.priorityClassName, "a-default");
+  } finally { await store.close(); }
+});
+
+test("priority admission covers malformed shapes and unregistered PriorityClasses", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const pods = registry.getByPlural("pods")!, namespaces = registry.getByPlural("namespaces")!;
+  const classes = registry.getByPlural("priorityclasses", "scheduling.k8s.io", "v1")!;
+  const admission = new PriorityAdmission(store, registry);
+  const pod = (spec: unknown): KubernetesObject => ({ apiVersion: "v1", kind: "Pod", metadata: { name: "web" }, spec } as KubernetesObject);
+  const groupResource = registry.getByPlural("compositepodgroups", "scheduling.k8s.io", "v1alpha3");
+  assert.ok(groupResource);
+  try {
+    await admission.mutateForCreate(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "app" } });
+    await admission.mutateForCreate(pods, pod(null));
+    admission.mutateForUpdate(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "app" } },
+      { apiVersion: "v1", kind: "Namespace", metadata: { name: "app" } });
+    admission.mutateForUpdate(pods, pod(null), pod({ priority: 5 }));
+    admission.mutateForUpdate(pods, pod({}), pod(null));
+    admission.mutateForUpdate(pods, pod({ priority: 5, preemptionPolicy: "Never" }),
+      pod({ priority: 5, preemptionPolicy: "Never" }));
+    await admission.validateWrite(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name: "app" } }, undefined, "create");
+    await admission.validateWrite(pods, pod(null), undefined, "create");
+    await admission.validateWrite(pods, pod({}), pod(null), "update");
+
+    const defaultClass: KubernetesObject = { apiVersion: classes.apiVersion, kind: classes.kind,
+      metadata: { name: "default-priority" }, globalDefault: true, value: 80 };
+    await store.create(classes, defaultClass);
+    await admission.validateWrite(classes, { apiVersion: classes.apiVersion, kind: classes.kind,
+      metadata: { name: "ordinary-priority" }, value: 20, globalDefault: false }, undefined, "create");
+    const composite = { apiVersion: groupResource.apiVersion, kind: groupResource.kind,
+      metadata: { name: "work" }, spec: {} } as KubernetesObject;
+    await admission.mutateForCreate(groupResource, composite);
+    assert.deepEqual(composite.spec, { priorityClassName: "default-priority", priority: 80 });
+
+    const registryWithoutClasses = new Proxy(registry, {
+      get(target, property, receiver) {
+        if (property === "getByPlural") {
+          return (plural: string, group?: string, version?: string) => plural === "priorityclasses"
+            ? undefined : target.getByPlural(plural, group, version);
+        }
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    const withoutClasses = pod({});
+    await new PriorityAdmission(store, registryWithoutClasses).mutateForCreate(pods, withoutClasses);
+    assert.deepEqual(withoutClasses.spec, { priority: 0, preemptionPolicy: "PreemptLowerPriority" });
+
+    const internal = admission as unknown as {
+      defaultPriorityClass(items: KubernetesObject[]): KubernetesObject | undefined;
+    };
+    const malformedNames = [
+      { apiVersion: classes.apiVersion, kind: classes.kind, metadata: { name: 7 }, globalDefault: true, value: 10 },
+      { apiVersion: classes.apiVersion, kind: classes.kind, metadata: {}, globalDefault: true, value: 10 },
+    ] as unknown as KubernetesObject[];
+    assert.equal(internal.defaultPriorityClass(malformedNames), malformedNames[0]);
+  } finally { await store.close(); }
+});
+
+test("a malformed competing default PriorityClass still prevents another default", async () => {
+  const registry = new ResourceRegistry();
+  const classes = registry.getByPlural("priorityclasses", "scheduling.k8s.io", "v1")!;
+  const anonymousDefault = { apiVersion: classes.apiVersion, kind: classes.kind, metadata: {}, globalDefault: true } as KubernetesObject;
+  const store = { async list() { return { items: [anonymousDefault] }; } } as unknown as ConstructorParameters<typeof PriorityAdmission>[0];
+  const admission = new PriorityAdmission(store, registry);
+  const candidate: KubernetesObject = { apiVersion: classes.apiVersion, kind: classes.kind,
+    metadata: { name: "another-default" }, globalDefault: true };
+  await assert.rejects(admission.validateWrite(classes, candidate, undefined, "create"), /already marked as default/);
+});

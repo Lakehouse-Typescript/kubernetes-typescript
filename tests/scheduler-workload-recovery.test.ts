@@ -51,6 +51,25 @@ test("a PodGroup recovers after member priorities agree", async () => {
   } finally { await f.close(); }
 });
 
+test("a PodGroup waits for its minimum gang membership before binding", async () => {
+  const f = fixture();
+  try {
+    await f.node("worker", "a");
+    await f.store.create(f.groups, { apiVersion: "scheduling.k8s.io/v1beta1", kind: "PodGroup",
+      metadata: { name: "workers", namespace: "ns", uid: "workers" },
+      spec: { priority: 10, schedulingPolicy: { gang: { minCount: 2 } } } });
+    await f.pod("first", "workers", 10);
+
+    await f.scheduler.reconcile();
+    assert.equal((await f.get("first"))?.spec?.nodeName, undefined);
+
+    await f.pod("second", "workers", 10);
+    await f.scheduler.reconcile();
+    assert.equal((await f.get("first"))?.spec?.nodeName, "worker");
+    assert.equal((await f.get("second"))?.spec?.nodeName, "worker");
+  } finally { await f.close(); }
+});
+
 test("composite topology resumes after conflicting placements are removed", async () => {
   for (const conflictingNode of ["west", "unlabeled"]) {
     const f = fixture();

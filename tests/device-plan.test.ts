@@ -57,6 +57,9 @@ test("device hints prefer the smallest NUMA masks and allocation follows affinit
 
   const restored = new DevicePlan(pod([worker]), new Set([resource]), new Map([["pod", saved!]]), plugins, topology, undefined, async () => {});
   assert.equal(restored.needsAllocation, false);
+  const changedRequest = new DevicePlan(pod([container("worker", 1)]), new Set([resource]), new Map([["pod", saved!]]),
+    plugins, topology, undefined, async () => {});
+  assert.deepEqual(changedRequest.hints(container("worker", 1)), [[]]);
   await restored.allocateContainer(worker, [0]);
   assert.equal(allocated.length, 1);
   await assert.rejects(restored.allocateContainer(container("worker", 1)), /Device request changed/);
@@ -90,11 +93,32 @@ test("device plans handle unavailable capacity, cancellation and DRA-managed res
   await assert.rejects(cancelled.allocateWithoutCpu(), /cancelled/);
 
   const managed = pod([container("worker", 2)]);
-  managed.status = { extendedResourceClaimStatus: { requestMappings: [{ containerName: "worker", resourceName: resource }] } };
+  managed.status = { extendedResourceClaimStatus: { requestMappings: [
+    { containerName: "worker", resourceName: resource },
+    { containerName: "worker", resourceName: 42 },
+  ] } };
   const dra = new DevicePlan(managed, new Set([resource]), new Map(), plugins, topology, undefined, save);
   assert.equal(dra.needsAllocation, false);
   assert.deepEqual(dra.hints(), []);
   devices.clear();
   const noTopology = new DevicePlan(pod([container("worker", 1)]), new Set([resource]), new Map(), plugins, topology, undefined, save);
   assert.deepEqual(noTopology.hints(), [undefined]);
+  await noTopology.allocateContainer({ name: 1 });
+
+  const missingEndpoint = {
+    devices: () => new Map<string, PluginDevice>(),
+    endpoint: () => undefined,
+  } as unknown as DevicePluginConnections;
+  const unavailable = new DevicePlan(pod([container("worker", 1)]), new Set([resource]), new Map(), missingEndpoint,
+    topology, undefined, save);
+  await assert.rejects(unavailable.allocateWithoutCpu(), /Device plugin is unavailable/);
+});
+
+test("device resource request counts must be whole, non-negative, safe integers", () => {
+  const { plugins, topology } = fixture();
+  const create = (count: number) => new DevicePlan(pod([container("worker", count)]), new Set([resource]), new Map(),
+    plugins, topology, undefined, async () => undefined);
+  assert.throws(() => create(1.5), /Invalid device resource quantity/);
+  assert.throws(() => create(Number.MAX_SAFE_INTEGER + 1), /Device resource quantity is out of range/);
+  assert.throws(() => create(-1), /Invalid device resource quantity/);
 });

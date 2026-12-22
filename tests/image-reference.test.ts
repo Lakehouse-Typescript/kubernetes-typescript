@@ -23,7 +23,7 @@ test("image references follow normalized registry names and default tags", () =>
 test("invalid image references are rejected", () => {
   for (const image of ["", " nginx", "nginx ", "https://registry/app", "Uppercase", "team/App",
     "app:", "app::tag", "app:" + "a".repeat(129), "app@sha256:abc", "app@sha256:" + "A".repeat(64),
-    "app@" + "sha256:" + "a".repeat(64) + "@extra", "a//b", "a/../b", "a___b", "a".repeat(64)]) {
+    "app@" + "sha256:" + "a".repeat(64) + "@extra", "a//b", "a/../b", "a___b", "a".repeat(64), "a".repeat(256)]) {
     assert.throws(() => parseImageReference(image), /Invalid image reference/, image);
   }
 });

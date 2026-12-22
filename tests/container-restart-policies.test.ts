@@ -148,6 +148,38 @@ test("container recovery preserves CRI order when creation timestamps tie", asyn
   assert.deepEqual(f.calls, ["read:current"]);
 });
 
+test("container recovery treats empty CRI creation timestamps as zero", async () => {
+  const f = fixture("CONTAINER_RUNNING", "container");
+  f.containers[0]!.created_at = "";
+  f.containers.push({ id: "second", state: "CONTAINER_RUNNING", created_at: "", metadata: { name: "app", attempt: 2 },
+    labels: { "io.kubernetes.pod.uid": "uid", "io.kubernetes.container.type": "container" } });
+
+  const result = await f.ensure();
+
+  assert.equal(result.state, "running");
+  assert.deepEqual(f.calls, ["read:current"]);
+});
+
+test("container restart rules skip malformed entries and fall back after unknown actions", async () => {
+  const malformed = fixture("CONTAINER_EXITED", "container", 7);
+  const malformedResult = await malformed.ensure({ policy: "Never", spec: {
+    restartPolicy: "OnFailure",
+    restartPolicyRules: [
+      { action: "Restart" },
+      { action: "Restart", exitCodes: { operator: "In", values: "7" } },
+      { action: "Restart", exitCodes: { operator: "Unknown", values: [7] } },
+    ],
+  } });
+  assert.equal(malformedResult.state, "waiting");
+
+  const unknownAction = fixture("CONTAINER_EXITED", "container", 42);
+  const actionResult = await unknownAction.ensure({ policy: "Never", spec: {
+    restartPolicy: "OnFailure",
+    restartPolicyRules: [{ action: "Ignore", exitCodes: { operator: "In", values: [42] } }],
+  } });
+  assert.equal(actionResult.state, "waiting");
+});
+
 test("container recovery handles sparse specs and empty CRI lists", async () => {
   const missingName = fixture(undefined, "container");
   await assert.rejects(missingName.ensure({ spec: { name: undefined } }), /Container name and image are required/);

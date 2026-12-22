@@ -49,6 +49,41 @@ test("hard spread counts matching tenants and excludes nodes without the topolog
   } finally { await f.close(); }
 });
 
+test("spread selectors handle empty requirements, expressions, and missing match keys", async () => {
+  const cases: Array<{
+    name: string;
+    selector: Record<string, unknown>;
+    matchLabelKeys?: string[];
+    incomingLabels?: Record<string, string>;
+    residentLabels?: Record<string, string>;
+    expectedNode: string;
+  }> = [
+    { name: "empty selector", selector: {}, expectedNode: "east" },
+    { name: "expression-only selector", selector: { matchExpressions: [{ key: "app", operator: "In", values: ["web"] }] },
+      expectedNode: "west" },
+    { name: "active match key", selector: {}, matchLabelKeys: ["tenant"],
+      incomingLabels: { tenant: "one" }, residentLabels: { tenant: "one" }, expectedNode: "west" },
+    { name: "missing match key", selector: {}, matchLabelKeys: ["tenant"], expectedNode: "east" },
+  ];
+
+  for (const scenario of cases) {
+    const f = fixture();
+    try {
+      await f.node("east", "east");
+      await f.node("west", "west");
+      await f.pod("resident", { nodeName: "east" }, scenario.residentLabels ?? { app: "web" });
+      await f.pod("incoming", {
+        topologySpreadConstraints: [constraint({
+          labelSelector: scenario.selector,
+          ...(scenario.matchLabelKeys === undefined ? {} : { matchLabelKeys: scenario.matchLabelKeys }),
+        })],
+      }, scenario.incomingLabels ?? { app: "web" });
+      await f.scheduler.reconcile();
+      assert.equal(await f.get("incoming"), scenario.expectedNode, scenario.name);
+    } finally { await f.close(); }
+  }
+});
+
 test("spread domain counts honor node affinity and taint policies", async () => {
   for (const policy of ["affinity", "taints"] as const) {
     for (const honor of [true, false]) {
@@ -81,6 +116,28 @@ test("soft spread prefers the least populated topology and respects minimum doma
     await f.scheduler.reconcile();
     assert.equal(await f.get("hard"), undefined);
   } finally { await f.close(); }
+});
+
+test("hard spread keeps the minimum across domains and checks missing topology keys", async () => {
+  const f = fixture();
+  try {
+    await f.node("east", "east"); await f.node("west", "west");
+    await f.node("north", "north"); await f.node("unlabeled");
+    await f.pod("east-1", { nodeName: "east" }); await f.pod("east-2", { nodeName: "east" });
+    await f.pod("west-1", { nodeName: "west" }); await f.pod("north-1", { nodeName: "north" });
+    await f.pod("incoming", { topologySpreadConstraints: [constraint()] });
+    await f.scheduler.reconcile();
+    assert.ok(["west", "north"].includes(String(await f.get("incoming"))));
+  } finally { await f.close(); }
+
+  const unmatched = fixture();
+  try {
+    await unmatched.node("east", "east"); await unmatched.node("unlabeled");
+    await unmatched.pod("resident", { nodeName: "east" });
+    await unmatched.pod("incoming", { topologySpreadConstraints: [constraint()] }, { app: "other" });
+    await unmatched.scheduler.reconcile();
+    assert.equal(await unmatched.get("incoming"), "east");
+  } finally { await unmatched.close(); }
 });
 
 test("default spread derives selectors from Services and workload owners", async () => {

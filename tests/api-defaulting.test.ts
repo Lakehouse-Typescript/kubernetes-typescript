@@ -25,6 +25,30 @@ test("flow control defaults distinguish zero-valued integers from pointer fields
   assert.deepEqual(other.spec, {});
 });
 
+test("flow control defaulting skips unsupported kinds and missing queue configuration", () => {
+  const unsupported = object("flowcontrol.apiserver.k8s.io/v1", "Other", { limited: {} });
+  defaultFlowControlObject(unsupported, "flowcontrol.apiserver.k8s.io", unsupported.kind);
+  assert.deepEqual(unsupported.spec, { limited: {} });
+
+  const withoutLimited = object("flowcontrol.apiserver.k8s.io/v1", "PriorityLevelConfiguration", {});
+  defaultFlowControlObject(withoutLimited, "flowcontrol.apiserver.k8s.io", withoutLimited.kind);
+  assert.deepEqual(withoutLimited.spec, {});
+
+  const withoutLimitResponse = object("flowcontrol.apiserver.k8s.io/v1", "PriorityLevelConfiguration", {
+    limited: { limitResponse: "invalid" },
+  });
+  defaultFlowControlObject(withoutLimitResponse, "flowcontrol.apiserver.k8s.io", withoutLimitResponse.kind);
+  assert.deepEqual(withoutLimitResponse.spec, { limited: { limitResponse: "invalid", nominalConcurrencyShares: 30,
+    lendablePercent: 0 } });
+
+  const withoutQueuing = object("flowcontrol.apiserver.k8s.io/v1", "PriorityLevelConfiguration", {
+    limited: { limitResponse: { type: "Reject" } },
+  });
+  defaultFlowControlObject(withoutQueuing, "flowcontrol.apiserver.k8s.io", withoutQueuing.kind);
+  assert.deepEqual(withoutQueuing.spec?.limited, { limitResponse: { type: "Reject" }, nominalConcurrencyShares: 30,
+    lendablePercent: 0 });
+});
+
 test("autoscaler defaults preserve explicit scaling policies and version behavior", () => {
   const current = object("autoscaling/v2", "HorizontalPodAutoscaler", { minReplicas: 0, metrics: [], behavior: {
     scaleUp: { selectPolicy: "Min" }, scaleDown: { stabilizationWindowSeconds: 60 },

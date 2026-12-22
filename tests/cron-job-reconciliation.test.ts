@@ -50,6 +50,20 @@ test("CronJob creates the latest scheduled Job across a time zone change", async
   assert.equal((await get("backup")).status?.lastScheduleTime, "2025-03-30T01:15:00.000Z");
   await reconcile();
   assert.equal((await children()).length, 1);
+  await reconcile();
+  assert.equal((await children()).length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("CronJob catch-up selects the latest run after a long controller outage", async (context) => {
+  const { create, children, reconcile, errors } = fixture();
+  context.mock.method(Date, "now", () => Date.parse("2025-03-30T01:16:40Z"));
+  await create("catch-up", { schedule: "* * * * *" }, "2020-01-01T00:00:00Z");
+  await reconcile();
+
+  const [job] = await children();
+  assert.ok(job);
+  assert.equal(job.metadata.annotations?.["batch.kubernetes.io/cronjob-scheduled-timestamp"], "2025-03-30T03:16:00+02:00");
   assert.deepEqual(errors, []);
 });
 
@@ -122,4 +136,65 @@ test("CronJob honors deadlines, reports invalid schedules and handles name colli
   assert.equal((await get("collision")).status?.lastScheduleTime, undefined);
   assert.equal(errors.length, 1);
   assert.match(String(errors[0]), /invalid time zone/);
+});
+
+test("CronJob removes its deletion finalizer and leaves other finalizers in place", async () => {
+  const { store, cronJobs, jobs, reconcile, errors } = fixture();
+  const controllerFinalizer = "batch.kubernetes.io/cronjob-controller-cleanup";
+  await store.create(cronJobs, { apiVersion: "batch/v1", kind: "CronJob", metadata: {
+    name: "delete-me", namespace: "default", uid: "delete-me-uid", deletionTimestamp: "2025-03-30T01:00:00Z",
+    finalizers: [controllerFinalizer],
+  }, spec: { schedule: "* * * * *", jobTemplate: { spec: { template: { spec: { containers: [{ name: "task", image: "example" }] } } } } } });
+  await store.create(cronJobs, { apiVersion: "batch/v1", kind: "CronJob", metadata: {
+    name: "held", namespace: "default", uid: "held-uid", deletionTimestamp: "2025-03-30T01:00:00Z",
+    finalizers: [controllerFinalizer, "example.test/hold"],
+  }, spec: { schedule: "* * * * *", jobTemplate: { spec: { template: { spec: { containers: [{ name: "task", image: "example" }] } } } } } });
+
+  await reconcile();
+
+  assert.equal(await store.get(cronJobs, "default", "delete-me"), undefined);
+  const held = await store.get(cronJobs, "default", "held");
+  assert.deepEqual(held?.metadata.finalizers, ["example.test/hold"]);
+  assert.equal((await store.list(jobs, "default")).items.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("CronJob history pruning marks finalized Jobs for deletion and waits for their finalizers", async () => {
+  const { store, jobs, create, reconcile, errors } = fixture();
+  await create("archive", { suspend: true, successfulJobsHistoryLimit: 0 });
+  await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: {
+    name: "finished", namespace: "default", uid: "finished-uid", creationTimestamp: "2025-03-01T00:00:00Z",
+    finalizers: ["example.test/hold"], ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name: "archive", uid: "archive-uid", controller: true }],
+  }, status: { conditions: [{ type: "Complete", status: "True", lastTransitionTime: "2025-03-01T01:00:00Z" }] } });
+
+  await reconcile();
+  const deleting = await store.get(jobs, "default", "finished");
+  assert.ok(deleting?.metadata.deletionTimestamp);
+  assert.deepEqual(deleting?.metadata.finalizers, ["example.test/hold"]);
+  assert.equal(deleting?.metadata.deletionGracePeriodSeconds, 0);
+
+  await reconcile();
+  const stillDeleting = await store.get(jobs, "default", "finished");
+  assert.equal(stillDeleting?.metadata.deletionTimestamp, deleting?.metadata.deletionTimestamp);
+  assert.deepEqual(errors, []);
+});
+
+test("CronJob ownership indexes preserve namespace, kind and name checks", async () => {
+  const { store, jobs, create, get, reconcile, errors } = fixture();
+  try {
+    for (const name of ["a", "b", "c", "d"]) {
+      await create(name, { suspend: true });
+      await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: { namespace: "default", name: `${name}-job`,
+        ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name, uid: `${name}-uid`, controller: true }] },
+      status: { completionTime: "2025-01-01T00:00:00Z", conditions: [{ type: "Complete", status: "True" }] } });
+    }
+    for (const [namespace, kind, name] of [["default", "CronJob", "other"], ["default", "Job", "a"], ["other", "CronJob", "a"]]) {
+      await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: { namespace, name: `extra-${kind}-${name}`,
+        ownerReferences: [{ apiVersion: "batch/v1", kind, name, uid: "a-uid", controller: true }] },
+      status: { completionTime: "2026-01-01T00:00:00Z", conditions: [{ type: "Complete", status: "True" }] } });
+    }
+    await reconcile();
+    assert.deepEqual(errors, []);
+    for (const name of ["a", "b", "c", "d"]) assert.equal((await get(name)).status?.lastSuccessfulTime, "2025-01-01T00:00:00.000Z");
+  } finally { await store.close(); }
 });

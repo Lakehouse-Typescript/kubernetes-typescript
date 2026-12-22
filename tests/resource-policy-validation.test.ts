@@ -45,6 +45,24 @@ test("resource quotas validate quantities, scopes and status", () => {
     scopeSelector: "invalid" } }, quotas, "ns", { validateSchema: false })), ["spec.scopeSelector"]);
 });
 
+test("resource quotas reject malformed status and quantity maps with precise fields", () => {
+  const quotas = resource("resourcequotas");
+  checkFields(fields(() => validateResourceQuotaStatus({
+    apiVersion: "v1", kind: "ResourceQuota", metadata: { name: "budget" }, status: "invalid",
+  })), ["status"]);
+  assert.doesNotThrow(() => normalizeObject({ metadata: { name: "budget" }, spec: {
+    hard: { "requests.cpu": "1.5" },
+  } }, quotas, "ns", { validateSchema: false }));
+  checkFields(fields(() => normalizeObject({ metadata: { name: "budget" }, spec: {
+    hard: { "bad name": 1, "requests.cpu": "1.5", "example.com/device": "2.5" },
+  } }, quotas, "ns", { validateSchema: false })), [
+    "spec.hard[bad name]", "spec.hard[example.com/device]",
+  ]);
+  checkFields(fields(() => normalizeObject({ metadata: { name: "budget" }, spec: { hard: "invalid" } }, quotas, "ns", {
+    validateSchema: false,
+  })), ["spec.hard"]);
+});
+
 test("LimitRanges validate bounds, defaults and ratios", () => {
   const limits = resource("limitranges");
   const limit = (entries: unknown[]) => normalizeObject({ metadata: { name: "limits" }, spec: { limits: entries } }, limits, "ns");
@@ -79,6 +97,20 @@ test("node CIDRs and resize preemption settings validate independently", () => {
     podPreemptionPolicy: { disableResizePreemption: ["same", "same"] } })),
   ["spec.podCIDR", "spec.podCIDRs", "spec.podCIDRs[1]", "spec.podCIDRs[2]", "spec.podPreemptionPolicy.disableResizePreemption"]);
   checkFields(fields(() => node({ podPreemptionPolicy: "invalid" })), ["spec.podPreemptionPolicy"]);
+});
+
+test("Node rejects non-string, repeated-family and out-of-range Pod CIDRs", () => {
+  const nodes = resource("nodes");
+  assert.ok(nodes.validate);
+  checkFields(fields(() => nodes.validate!({
+    apiVersion: "v1", kind: "Node", metadata: { name: "node" },
+    spec: {
+      podCIDR: "10.0.0.0/24",
+      podCIDRs: [42, "10.0.0.0/33", "fd00::/64", "fd01::/64"],
+      podPreemptionPolicy: { disableResizePreemption: "invalid" },
+    },
+  })), ["spec.podCIDR", "spec.podCIDRs", "spec.podCIDRs[0]", "spec.podCIDRs[1]", "spec.podCIDRs[3]",
+    "spec.podPreemptionPolicy.disableResizePreemption"]);
 });
 
 test("quota selectors validate scope operators and resource compatibility", () => {

@@ -7,12 +7,13 @@ import type { KubernetesObject } from "../src/api/types.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 
 type Value = Record<string, unknown>;
-type Creation = { config: { mounts: Array<{ container_path: string; host_path: string }>; linux: {
+type Creation = { config: { metadata: { attempt: number }; mounts: Array<{ container_path: string; host_path: string }>; linux: {
   resources: Value; security_context: { namespace_options: Value } } } };
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "container-creation-"));
   const calls: string[] = [], creations: Creation[] = [];
+  const hookSignals: Array<AbortSignal | undefined> = [];
   let settingsError = false, imageError = false, emptyId = false, hookSuccess = true;
   let targetContainers: unknown[] = [];
   let configuredDeviceOptions: Value | undefined;
@@ -31,8 +32,9 @@ async function fixture() {
     async ensureImageForPod() { return imageError ? { reason: "ErrImagePull", message: "image unavailable" }
       : { reference: "sha256:image", runtimeHandler: "" }; },
     recordPodEvent(_pod: KubernetesObject, type: string, reason: string) { calls.push(type + "/" + reason); },
-    probeRunner: { async runLifecycle(action: { action: Value }) {
+    probeRunner: { async runLifecycle(action: { action: Value; signal?: AbortSignal }) {
       calls.push(action.action.exec === undefined ? "hook" : "exec-hook");
+      hookSignals.push(action.signal);
       return hookSuccess;
     } },
     cri: {
@@ -50,10 +52,18 @@ async function fixture() {
     Promise<{ state: string; status: Value; restartRequested?: boolean }> };
   const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "test", uid: "uid" },
     spec: { containers: [{ name: "app" }], terminationGracePeriodSeconds: 5 } };
-  const create = (spec: Value = {}, ephemeral = false, init = false, podIPs = ["10.2.0.3"], sandboxConfig: Value = {}) => runtime.createAndStartContainer(pod,
+  const create = (spec: Value = {}, ephemeral = false, init = false, podIPs = ["10.2.0.3"], sandboxConfig: Value = {},
+    signal?: AbortSignal) => runtime.createAndStartContainer(pod,
     { name: "app", image: "example/app:v1", ...spec }, "sandbox", sandboxConfig, "app", "web", "test", "uid", "example/app:v1",
-    {}, 0, init, {}, podIPs[0] ?? "", undefined, ephemeral, podIPs);
-  return { directory, calls, creations, pod, create, close: () => rm(directory, { recursive: true, force: true }),
+    {}, 0, init, {}, podIPs[0] ?? "", signal, ephemeral, podIPs);
+  const ensure = (previousStatus: Value) => (runtime as unknown as {
+    ensureContainer(pod: KubernetesObject, spec: Value, sandbox: string, config: Value, podName: string, namespace: string,
+      uid: string, init: boolean, volumes: Value, previousStatus: Value, ip: string, signal?: AbortSignal,
+      ephemeral?: boolean, resizeAdmitted?: boolean, ips?: string[]): Promise<{ status: Value }>;
+  }).ensureContainer(pod, { name: "app", image: "example/app:v1" }, "sandbox", {}, "web", "test", "uid", false, {},
+    previousStatus, "10.2.0.3", undefined, false, true, ["10.2.0.3"]);
+  return { directory, calls, creations, hookSignals, pod, create, close: () => rm(directory, { recursive: true, force: true }),
+    ensure,
     settingsError: () => { settingsError = true; }, imageError: () => { imageError = true; },
     configureDevices: (options: Value, names: string[]) => { configuredDeviceOptions = options; configuredDraDevices = names; },
     emptyId: () => { emptyId = true; }, targetAvailable: () => { targetContainers = [{ id: "target", created_at: "1", state: "CONTAINER_RUNNING",
@@ -76,6 +86,15 @@ test("container creation prepares Pod files, resources and running status", asyn
     const hosts = config.mounts.find((mount) => mount.container_path === "/etc/hosts")!;
     assert.match(await readFile(hosts.host_path, "utf8"), /10\.2\.0\.3/);
     assert.ok(config.mounts.some((mount) => mount.container_path === "/dev/termination-log"));
+  } finally { await f.close(); }
+});
+
+test("container creation advances the restart count after the prior container disappears", async () => {
+  const f = await fixture();
+  try {
+    const result = await f.ensure({ restartCount: 2, containerID: "containerd://previous", state: { running: {} } });
+    assert.equal(result.status.restartCount, 3);
+    assert.equal(f.creations[0]?.config.metadata.attempt, 3);
   } finally { await f.close(); }
 });
 
@@ -221,6 +240,19 @@ test("failed lifecycle hooks report warnings and stop the container", async () =
     assert.equal(result.restartRequested, true);
     assert.deepEqual(f.calls, ["create", "Normal/Created", "start", "Normal/Started", "exec-hook", "Warning/FailedPostStartHook",
       "exec-hook", "Warning/FailedPreStopHook", "stop"]);
+  } finally { await f.close(); }
+});
+
+test("preStop hooks combine the reconciliation signal with their timeout", async () => {
+  const f = await fixture();
+  const controller = new AbortController();
+  try {
+    f.hookSuccess(false);
+    await f.create({ lifecycle: { postStart: { exec: { command: ["true"] } }, preStop: { exec: { command: ["true"] } } } },
+      false, false, ["10.2.0.3"], {}, controller.signal);
+    assert.equal(f.hookSignals[0], controller.signal);
+    assert.notEqual(f.hookSignals[1], controller.signal);
+    assert.equal(f.hookSignals[1]?.aborted, false);
   } finally { await f.close(); }
 });
 

@@ -197,3 +197,159 @@ test("admission webhook policy handles condition failures, dry runs, and CONNECT
     await server.close();
   }
 });
+
+test("admission webhook label selectors cover expression operators and malformed shapes", async () => {
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  assert.ok(configurations);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  let invoked = 0;
+  access.callAdmissionWebhook = async (...args: unknown[]) => {
+    invoked++;
+    return args[5];
+  };
+  const scenarios: Array<{
+    selector: unknown;
+    labels?: unknown;
+    matches: boolean;
+  }> = [
+    { selector: { matchExpressions: [
+      { key: "app", operator: "In", values: ["web"] },
+      { key: "role", operator: "NotIn", values: ["admin"] },
+      { key: "app", operator: "Exists" },
+      { key: "missing", operator: "DoesNotExist" },
+    ] }, labels: { app: "web", role: "worker" }, matches: true },
+    { selector: { matchExpressions: [{ key: "app", operator: "In", values: ["other"] }] },
+      labels: { app: "web" }, matches: false },
+    { selector: { matchExpressions: [{ key: "role", operator: "NotIn", values: ["worker"] }] },
+      labels: { role: "worker" }, matches: false },
+    { selector: { matchExpressions: [{ key: "missing", operator: "Exists" }] }, labels: {}, matches: false },
+    { selector: { matchExpressions: [{ key: "app", operator: "DoesNotExist" }] }, labels: { app: "web" }, matches: false },
+    { selector: { matchExpressions: [{ key: "app", operator: "Unknown" }] }, labels: { app: "web" }, matches: false },
+    { selector: { matchExpressions: [null] }, labels: { app: "web" }, matches: false },
+    { selector: { matchLabels: "malformed", matchExpressions: "malformed" }, labels: { app: "web" }, matches: true },
+    { selector: "malformed", labels: { app: "web" }, matches: true },
+    { selector: { matchExpressions: [{ key: "missing", operator: "DoesNotExist" }] }, labels: "malformed", matches: true },
+  ];
+
+  try {
+    for (const [index, scenario] of scenarios.entries()) {
+      const name = `selector-case-${index}`;
+      await server.controllerStore.create(configurations, {
+        apiVersion: configurations.apiVersion,
+        kind: configurations.kind,
+        metadata: { name },
+        webhooks: [{
+          name: `selector-${index}.example.test`,
+          clientConfig: { url: "https://example.test/review" },
+          admissionReviewVersions: ["v1"],
+          sideEffects: "None",
+          failurePolicy: "Fail",
+          objectSelector: scenario.selector,
+          rules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["configmaps"] }],
+        }],
+      });
+      const candidate = {
+        ...object,
+        metadata: { ...object.metadata, labels: scenario.labels as Record<string, string> | undefined },
+      };
+      const previousCalls = invoked;
+      const result = await access.runAdmissionWebhooks("mutatingwebhookconfigurations", configMaps,
+        { group: "", version: "v1", resource: configMaps, namespace: "default", name: "app" },
+        "CREATE", candidate, undefined, user, false, undefined, []);
+      assert.equal(result, candidate);
+      assert.equal(invoked - previousCalls, scenario.matches ? 1 : 0, `selector case ${index}`);
+      await server.controllerStore.delete(configurations, undefined, name);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("admission namespace selectors handle current, old, and missing namespace objects", async () => {
+  const namespaces = registry.getByPlural("namespaces")!;
+  const nodes = registry.getByPlural("nodes")!;
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess & {
+    registry: ResourceRegistry;
+    admissionNamespaceSelectorMatches(...args: unknown[]): Promise<boolean>;
+  };
+  const currentNamespace: KubernetesObject = {
+    apiVersion: "v1", kind: "Namespace", metadata: { name: "default", labels: { team: "blue" } },
+  };
+  const namespaceRoute = { group: "", version: "v1", resource: namespaces, name: "default" };
+  const podRoute = { group: "", version: "v1", resource: configMaps, namespace: "default", name: "app" };
+  const matches = (...args: unknown[]) => access.admissionNamespaceSelectorMatches(...args);
+
+  try {
+    assert.equal(await matches(undefined, configMaps, podRoute, undefined, undefined), true);
+    assert.equal(await matches(null, configMaps, podRoute, undefined, undefined), true);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, namespaces, namespaceRoute, currentNamespace, undefined), true);
+    assert.equal(await matches({ matchExpressions: [{ key: "team", operator: "Exists" }] },
+      namespaces, namespaceRoute, undefined, currentNamespace), true);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, namespaces, namespaceRoute, undefined, undefined), false);
+    assert.equal(await matches({ matchExpressions: [{ key: "team", operator: "Exists" }] },
+      namespaces, namespaceRoute, { ...currentNamespace, metadata: { name: "default", labels: "invalid" as unknown as Record<string, string> } }, undefined), false);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, nodes,
+      { group: "", version: "v1", resource: nodes, name: "node" }, undefined, undefined), true);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, configMaps,
+      { group: "", version: "v1", resource: configMaps, name: "app" }, undefined, undefined), false);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, configMaps, podRoute, object, undefined), false);
+
+    await server.controllerStore.create(namespaces, currentNamespace);
+    assert.equal(await matches({ matchLabels: { team: "blue" } }, configMaps, podRoute, object, undefined), true);
+    assert.equal(await matches({ matchLabels: { team: "red" } }, configMaps, podRoute, object, undefined), false);
+
+    const originalRegistry = access.registry;
+    access.registry = { getByPlural: () => undefined } as unknown as ResourceRegistry;
+    try {
+      assert.equal(await matches({ matchLabels: { team: "blue" } }, configMaps, podRoute, object, undefined), false);
+    } finally {
+      access.registry = originalRegistry;
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("admission webhook Equivalent matching maps a custom resource to the configured version", async () => {
+  const definition = {
+    apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition", metadata: { name: "widgets.example.com" },
+    spec: { group: "example.com", scope: "Namespaced", names: { plural: "widgets", kind: "Widget" }, versions: [
+      { name: "v1", served: true, storage: false, schema: { openAPIV3Schema: { type: "object" } } },
+      { name: "v2", served: true, storage: true, schema: { openAPIV3Schema: { type: "object" } } },
+    ] },
+  };
+  const [v1, v2] = registry.registerCustomResourceDefinition(definition);
+  assert.ok(v1 && v2);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  let calls = 0;
+  access.webhookClient.target = async () => ({ url: "https://example.test/review" });
+  access.webhookClient.postReview = async (_target, review) => {
+    calls += 1;
+    return reviewFor(review);
+  };
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  assert.ok(configurations);
+  const webhook = {
+    name: "equivalent.example.test", clientConfig: { url: "https://example.test/review" }, admissionReviewVersions: ["v1"],
+    sideEffects: "None", failurePolicy: "Fail", matchPolicy: "Equivalent",
+    rules: [{ apiGroups: ["example.com"], apiVersions: ["v1"], operations: ["CREATE"], resources: ["widgets"] }],
+  };
+  const object: KubernetesObject = { apiVersion: "example.com/v2", kind: "Widget",
+    metadata: { name: "web", namespace: "default" } };
+  try {
+    await server.controllerStore.create(configurations, {
+      apiVersion: configurations.apiVersion, kind: configurations.kind, metadata: { name: "equivalent" }, webhooks: [webhook],
+    });
+    const result = await access.runAdmissionWebhooks("mutatingwebhookconfigurations", v2,
+      { group: "example.com", version: "v2", resource: v2, namespace: "default", name: "web" },
+      "CREATE", object, undefined, user, false, undefined, []);
+    assert.equal(result, object);
+    assert.equal(calls, 1);
+  } finally {
+    registry.removeCustomResourceDefinition("widgets.example.com");
+    await server.close();
+  }
+});

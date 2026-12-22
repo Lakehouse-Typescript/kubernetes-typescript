@@ -62,6 +62,91 @@ test("node statistics combine CRI, filesystem and volume reports for active Pods
   assert.equal(instance.resourceMetricsAvailable(), true);
 });
 
+test("resource-only node statistics retain resource metrics and omit storage and network data", async () => {
+  const current = pod("metrics");
+  current.status!.initContainerStatuses = [
+    { name: "app", state: { running: { startedAt: "init-start" } } },
+    { name: "init-1" }, { name: "init-2" }, { name: "init-3" }, { name: "init-4" }, { name: "init-5" },
+  ];
+  current.status!.containerStatuses = [
+    { name: "app", state: { running: { startedAt: "regular-start" } } },
+    { name: "worker", state: { running: { startedAt: "worker-start" } } },
+  ];
+  const worker = stat("metrics", "999");
+  worker.attributes.labels[nameLabel] = "worker";
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", activePods: new Map([["metrics", current]]),
+    csiVolumeReportsByPod: new Map([["metrics", { reports: { stats: [{ name: "data", usedBytes: 9n }] } }]]),
+    cri: {
+      async listContainerStats() { return { stats: [stat("metrics", "123"), worker] }; },
+      async listPodSandboxStats() { return { stats: [{ attributes: { labels: { [uidLabel]: "metrics" } }, linux: {
+        cpu: { usage_nano_cores: { value: "30" } }, memory: { available_bytes: { value: "500" } },
+        network: { default_interface: { name: "eth0", rx_bytes: { value: "9" } } },
+        process: { process_count: { value: "5" } },
+      } }] }; },
+    },
+  }) as unknown as PodRuntimeReconciler;
+
+  const summary = await instance.nodeStatsSummary("begin", true) as {
+    pods: Array<{ containers: Array<{ name: string; startTime: string; cpu?: unknown; memory?: unknown; rootfs?: unknown }>;
+      cpu?: unknown; memory?: unknown; network?: unknown; process_stats?: unknown; volume?: unknown }>;
+  };
+  assert.equal(summary.pods[0]?.containers[0]?.startTime, "init-start");
+  assert.equal(summary.pods[0]?.containers[1]?.startTime, "worker-start");
+  assert.ok(summary.pods[0]?.containers[0]?.cpu);
+  assert.ok(summary.pods[0]?.containers[0]?.memory);
+  assert.equal(summary.pods[0]?.containers[0]?.rootfs, undefined);
+  assert.ok(summary.pods[0]?.cpu);
+  assert.ok(summary.pods[0]?.memory);
+  assert.equal(summary.pods[0]?.network, undefined);
+  assert.equal(summary.pods[0]?.process_stats, undefined);
+  assert.equal(summary.pods[0]?.volume, undefined);
+});
+
+test("node statistics omit empty CRI values and retain optional counters", async () => {
+  const current = pod("sparse");
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", activePods: new Map([["sparse", current]]), csiVolumeReportsByPod: new Map(),
+    cri: {
+      async listContainerStats() { return { stats: [
+        { attributes: { labels: { [uidLabel]: "sparse", [nameLabel]: "empty" } },
+          memory: { timestamp: "1704067200000000000", usage_bytes: { value: "21" },
+            page_faults: { value: "4" }, major_page_faults: { value: "1" } },
+          writable_layer: { fs_id: { mountpoint: "" } } },
+        { attributes: { labels: { [uidLabel]: "sparse", [nameLabel]: "measured" } }, memory: {},
+          writable_layer: { fs_id: { mountpoint: "" }, used_bytes: { value: "5" }, inodes_used: { value: "2" } } },
+      ] }; },
+      async listPodSandboxStats() { return { stats: [
+        { attributes: { labels: { [uidLabel]: "sparse" } }, linux: {} },
+        { attributes: { labels: { [uidLabel]: "sparse" } }, linux: { network: { timestamp: "1704067200000000000" } } },
+        { attributes: { labels: { [uidLabel]: "sparse" } }, linux: { network: {
+          default_interface: { name: "eth0", rx_errors: { value: "2" }, tx_errors: { value: "3" } },
+          interfaces: [{ name: "eth1" }],
+        } } },
+      ] }; },
+    },
+  }) as unknown as PodRuntimeReconciler;
+
+  const summary = await instance.nodeStatsSummary("begin") as {
+    pods: Array<{ containers: Array<Record<string, unknown>>; network: Record<string, unknown> }>;
+  };
+  const containers = summary.pods[0]!.containers;
+  const empty = containers.find((container) => container.name === "empty")!;
+  const measured = containers.find((container) => container.name === "measured")!;
+  assert.deepEqual(empty.memory, {
+    time: "2024-01-01T00:00:00.000Z", usageBytes: 21n, pageFaults: 4n, majorPageFaults: 1n,
+  });
+  assert.equal(empty.rootfs, undefined);
+  const rootfs = measured.rootfs as Record<string, unknown>;
+  assert.equal(typeof rootfs.time, "string");
+  assert.equal(rootfs.usedBytes, 5n);
+  assert.equal(rootfs.inodesUsed, 2n);
+  assert.equal(summary.pods[0]?.network.name, "eth0");
+  assert.equal(summary.pods[0]?.network.rxErrors, 2n);
+  assert.equal(summary.pods[0]?.network.txErrors, 3n);
+  assert.deepEqual(summary.pods[0]?.network.interfaces, [{ name: "eth1" }]);
+});
+
 test("CRI statistics failures are reported once and recover on the next successful sample", async (context) => {
   const errors: unknown[][] = [];
   context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
@@ -146,6 +231,150 @@ test("unavailable storage samples do not evict Pods using incomplete totals", as
   assert.equal(errors.length, 1);
 });
 
+test("malformed CRI byte counters contribute zero to local storage accounting", async () => {
+  const current = pod("malformed-bytes");
+  const sample = stat("malformed-bytes", "10");
+  (sample.writable_layer.used_bytes as unknown as { value: unknown }).value = [];
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: {
+      async listContainerStats() { return { stats: [sample] }; },
+      async containerStatus() { return { status: { log_path: "" } }; },
+    },
+    volumeManager: { async pathUsage() { return 0n; }, async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+  const usage = await instance.enforceLocalStorageLimits([current]);
+  assert.equal(usage.get("malformed-bytes")?.imageFilesystemBytes, 0n);
+});
+
+test("unparseable CRI byte counters contribute zero to local storage accounting", async () => {
+  const current = pod("unparseable-bytes");
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: {
+      async listContainerStats() { return { stats: [stat("unparseable-bytes", "not-a-number")] }; },
+      async containerStatus() { return { status: { log_path: "" } }; },
+    },
+    volumeManager: { async pathUsage() { return 0n; }, async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+
+  const usage = await instance.enforceLocalStorageLimits([current]);
+
+  assert.equal(usage.get("unparseable-bytes")?.imageFilesystemBytes, 0n);
+});
+
+test("local storage accounting skips incomplete identities and stops when sampling is cancelled", async () => {
+  const current = pod("fallback-name");
+  current.spec!.containers = [{ resources: { limits: { "ephemeral-storage": "1Ki" } } }];
+  const fallback = stat("fallback-name", "10");
+  delete (fallback.attributes.labels as Record<string, string | undefined>)[nameLabel];
+  Object.assign(fallback.attributes, { id: undefined, metadata: { name: "app" } });
+  const emptyName = stat("fallback-name", "50");
+  emptyName.attributes.labels[nameLabel] = "";
+  const malformed = { attributes: null };
+  const missingIdentity: KubernetesObject = { apiVersion: "v1", kind: "Pod",
+    metadata: { uid: "missing-fields", name: "missing-fields", namespace: "default" } };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: { async listContainerStats() { return { stats: [malformed, fallback, emptyName] }; } },
+    volumeManager: { async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+  const clearCacheTimer = (reconciler: PodRuntimeReconciler) => {
+    const cache = (reconciler as unknown as { containerLogPaths?: { expiry: NodeJS.Timeout } }).containerLogPaths;
+    if (cache !== undefined) clearTimeout(cache.expiry);
+  };
+  try {
+    const usage = await instance.enforceLocalStorageLimits([current, missingIdentity]);
+    assert.deepEqual(usage.get("fallback-name"), { memoryBytes: 200n, imageFilesystemBytes: 10n });
+    assert.equal(usage.has("missing-fields"), false);
+  } finally {
+    clearCacheTimer(instance);
+  }
+
+  const controller = new AbortController();
+  const cancelled = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: { async listContainerStats() { controller.abort(); return { stats: [stat("cancelled-after-stats", "10")] }; },
+      async containerStatus() { assert.fail("cancelled sampling should not inspect container logs"); } },
+    volumeManager: { async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+  try {
+    assert.equal((await cancelled.enforceLocalStorageLimits([pod("cancelled-after-stats")], controller.signal)).size, 0);
+  } finally {
+    clearCacheTimer(cancelled);
+  }
+});
+
+test("local storage accounting reuses cached logs and ignores orphan stats during lookup", async () => {
+  const cachedPod = pod("cached-logs");
+  const withoutStats = pod("no-stats");
+  const cachedSample = stat("cached-logs", "100");
+  cachedSample.attributes.id = "cached-container-id";
+  const orphanSample = stat("orphan", "50");
+  orphanSample.attributes.id = "orphan-container-id";
+  const cachedKey = "cached-logs\0cached-container-id\0app";
+  const paths = new Map<string, string | undefined>([
+    [cachedKey, "/cached/0.log"],
+    ["stale\0container-id\0app", "/stale/0.log"],
+  ]);
+  const expiry = setTimeout(() => undefined, 60_000);
+  expiry.unref();
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    containerLogPaths: { active: true, expiresAt: Date.now() + 30_000, paths, expiry },
+    cri: { async listContainerStats() { return { stats: [cachedSample, orphanSample] }; },
+      async containerStatus() { assert.fail("cached or orphan log paths should not trigger status calls"); } },
+    volumeManager: { async pathUsage() { return 10n; }, async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+
+  try {
+    const usage = await instance.enforceLocalStorageLimits([cachedPod, withoutStats]);
+    assert.equal(paths.size, 1);
+    assert.equal(paths.has(cachedKey), true);
+    assert.deepEqual(usage.get("cached-logs"), { memoryBytes: 200n, imageFilesystemBytes: 100n, nodeFilesystemBytes: 10n });
+    assert.deepEqual(usage.get("no-stats"), { memoryBytes: 0n, imageFilesystemBytes: 0n, nodeFilesystemBytes: 0n });
+    assert.equal(usage.get("orphan")?.imageFilesystemBytes, 50n);
+  } finally {
+    clearTimeout(expiry);
+  }
+});
+
+test("local storage accounting stops before the next Pod after cancellation during volume lookup", async () => {
+  const controller = new AbortController();
+  const first = pod("first-volume");
+  const second = pod("second-volume");
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: { async listContainerStats() { return { stats: [] }; } },
+    volumeManager: { async localVolumeUsage(current: KubernetesObject) {
+      if (current.metadata.uid === "first-volume") controller.abort();
+      return [];
+    } },
+  }) as unknown as PodRuntimeReconciler;
+  try {
+    const usage = await instance.enforceLocalStorageLimits([first, second], controller.signal);
+    assert.equal(usage.has("first-volume"), true);
+    assert.equal(usage.has("second-volume"), false);
+  } finally {
+    const cache = (instance as unknown as { containerLogPaths?: { expiry: NodeJS.Timeout } }).containerLogPaths;
+    if (cache !== undefined) clearTimeout(cache.expiry);
+  }
+});
+
+test("container status cancellation propagates during local storage usage sampling", async () => {
+  const current = pod("cancelled-log");
+  const controller = new AbortController();
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: {
+      async listContainerStats() { return { stats: [stat("cancelled-log", "10")] }; },
+      async containerStatus() { controller.abort(); throw new Error("request cancelled"); },
+    },
+    volumeManager: { async pathUsage() { return 10n; }, async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+  await assert.rejects(instance.enforceLocalStorageLimits([current], controller.signal), /request cancelled/);
+});
+
 test("local storage accounting includes restartable init containers and deduplicates log directories", async () => {
   const sidecar = pod("sidecar"), restarted = pod("restarted"), incomplete = pod("incomplete");
   sidecar.spec!.initContainers = [{ name: "helper", restartPolicy: "Always",
@@ -198,6 +427,10 @@ test("node pressure selects eligible Pods by resource usage and priority", async
   assert.match(evicted[3]![1], /process ID capacity/);
   await instance.evictForNodePressure(candidates, "memory", usage, new Map(), AbortSignal.abort());
   assert.equal(evicted.length, 4);
+
+  const missingCounts = [pod("unknown-a"), pod("unknown-b"), pod("known-count")];
+  await instance.evictForNodePressure(missingCounts, "pid", new Map(), new Map([["known-count", 5]]));
+  assert.equal(evicted.at(-1)?.[0], "unknown-a");
 });
 
 test("CPU sets are updated only when a running container's allocation changes", async () => {

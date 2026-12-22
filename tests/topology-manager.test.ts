@@ -29,6 +29,18 @@ test("closest NUMA policy uses distance to break equally sized hints", () => {
   assert.deepEqual(masks, [[0], [1], [0, 1]]);
 });
 
+test("best-effort topology merge prefers the narrowest conflicting unpreferred hint", () => {
+  const policy = manager("best-effort");
+  assert.deepEqual(policy.merge([
+    [{ nodes: [0, 1, 2], preferred: false }, { nodes: [0, 1], preferred: false }],
+    [{ preferred: false }],
+  ]), [0, 1]);
+  assert.deepEqual(policy.merge([
+    [{ nodes: [0, 1], preferred: false }],
+    [{ nodes: [0], preferred: false }, { nodes: [0, 1], preferred: false }],
+  ]), [0, 1]);
+});
+
 test("CPU hints account for available and reusable CPUs", () => {
   const cpus = new Map<number, CpuInfo>(Array.from({ length: 6 }, (_, id) => [id,
     { id, socket: Math.floor(id / 2), numa: Math.floor(id / 2), core: String(id), cache: String(Math.floor(id / 2)) }]));
@@ -46,4 +58,13 @@ test("topology manager validates policy options", async () => {
   await assert.rejects(TopologyManager.create({ policyOptions: { unknown: "true" } }), /Unknown/);
   await assert.rejects(TopologyManager.create({ policyOptions: { "prefer-closest-numa-nodes": "yes" } }), /boolean/);
   await assert.rejects(TopologyManager.create({ policyOptions: { "max-allowable-numa-nodes": "7" } }), /at least 8/);
+});
+
+test("topology manager loads system NUMA distances when closest-node preference is enabled", {
+  skip: process.platform !== "linux",
+}, async () => {
+  const policy = await TopologyManager.create({ policy: "best-effort",
+    policyOptions: { "prefer-closest-numa-nodes": "true" } });
+  assert.ok(policy.nodeIds.length > 0);
+  assert.deepEqual(policy.merge([[{ preferred: true }]]), policy.nodeIds);
 });

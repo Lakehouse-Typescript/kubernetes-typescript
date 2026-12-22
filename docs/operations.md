@@ -357,9 +357,11 @@ The API server listens on 127.0.0.1:6443 by default and connects to etcd at
 http://127.0.0.1:2379. Set `ETCD_ENDPOINTS` to a comma-separated list of etcd client
 URLs, `ETCD_AUTH_TOKEN` for etcd authentication, and `KUBERNETES_STORAGE_PREFIX` to
 choose the key prefix. Set `KUBERNETES_API_BIND` and `KUBERNETES_API_PORT` to change the
-API address. Set `KUBERNETES_TLS_CERT_FILE` and `KUBERNETES_TLS_KEY_FILE` together to
-serve HTTPS. Pod streaming uses the Node's advertised kubelet endpoint (port `10250` by
-default) over HTTPS. Set `KUBERNETES_API_NODE_BEARER_TOKEN` to the same value as
+API address. Set `KUBERNETES_API_CORS_ALLOWED_ORIGINS` to a comma-separated set of
+browser origins to return CORS headers for those origins. Set `KUBERNETES_TLS_CERT_FILE`
+and `KUBERNETES_TLS_KEY_FILE` together to serve HTTPS. Pod streaming uses the Node's
+advertised kubelet endpoint (port `10250` by default) over HTTPS. Set
+`KUBERNETES_API_NODE_BEARER_TOKEN` to the same value as
 `KUBERNETES_NODE_STATS_BEARER_TOKEN`, `KUBERNETES_API_NODE_TLS_CA_FILE` to trust a
 private node certificate authority, and `KUBERNETES_API_NODE_PORT` to override the
 advertised port, `KUBERNETES_API_NODE_SCHEME` to select HTTP or HTTPS for the node
@@ -429,6 +431,9 @@ ordinary requests drain; new requests receive `429` with `Retry-After: 1` and
 `KUBERNETES_SHUTDOWN_WATCH_TERMINATION_GRACE_PERIOD_MS` milliseconds to finish (default
 `60000`), bounded by `KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS` (default `30000`). The server
 closes remaining connections when the grace deadline expires.
+If cleanup remains pending five seconds after the delay and grace period, storage is
+closed. The process exits with status 1 if cleanup still has not finished after another
+five seconds.
 
 ## API security and auditing
 
@@ -587,6 +592,12 @@ secrets when the Pod has none. Configure `KUBERNETES_ROOT_CA_FILE` with the PEM 
 bundle used to verify the API server. The root CA publisher maintains the
 `kube-root-ca.crt` ConfigMap in each active namespace. Configure the signing key and
 issuer below to issue the projected tokens.
+When the CA file is configured, it must contain a PEM certificate bundle. With
+no CA file configured, existing root CA ConfigMaps remain under their current management.
+The service account controller creates and restores the `default` account in active
+namespaces. The cluster entrypoint runs this controller with the controller manager.
+Embedded API servers run it locally by default. Set `embeddedServiceAccountController`
+to `false` when supplying a separate controller manager.
 
 Enable ServiceAccount JWTs with `KUBERNETES_SERVICE_ACCOUNT_SIGNING_KEY_FILE` and
 `KUBERNETES_SERVICE_ACCOUNT_ISSUER`. Set `KUBERNETES_API_AUDIENCES` to a comma-separated

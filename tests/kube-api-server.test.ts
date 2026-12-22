@@ -7,26 +7,66 @@ import { join } from "node:path";
 import test from "node:test";
 import { record } from "../src/api/json.js";
 import { ApiError } from "../src/api/errors.js";
+import { foregroundDeletionFinalizer, orphanDependentsFinalizer } from "../src/api/finalizers.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import { ApiPriorityAndFairnessError } from "../src/server/api-priority-and-fairness.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { StoreTransactionOperation, StoreWatchEvent, WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
 
 class FailingConfigMapWatchStore extends MemoryObjectStore {
+  constructor(private readonly failure: Error = new Error("synthetic watch stream failure")) { super(); }
+
   override async watch(options: WatchOptions): Promise<WatchSubscription> {
     const subscription = await super.watch(options);
     if (options.resource.plural !== "configmaps") return subscription;
+    const failure = this.failure;
     return {
       initial: subscription.initial,
       resourceVersion: subscription.resourceVersion,
       events: {
         [Symbol.asyncIterator](): AsyncIterator<StoreWatchEvent> {
-          return { next: async () => { throw new Error("synthetic watch stream failure"); } };
+          return { next: async () => { throw failure; } };
         },
       },
       close: () => subscription.close(),
     };
+  }
+}
+
+class BookmarkingConfigMapWatchStore extends MemoryObjectStore {
+  override async watch(options: WatchOptions): Promise<WatchSubscription> {
+    const subscription = await super.watch(options);
+    if (options.resource.plural !== "configmaps") return subscription;
+    const events = (async function* () {
+      yield { type: "BOOKMARK", revision: subscription.resourceVersion } as const;
+      yield* subscription.events;
+    })();
+    return { ...subscription, events, close: () => subscription.close() };
+  }
+}
+
+class AlreadyExistsBootstrapStore extends MemoryObjectStore {
+  readonly racedResources = new Set<string>();
+
+  override async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
+    const results = await super.transact(operations);
+    for (const operation of operations) {
+      if (operation.type !== "create") continue;
+      const { resource, object } = operation;
+      const name = object.metadata.name ?? "";
+      const key = resource.plural + "/" + name;
+      const bootstrappedName = resource.plural === "namespaces" && ["default", "kube-node-lease", "kube-public", "kube-system"].includes(name) ||
+        resource.plural === "priorityclasses" && ["system-cluster-critical", "system-node-critical"].includes(name) ||
+        resource.plural === "services" && ["kubernetes", "kube-dns"].includes(name) ||
+        resource.plural === "configmaps" && name === "extension-apiserver-authentication";
+      if (bootstrappedName && !this.racedResources.has(key)) {
+        this.racedResources.add(key);
+        throw new ApiError("AlreadyExists", "a concurrent startup writer created " + name);
+      }
+    }
+    return results;
   }
 }
 
@@ -215,6 +255,40 @@ test("updates and patches honor duplicate field validation", async () => {
       "application/vnd.kubernetes.protobuf", {});
     assert.equal(invalidProtobuf.status, 400, invalidProtobuf.body);
     assert.match(invalidProtobuf.body, /not valid Kubernetes Protobuf/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("field validation warnings bound long labels and reject repeated modes", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const port = (server as unknown as { server: { address(): { port: number } } }).server.address().port;
+  const collection = `http://127.0.0.1:${port}/api/v1/namespaces/default/configmaps`;
+  const headers = { authorization: "Bearer admin-token", "content-type": "application/json" };
+  try {
+    const unknownFields = Object.fromEntries([
+      ["a".repeat(300), "long field"],
+      ...Array.from({ length: 48 }, (_, index) => [`unknown_${index}_` + "x".repeat(120), "extra"]),
+    ]);
+    const response = await fetch(collection + "?fieldValidation=Warn", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: { name: "warnings" }, ...unknownFields }),
+    });
+    assert.equal(response.status, 201, await response.clone().text());
+    const warning = response.headers.get("warning") ?? "";
+    assert.match(warning, /unknown field/);
+    assert.ok(warning.includes("..."), "long field paths should be shortened in warning headers");
+    assert.match(warning, /additional warnings omitted/);
+
+    const repeatedMode = await fetch(collection + "?fieldValidation=Warn&fieldValidation=Strict", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: { name: "repeated-mode" } }),
+    });
+    assert.equal(repeatedMode.status, 400, await repeatedMode.clone().text());
+    assert.match(await repeatedMode.text(), /fieldValidation must be Ignore, Warn, or Strict/);
   } finally {
     await server.close();
   }
@@ -493,6 +567,51 @@ test("watch stream errors return a Kubernetes InternalError event and close the 
   }
 });
 
+test("watch stream errors preserve Kubernetes API error status", async () => {
+  const registry = new ResourceRegistry();
+  const store = new FailingConfigMapWatchStore(new ApiError("Gone", "watch resource version expired"));
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await getJson(address.port, "/api/v1/namespaces/default/configmaps?watch=1", "admin-token");
+    assert.equal(response.status, 200);
+    const event = record(JSON.parse(response.body));
+    assert.equal(event?.type, "ERROR");
+    assert.equal(record(event?.object)?.reason, "Gone");
+    assert.equal(record(event?.object)?.code, 410);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("watch streams send initial and live bookmarks until their timeout", async () => {
+  const registry = new ResourceRegistry();
+  const store = new BookmarkingConfigMapWatchStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await getJson(address.port,
+      "/api/v1/namespaces/default/configmaps?watch=1&allowWatchBookmarks=true&timeoutSeconds=1", "admin-token");
+    assert.equal(response.status, 200);
+    const events = response.body.trim().split("\n").map((line) => record(JSON.parse(line)));
+    assert.equal(events.length, 2);
+    assert.equal(events[0]?.type, "BOOKMARK");
+    assert.deepEqual(record(record(events[0]?.object)?.metadata)?.annotations, { "k8s.io/initial-events-end": "true" });
+    assert.equal(events[1]?.type, "BOOKMARK");
+    assert.equal(record(record(events[1]?.object)?.metadata)?.annotations, undefined);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
 test("watch with initial events rejects a future resource version", async () => {
   const registry = new ResourceRegistry();
   const store = new MemoryObjectStore();
@@ -597,6 +716,42 @@ test("API request handling maps errors and preserves already-finished responses"
   }
 });
 
+test("API server returns priority-fairness identity and retry headers on rejected admission", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const internal = server as unknown as {
+    apiPriorityAndFairness: { admit: (...args: unknown[]) => Promise<unknown> };
+  };
+  let requestCount = 0;
+  internal.apiPriorityAndFairness.admit = async () => {
+    const error = new ApiPriorityAndFairnessError("request was rejected", "flow-schema-uid", "priority-level-uid");
+    if (requestCount++ === 0) error.details.retryAfterSeconds = 3;
+    else delete error.details.retryAfterSeconds;
+    throw error;
+  };
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+  try {
+    const response = await fetch(`http://127.0.0.1:${address.port}/healthz`, {
+      headers: { authorization: "Bearer admin-token" },
+    });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("x-kubernetes-pf-flowschema-uid"), "flow-schema-uid");
+    assert.equal(response.headers.get("x-kubernetes-pf-prioritylevel-uid"), "priority-level-uid");
+    assert.equal(response.headers.get("retry-after"), "3");
+    assert.match(await response.text(), /request was rejected/);
+
+    const withoutRetryDetail = await fetch(`http://127.0.0.1:${address.port}/healthz`, {
+      headers: { authorization: "Bearer admin-token" },
+    });
+    assert.equal(withoutRetryDetail.status, 429);
+    assert.equal(withoutRetryDetail.headers.get("retry-after"), "1");
+  } finally {
+    await server.close();
+  }
+});
+
 test("API server releases startup resources when the listener cannot bind", async () => {
   const first = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   await first.listen();
@@ -612,7 +767,29 @@ test("API server releases startup resources when the listener cannot bind", asyn
   }
 });
 
-test("API server preflight requests expose allowed headers and keep proxy routes authenticated", async () => {
+test("API startup continues after another replica wins bootstrap creates", async () => {
+  const registry = new ResourceRegistry(), store = new AlreadyExistsBootstrapStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  try {
+    await server.listen();
+    for (const [plural, names] of [
+      ["namespaces", ["default", "kube-node-lease", "kube-public", "kube-system"]],
+      ["priorityclasses", ["system-cluster-critical", "system-node-critical"]],
+      ["services", ["kubernetes", "kube-dns"]],
+      ["configmaps", ["extension-apiserver-authentication"]],
+    ] as const) {
+      for (const name of names) assert.ok(store.racedResources.has(plural + "/" + name), `${plural}/${name} should race once`);
+    }
+    assert.ok(await store.get(registry.getByPlural("namespaces")!, undefined, "default"));
+    assert.ok(await store.get(registry.getByPlural("services")!, "default", "kubernetes"));
+    assert.ok(await store.get(registry.getByPlural("configmaps")!, "kube-system", "extension-apiserver-authentication"));
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("API server keeps CORS disabled by default and honors configured origins", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   await server.listen();
   const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
@@ -631,20 +808,198 @@ test("API server preflight requests expose allowed headers and keep proxy routes
   });
   try {
     const preflight = await send("/api/v1/pods", "OPTIONS", {
+      origin: "https://ui.example.test",
       "access-control-request-method": "GET",
       "access-control-request-headers": "X-Sample, Impersonate-Extra-Team",
     });
     assert.equal(preflight.status, 204);
-    assert.match(String(preflight.headers["access-control-allow-headers"]), /impersonate-extra-team/);
+    assert.equal(preflight.headers["access-control-allow-origin"], undefined);
 
     assert.equal((await send("/healthz", "OPTIONS")).status, 204);
     assert.equal((await send("/api/v1/namespaces/default/pods/web/proxy", "OPTIONS")).status, 403);
     const auditedRequest = await send("/healthz", "GET", { "audit-id": "request-audit-id" });
     assert.equal(auditedRequest.status, 200);
     assert.equal(typeof auditedRequest.headers["x-kubernetes-request-id"], "string");
+
+    const allowlistedServer = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token",
+      corsAllowedOrigins: ["https://ui.example.test"] });
+    await allowlistedServer.listen();
+    try {
+      const allowlistedAddress = allowlistedServer.address;
+      assert.ok(allowlistedAddress);
+      const allowed = await fetch(`http://127.0.0.1:${allowlistedAddress.port}/api/v1/pods`, { method: "OPTIONS", headers: {
+        origin: "https://ui.example.test", "access-control-request-method": "GET",
+        "access-control-request-headers": "X-Sample, Impersonate-Extra-Team",
+      } });
+      assert.equal(allowed.status, 204);
+      assert.equal(allowed.headers.get("access-control-allow-origin"), "https://ui.example.test");
+      assert.match(String(allowed.headers.get("access-control-allow-headers")), /impersonate-extra-team/);
+      assert.match(String(allowed.headers.get("vary")), /Origin/);
+
+      const denied = await fetch(`http://127.0.0.1:${allowlistedAddress.port}/api/v1/pods`, { method: "OPTIONS", headers: {
+        origin: "https://other.example.test", "access-control-request-method": "GET",
+      } });
+      assert.equal(denied.status, 204);
+      assert.equal(denied.headers.get("access-control-allow-origin"), null);
+    } finally {
+      await allowlistedServer.close();
+    }
   } finally {
     await server.close();
   }
+});
+
+test("API preflight preserves Vary values and accepts array-valued headers", async () => {
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    corsAllowedOrigins: new Set(["https://ui.example.test"]),
+    auditLogger: { enabled: false },
+  }) as unknown as {
+    handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void>;
+  };
+  const request = {
+    method: "OPTIONS",
+    headers: {
+      origin: "https://ui.example.test",
+      "access-control-request-method": "GET",
+      "access-control-request-headers": ["X-Sample", "Impersonate-Extra-Team"],
+    },
+    once() { return this; },
+    removeListener() { return this; },
+  } as unknown as IncomingMessage;
+  const responseHeaders = new Map<string, string | number | string[]>();
+  let currentVary: string | string[] = ["Accept"];
+  const response = {
+    statusCode: 0,
+    writableEnded: false,
+    destroyed: false,
+    setHeader(name: string, value: string | number | string[]) {
+      responseHeaders.set(name.toLowerCase(), value);
+      return this;
+    },
+    getHeader(name: string) {
+      return name.toLowerCase() === "vary" ? currentVary : responseHeaders.get(name.toLowerCase());
+    },
+    once() { return this; },
+    removeListener() { return this; },
+    end() {
+      this.writableEnded = true;
+      return this;
+    },
+  } as unknown as ServerResponse;
+
+  await server.handleRequest(request, response);
+
+  assert.equal(response.statusCode, 204);
+  assert.equal(responseHeaders.get("vary"), "Accept, Origin");
+  assert.equal(responseHeaders.get("access-control-allow-origin"), "https://ui.example.test");
+  assert.match(String(responseHeaders.get("access-control-allow-headers")), /impersonate-extra-team/);
+
+  currentVary = "Accept";
+  response.writableEnded = false;
+  await server.handleRequest(request, response);
+  assert.equal(responseHeaders.get("vary"), "Accept, Origin");
+});
+
+test("API request handler reports malformed URL objects", async () => {
+  const server = Object.create(KubeApiServer.prototype) as {
+    handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void>;
+  };
+
+  await assert.rejects(server.handleRequest({ url: "http://[", headers: {} } as IncomingMessage,
+    {} as ServerResponse), /request URL is invalid/);
+});
+
+test("API preflight completes its audit event before returning", async () => {
+  const events: string[] = [];
+  const session = {
+    setUser() { events.push("user"); },
+    record(stage: string) { events.push(stage); },
+    responseComplete() { events.push("complete"); },
+  };
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    corsAllowedOrigins: new Set<string>(),
+    auditLogger: { enabled: true, start() { return session; } },
+    async auditRequestContext() { return {}; },
+  }) as unknown as {
+    handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void>;
+  };
+  const request = {
+    url: "/api/v1/pods", method: "OPTIONS",
+    headers: { "access-control-request-method": "GET" },
+  } as unknown as IncomingMessage;
+  let finish: (() => void) | undefined;
+  const response = {
+    statusCode: 0, writableEnded: false, destroyed: false, req: request,
+    setHeader() { return this; },
+    getHeader() { return undefined; },
+    once(event: string, listener: () => void) {
+      if (event === "finish") finish = listener;
+      return this;
+    },
+    removeListener() { return this; },
+    end() {
+      this.writableEnded = true;
+      finish?.();
+      return this;
+    },
+  } as unknown as ServerResponse;
+
+  await server.handleRequest(request, response);
+
+  assert.equal(response.statusCode, 204);
+  assert.deepEqual(events, ["user", "RequestReceived", "complete"]);
+});
+
+test("API request handler audits and formats non-Error failures", async () => {
+  const events: string[] = [];
+  const session = {
+    setUser() { events.push("user"); },
+    record(stage: string) { events.push(stage); },
+    responseComplete() { events.push("complete"); },
+  };
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    corsAllowedOrigins: new Set<string>(),
+    auditLogger: { enabled: true, start() { return session; } },
+    async auditRequestContext() { return {}; },
+    authenticator: { authenticate() { return Promise.reject("synthetic non-Error failure"); } },
+  }) as unknown as {
+    handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void>;
+  };
+  const request = {
+    url: "/healthz", method: "GET", headers: { accept: "application/json" },
+    once() { return this; },
+    removeListener() { return this; },
+  } as unknown as IncomingMessage;
+  let finish: (() => void) | undefined;
+  let body = "";
+  const headers = new Map<string, unknown>();
+  const response = {
+    statusCode: 0, writableEnded: false, destroyed: false, req: request,
+    setHeader(name: string, value: unknown) { headers.set(name.toLowerCase(), value); return this; },
+    getHeader(name: string) { return headers.get(name.toLowerCase()); },
+    once(event: string, listener: () => void) {
+      if (event === "finish") finish = listener;
+      return this;
+    },
+    removeListener() { return this; },
+    end(value?: string) {
+      body = value ?? "";
+      this.writableEnded = true;
+      finish?.();
+      return this;
+    },
+  } as unknown as ServerResponse;
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await server.handleRequest(request, response);
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(response.statusCode, 500);
+  assert.match(body, /an internal error occurred/);
+  assert.deepEqual(events, ["user", "RequestReceived", "complete"]);
 });
 
 test("aggregated API watches register and release their watch identity around proxying", async () => {
@@ -842,6 +1197,7 @@ test("Pod eviction consumes the matching disruption budget before deleting the P
   assert.ok(pods);
   assert.ok(budgets);
   const store = new MemoryObjectStore();
+  const transitionTime = "2026-12-20T12:00:00.000Z";
   await store.create(pods, {
     apiVersion: pods.apiVersion,
     kind: pods.kind,
@@ -854,7 +1210,8 @@ test("Pod eviction consumes the matching disruption budget before deleting the P
     kind: budgets.kind,
     metadata: { name: "web", namespace: "default", generation: 1 },
     spec: { minAvailable: 1, selector: { matchLabels: { app: "web" } } },
-    status: { observedGeneration: 1, currentHealthy: 1, desiredHealthy: 1, disruptionsAllowed: 1, disruptedPods: {} },
+    status: { observedGeneration: 1, currentHealthy: 1, desiredHealthy: 1, disruptionsAllowed: 1, disruptedPods: {},
+      conditions: [{ type: "DisruptionAllowed", status: "False", lastTransitionTime: transitionTime }] },
   });
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
   await server.listen();
@@ -874,6 +1231,10 @@ test("Pod eviction consumes the matching disruption budget before deleting the P
     const statusRecord = record(budget?.status);
     assert.equal(statusRecord?.disruptionsAllowed, 0);
     assert.ok(record(statusRecord?.disruptedPods)?.["web-0"]);
+    const conditions = statusRecord?.conditions;
+    assert.ok(Array.isArray(conditions));
+    assert.equal(record(conditions.find((condition) => record(condition)?.type === "DisruptionAllowed"))?.lastTransitionTime,
+      transitionTime);
   } finally {
     await server.close();
   }
@@ -1170,4 +1531,291 @@ test("delete grace validation handles Namespaces, malformed values, and dry runs
   }, {}, undefined, true) as { pending: boolean };
   assert.equal(defaultGrace.pending, false);
   assert.equal(deletes, 0);
+});
+
+test("DELETE preserves finalizer policies and rejects invalid propagation options", async () => {
+  const registry = new ResourceRegistry();
+  const pods = registry.getByPlural("pods")!;
+  const store = new MemoryObjectStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+
+  const createPod = async (name: string, finalizers: string[] = []) => store.create(pods, {
+    apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "default", finalizers },
+    spec: { nodeName: "worker", terminationGracePeriodSeconds: 0 }, status: { phase: "Running" },
+  });
+  const remove = (name: string, options: unknown = {}) => sendBody(
+    address.port, "DELETE", `/api/v1/namespaces/default/pods/${name}`, "admin-token", "application/json", options,
+  );
+
+  try {
+    await createPod("orphan", [orphanDependentsFinalizer]);
+    const orphaned = await remove("orphan");
+    assert.equal(orphaned.status, 200, orphaned.body);
+    assert.deepEqual(JSON.parse(orphaned.body).metadata.finalizers, [orphanDependentsFinalizer]);
+
+    await createPod("foreground", [foregroundDeletionFinalizer]);
+    const foreground = await remove("foreground");
+    assert.equal(foreground.status, 200, foreground.body);
+    assert.deepEqual(JSON.parse(foreground.body).metadata.finalizers, [foregroundDeletionFinalizer]);
+
+    await createPod("null-policy", [foregroundDeletionFinalizer]);
+    const nullPolicy = await remove("null-policy", null);
+    assert.equal(nullPolicy.status, 200, nullPolicy.body);
+    assert.deepEqual(JSON.parse(nullPolicy.body).metadata.finalizers, [foregroundDeletionFinalizer]);
+
+    await createPod("explicit-policy", ["example.test/cleanup"]);
+    const explicit = await remove("explicit-policy", { propagationPolicy: "Orphan" });
+    assert.equal(explicit.status, 200, explicit.body);
+    assert.deepEqual(JSON.parse(explicit.body).metadata.finalizers, ["example.test/cleanup", orphanDependentsFinalizer]);
+
+    await createPod("invalid-legacy-option");
+    const invalidLegacy = await remove("invalid-legacy-option", { orphanDependents: "true" });
+    assert.equal(invalidLegacy.status, 400);
+    assert.ok(await store.get(pods, "default", "invalid-legacy-option"));
+
+    await createPod("conflicting-options");
+    const conflict = await remove("conflicting-options", { orphanDependents: true, propagationPolicy: "Foreground" });
+    assert.equal(conflict.status, 400);
+    assert.ok(await store.get(pods, "default", "conflicting-options"));
+
+    await createPod("invalid-policy");
+    const invalidPolicy = await remove("invalid-policy", { propagationPolicy: "Unknown" });
+    assert.equal(invalidPolicy.status, 400);
+    assert.ok(await store.get(pods, "default", "invalid-policy"));
+
+    await createPod("background");
+    const background = await remove("background", { orphanDependents: false });
+    assert.equal(background.status, 200, background.body);
+    assert.equal(await store.get(pods, "default", "background"), undefined);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("authorization review endpoints reject malformed requests and validate resource attributes", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+  const create = (resource: string, body: unknown) => sendBody(
+    address.port, "POST", `/apis/authorization.k8s.io/v1/${resource}`, "admin-token", "application/json", body,
+  );
+  try {
+    const invalidSelfReview = await create("selfsubjectaccessreviews", {
+      apiVersion: "authorization.k8s.io/v2", kind: "SelfSubjectAccessReview",
+    });
+    assert.equal(invalidSelfReview.status, 400);
+    assert.match(invalidSelfReview.body, /SelfSubjectAccessReview/);
+
+    const missingSelfSpec = await create("selfsubjectaccessreviews", {
+      apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectAccessReview",
+    });
+    assert.equal(missingSelfSpec.status, 422, missingSelfSpec.body);
+
+    const invalidSubjectReview = await create("subjectaccessreviews", {
+      apiVersion: "authorization.k8s.io/v1", kind: "OtherReview", spec: { user: "alice" },
+    });
+    assert.ok(invalidSubjectReview.status >= 400, invalidSubjectReview.body);
+
+    for (const body of [
+      { apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview" },
+      { apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: { user: "" } },
+      { apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: { user: "alice", resourceAttributes: { verb: "get" } } },
+      { apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: { user: "alice", resourceAttributes: { resource: "pods" } } },
+    ]) {
+      const response = await create("subjectaccessreviews", body);
+      assert.ok(response.status >= 400, response.body);
+    }
+
+    const invalidRulesReview = await create("selfsubjectrulesreviews", {
+      apiVersion: "authorization.k8s.io/v1", kind: "OtherReview", spec: { namespace: "default" },
+    });
+    assert.ok(invalidRulesReview.status >= 400, invalidRulesReview.body);
+    const missingRulesNamespace = await create("selfsubjectrulesreviews", {
+      apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectRulesReview", spec: {},
+    });
+    assert.equal(missingRulesNamespace.status, 400, missingRulesNamespace.body);
+
+    const handlers = server as unknown as {
+      createSelfSubjectAccessReview(value: unknown, user: { username: string; groups: string[] }): Promise<unknown>;
+      createSubjectAccessReview(value: unknown): Promise<unknown>;
+      createSelfSubjectRulesReview(value: unknown, user: { username: string; groups: string[] }): Promise<unknown>;
+    };
+    const user = { username: "alice", groups: [] };
+    await assert.rejects(handlers.createSelfSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectAccessReview",
+    }, user), /spec is required/);
+    await assert.rejects(handlers.createSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "OtherReview", spec: { user: "alice" },
+    }), /request body must be/);
+    await assert.rejects(handlers.createSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview",
+    }), /spec is required/);
+    await assert.rejects(handlers.createSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview", spec: { user: "" },
+    }), /requires a user or group/);
+    await assert.rejects(handlers.createSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview",
+      spec: { user: "alice", resourceAttributes: { verb: "get" } },
+    }), /resourceAttributes.resource is required/);
+    await assert.rejects(handlers.createSubjectAccessReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview",
+      spec: { user: "alice", resourceAttributes: { resource: "pods" } },
+    }), /resourceAttributes.verb is required/);
+    await assert.rejects(handlers.createSelfSubjectRulesReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "OtherReview", spec: { namespace: "default" },
+    }, user), /request body must be/);
+    await assert.rejects(handlers.createSelfSubjectRulesReview({
+      apiVersion: "authorization.k8s.io/v1", kind: "SelfSubjectRulesReview", spec: {},
+    }, user), /spec.namespace is required/);
+
+    const validSubresource = await create("subjectaccessreviews", {
+      apiVersion: "authorization.k8s.io/v1", kind: "SubjectAccessReview",
+      spec: { user: "alice", resourceAttributes: { resource: "pods", subresource: "log", verb: "get" } },
+    });
+    assert.equal(validSubresource.status, 201, validSubresource.body);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("binding and token subresources require namespaced object paths", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  Object.assign(server, {
+    serviceAccountTokens: {
+      async authenticate() { return undefined; },
+      async createTokenRequest() { throw new Error("invalid paths must be rejected before token creation"); },
+      async close() {},
+    },
+  });
+  const handlers = server as unknown as {
+    handlePodBinding(...args: unknown[]): Promise<void>;
+    handleResourceSubresource(...args: unknown[]): Promise<boolean>;
+  };
+  await assert.rejects(handlers.handlePodBinding({}, {}, { subresource: "binding" }, registry.getByPlural("pods")!, false),
+    /namespaced Pod path/);
+  const serviceAccounts = registry.getByPlural("serviceaccounts");
+  assert.ok(serviceAccounts);
+  await assert.rejects(handlers.handleResourceSubresource({}, {}, new URL("http://localhost/api/v1/serviceaccounts/demo/token"),
+    { name: "demo", subresource: "token" }, serviceAccounts, { username: "alice", groups: [] }, "POST", false, "Ignore", () => {}),
+  /namespaced object path/);
+  await store.close();
+});
+
+test("strategic merge patch is rejected for a stored custom resource", async () => {
+  const registry = new ResourceRegistry();
+  const crd = {
+    apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+    metadata: { name: "widgets.example.com" },
+    spec: {
+      group: "example.com", scope: "Namespaced", names: { plural: "widgets", kind: "Widget" },
+      versions: [{ name: "v1", served: true, storage: true,
+        schema: { openAPIV3Schema: { type: "object", "x-kubernetes-preserve-unknown-fields": true } } }],
+    },
+  } satisfies KubernetesObject;
+  const [widgetResource] = registry.registerCustomResourceDefinition(crd);
+  assert.ok(widgetResource);
+  const store = new MemoryObjectStore();
+  await store.create(widgetResource, {
+    apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "demo", namespace: "default" }, spec: { value: 1 },
+  });
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+  try {
+    const response = await sendBody(address.port, "PATCH", "/apis/example.com/v1/namespaces/default/widgets/demo",
+      "admin-token", "application/strategic-merge-patch+json", { spec: { value: 2 } });
+    assert.equal(response.status, 415, response.body);
+    assert.match(response.body, /strategic merge patch is not supported/);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("API server rejects unavailable custom versions, unsupported scales, and mandatory flow-control deletion", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const crd = {
+    apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+    metadata: { name: "widgets.example.com" },
+    spec: {
+      group: "example.com", scope: "Namespaced", names: { plural: "widgets", kind: "Widget" },
+      versions: [{ name: "v1", served: true, storage: true,
+        schema: { openAPIV3Schema: { type: "object", "x-kubernetes-preserve-unknown-fields": true } } }],
+    },
+  } satisfies KubernetesObject;
+  const [widgetResource] = registry.registerCustomResourceDefinition(crd);
+  assert.ok(widgetResource);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" }) as unknown as {
+    objectsForRequest(...args: unknown[]): Promise<unknown[]>;
+    handleScaleSubresource(...args: unknown[]): Promise<void>;
+    deleteAdmittedObject(...args: unknown[]): Promise<unknown>;
+  };
+  const user = { username: "alice", groups: [] };
+  try {
+    await assert.rejects(server.objectsForRequest([{
+      apiVersion: "example.com/v9", kind: "Widget", metadata: { name: "demo", namespace: "default" },
+    }], widgetResource, "default"), /unregistered API version/);
+
+    await assert.rejects(server.handleScaleSubresource({}, {}, new URL("http://localhost/api/v1/namespaces/default/pods/demo/scale"),
+      { name: "demo", namespace: "default", subresource: "scale" }, registry.getByPlural("pods")!, user, false, "Ignore"),
+    /scale subresource not found/);
+
+    const flowSchemas = registry.getByPlural("flowschemas", "flowcontrol.apiserver.k8s.io", "v1");
+    assert.ok(flowSchemas);
+    await assert.rejects(server.deleteAdmittedObject({}, { name: "exempt" }, flowSchemas, {
+      apiVersion: "flowcontrol.apiserver.k8s.io/v1", kind: "FlowSchema", metadata: { name: "exempt" },
+    }, {}, undefined, false, user, []), /mandatory FlowSchema exempt cannot be deleted/);
+  } finally {
+    await store.close();
+  }
+});
+
+test("strict apply rejects unknown fields for custom resources", async () => {
+  const registry = new ResourceRegistry();
+  const crd = {
+    apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition",
+    metadata: { name: "widgets.example.com" },
+    spec: {
+      group: "example.com", scope: "Namespaced", names: { plural: "widgets", kind: "Widget" },
+      versions: [{ name: "v1", served: true, storage: true, schema: { openAPIV3Schema: {
+        type: "object", properties: { spec: { type: "object", properties: { displayName: { type: "string" } } } },
+      } } }],
+    },
+  } satisfies KubernetesObject;
+  const [widgetResource] = registry.registerCustomResourceDefinition(crd);
+  assert.ok(widgetResource);
+  const store = new MemoryObjectStore();
+  await store.create(widgetResource, {
+    apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "demo", namespace: "default" },
+    spec: { displayName: "before" },
+  });
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+  try {
+    const response = await sendBody(address.port, "PATCH",
+      "/apis/example.com/v1/namespaces/default/widgets/demo?fieldManager=coverage&fieldValidation=Strict",
+      "admin-token", "application/apply-patch+yaml", {
+        apiVersion: "example.com/v1", kind: "Widget", metadata: { name: "demo", namespace: "default" },
+        spec: { unexpectedField: "value" },
+      });
+    assert.equal(response.status, 400, response.body);
+    assert.match(response.body, /field not declared in schema/);
+  } finally {
+    await server.close();
+    await store.close();
+  }
 });

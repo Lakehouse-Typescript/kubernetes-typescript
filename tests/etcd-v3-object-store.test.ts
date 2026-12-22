@@ -59,6 +59,9 @@ test("etcd storage validates its endpoint list and storage prefix", () => {
   assert.throws(() => new EtcdV3ObjectStore({ endpoints: [] }), /at least one etcd endpoint/);
   assert.throws(() => new EtcdV3ObjectStore({ endpoints: [""] }), /at least one etcd endpoint/);
   assert.throws(() => new EtcdV3ObjectStore({ prefix: "/" }), /storage prefix must not be empty/);
+  for (const requestTimeoutMs of [0, 1.5, 2_147_483_648]) {
+    assert.throws(() => new EtcdV3ObjectStore({ requestTimeoutMs }), /request timeout must be a positive timer interval/);
+  }
 });
 
 test("etcd range operations provide sorted lists, snapshots, pages and size estimates", async () => {
@@ -251,6 +254,127 @@ test("etcd watch retries a failed open and reports compacted history to its cons
   });
 });
 
+test("etcd watches publish progress bookmarks and relist after malformed events", async () => {
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default", allowBookmarks: true });
+    try {
+      await gateway.waitForWatchCount(1);
+      gateway.sendWatchMessage({ result: { header: { revision: "2" }, events: [] } });
+      const progress = await watch.events[Symbol.asyncIterator]().next();
+      assert.deepEqual(progress.value, { type: "BOOKMARK", revision: "2" });
+    } finally {
+      watch.close();
+    }
+  });
+
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    try {
+      await gateway.waitForWatchCount(1);
+      gateway.sendWatchMessage({ result: { events: [{
+        type: "DELETE", kv: { key: encode("/kubernetes-typescript/registry/core/v1/configmaps/default/item"), mod_revision: "2" },
+      }] } });
+      await assert.rejects(watch.events[Symbol.asyncIterator]().next(), failureReason("Gone"));
+    } finally {
+      watch.close();
+    }
+  });
+
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    try {
+      await gateway.waitForWatchCount(1);
+      gateway.sendWatchText("not-json");
+      await gateway.waitForWatchCount(2);
+    } finally {
+      watch.close();
+    }
+  });
+
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default", allowBookmarks: true });
+    try {
+      await gateway.waitForWatchCount(1);
+      gateway.sendWatchMessages(Array.from({ length: 4_097 }, (_value, index) => ({
+        result: { header: { revision: String(index + 2) }, events: [] },
+      })));
+      const queue = watch.events as unknown as { failure?: unknown };
+      const deadline = Date.now() + 5_000;
+      while (queue.failure === undefined && Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(queue.failure, "watch buffer did not overflow");
+      const iterator = watch.events[Symbol.asyncIterator]();
+      for (let index = 0; index < 4_096; index += 1) assert.equal((await iterator.next()).value?.type, "BOOKMARK");
+      await assert.rejects(iterator.next(), failureReason("Gone"));
+    } finally {
+      watch.close();
+    }
+  });
+
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default", metadataFields: ["name"] });
+    try {
+      await gateway.waitForWatchCount(1);
+      const object = configMap("projected");
+      gateway.sendWatchMessage({ result: { events: [{ type: "PUT", kv: {
+        key: encode("/kubernetes-typescript/registry/core/v1/configmaps/default/projected"),
+        value: encode(JSON.stringify(object)), create_revision: "2", mod_revision: "2",
+      } }] } });
+      const change = await watch.events[Symbol.asyncIterator]().next();
+      assert.deepEqual(change.value?.type === "ADDED" ? change.value.object.metadata : undefined,
+        { name: "projected" });
+    } finally {
+      watch.close();
+    }
+  });
+
+  await withFixture(async (gateway, store) => {
+    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    try {
+      await gateway.waitForWatchCount(1);
+      gateway.sendWatchMessage({ result: { events: [{
+        type: "MOVE", kv: { key: encode("/kubernetes-typescript/registry/core/v1/configmaps/default/item"), mod_revision: "2" },
+      }] } });
+      await gateway.waitForWatchCount(2);
+    } finally {
+      watch.close();
+    }
+  });
+});
+
+test("etcd watch message processing reports overflow for delete and complete-revision events", async () => {
+  await withFixture(async (_gateway, store) => {
+    const internals = store as unknown as {
+      processWatchMessage(
+        line: string,
+        options: { allowBookmarks?: boolean; bookmarkCompleteRevisions?: boolean },
+        queue: { push(event: unknown): boolean },
+        saveRevision: (revision: bigint) => void,
+        getLastRevision: () => bigint | undefined,
+      ): Promise<void>;
+    };
+    const key = encode("/kubernetes-typescript/registry/core/v1/configmaps/default/item");
+    let pushed = 0;
+    const deleting = JSON.stringify({ result: { events: [{
+      type: "DELETE",
+      kv: { key, mod_revision: "3" },
+      prev_kv: { key, value: encode(JSON.stringify(configMap("item"))), create_revision: "2", mod_revision: "3" },
+    }] } });
+    await assert.rejects(internals.processWatchMessage(deleting,
+      { allowBookmarks: false }, { push: () => false }, () => {}, () => undefined), failureReason("Gone"));
+
+    const updating = JSON.stringify({ result: { header: { revision: "4" }, events: [{
+      type: "PUT",
+      kv: { key, value: encode(JSON.stringify(configMap("item", "default", "updated"))), create_revision: "2", mod_revision: "4" },
+    }] } });
+    const fullOnBookmark = { push: () => { pushed += 1; return pushed === 1; } };
+    await assert.rejects(internals.processWatchMessage(updating,
+      { allowBookmarks: true, bookmarkCompleteRevisions: true }, fullOnBookmark, () => {}, () => undefined), failureReason("Gone"));
+    assert.equal(pushed, 2);
+  });
+});
+
 test("event transactions obtain a new lease after etcd rejects an expired lease", async () => {
   await withFixture(async (gateway, store) => {
     gateway.failMissingEventLeaseOnce();
@@ -348,6 +472,14 @@ test("etcd encryption migration rejects incomplete rows and unreadable legacy va
     await assert.rejects(store.initialize(), (error: unknown) => error instanceof ApiError &&
       /unreadable Kubernetes object during encryption migration/.test(error.message));
   }, { transformer });
+
+  await withFixture(async (gateway, store) => {
+    gateway.seed("/kubernetes-typescript/registry/core/v1/configmaps/default/invalid-metadata", encode(JSON.stringify({
+      apiVersion: "v1", kind: "ConfigMap", metadata: null,
+    })));
+    await assert.rejects(store.initialize(), (error: unknown) => error instanceof ApiError &&
+      /unreadable Kubernetes object during encryption migration/.test(error.message));
+  }, { transformer: { encode: (plaintext) => plaintext, decode: (encoded) => encoded, requiresMigration: () => true } });
 });
 
 test("etcd response validation rejects missing and unreadable object values", async () => {
@@ -421,5 +553,6 @@ test("etcd reads honor an already-aborted client signal", async () => {
   await withFixture(async (_gateway, store) => {
     await assert.rejects(store.get(configMaps, "default", "cancelled", { signal: AbortSignal.abort() }),
       (error: unknown) => error instanceof Error && error.name === "AbortError");
+    assert.equal(await store.get(configMaps, "default", "missing", { signal: new AbortController().signal }), undefined);
   });
 });

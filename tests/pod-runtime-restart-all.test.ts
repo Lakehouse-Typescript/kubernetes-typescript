@@ -55,3 +55,22 @@ test("restart-all keeps its pending condition when stopping fails", async () => 
   assert.equal((writes[0]?.conditions as Array<{ type: string; status: string }>)
     .find((entry) => entry.type === "AllContainersRestarting")?.status, "True");
 });
+
+test("restart-all resumes an existing restart and skips a Pod without an identity", async () => {
+  const { pod, runtime, calls, writes } = fixture();
+  pod.status!.conditions = [
+    ...(pod.status!.conditions as Array<Record<string, unknown>>),
+    { type: "AllContainersRestarting", status: "True", reason: "RestartAllContainers" },
+  ];
+  await runtime.restartAllContainers(pod, "sandbox", new AbortController().signal);
+  assert.equal(writes.length, 1);
+  assert.equal((writes[0]?.conditions as Array<{ type: string; status: string }>)
+    .find((entry) => entry.type === "AllContainersRestarting")?.status, "False");
+  assert.deepEqual(calls, ["stop:app", "remove:init", "remove:app", "reconcile"]);
+
+  const missingIdentity = fixture();
+  delete missingIdentity.pod.metadata.uid;
+  await missingIdentity.runtime.restartAllContainers(missingIdentity.pod, "sandbox");
+  assert.deepEqual(missingIdentity.calls, []);
+  assert.deepEqual(missingIdentity.writes, []);
+});

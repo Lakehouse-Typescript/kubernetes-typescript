@@ -19,8 +19,6 @@ test("authorization reviews report the caller's rules and namespace-specific dec
   await create("clusterroles", {
     apiVersion: rbac + "/v1", kind: "ClusterRole", metadata: { name: "reviews" },
     rules: [
-      { apiGroups: ["authorization.k8s.io"], resources: ["selfsubjectaccessreviews", "selfsubjectrulesreviews"], verbs: ["create"] },
-      { apiGroups: ["authentication.k8s.io"], resources: ["selfsubjectreviews"], verbs: ["create"] },
       { nonResourceURLs: ["/healthz"], verbs: ["get"] },
     ],
   });

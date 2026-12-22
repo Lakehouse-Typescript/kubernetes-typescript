@@ -6,6 +6,7 @@ import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.
 import type { KubernetesObject } from "../src/api/types.js";
 import { ServiceEndpointController } from "../src/cluster/service-endpoint-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import type { WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
 
 test("endpoint creation tolerates a terminating namespace", async () => {
   const registry = new ResourceRegistry();
@@ -117,6 +118,11 @@ test("endpoint reconciliation follows affected services and removes only managed
     metadata: { name: "pod", namespace: "test", labels: { app: "a" }, uid: "pod-uid" },
     spec: { nodeName: "worker", containers: [{ name: "web" }] },
     status: { phase: "Running", podIP: "10.0.0.1", conditions: [{ type: "Ready", status: "True" }] } });
+  for (let index = 0; index < 40; index++) {
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: {
+      name: `other-${index}`, namespace: "test", labels: { app: "other" },
+    } });
+  }
   await store.create(services, service("a", "a"));
   const b = await store.create(services, service("b", "b"));
   await store.create(slices, { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice", metadata: {
@@ -155,7 +161,13 @@ test("endpoint reconciliation follows affected services and removes only managed
     await drainReconciliations();
     assert.deepEqual([...new Set(store.endpointReads)], ["c"]);
 
-    await store.update(pods, { ...pod, metadata: { ...pod.metadata, labels: { app: "b" } } });
+    store.endpointReads.length = 0;
+    const refreshed = await store.update(pods, { ...pod, status: {
+      ...pod.status, containerStatuses: [{ name: "web", restartCount: 1 }],
+    } });
+    await drainReconciliations();
+    assert.deepEqual(store.endpointReads, []);
+    await store.update(pods, { ...refreshed, metadata: { ...refreshed.metadata, labels: { app: "b" } } });
     await wait(async () => {
       const a = await store.peek(endpoints, "test", "a"), bEndpoint = await store.peek(endpoints, "test", "b");
       return JSON.stringify(a?.subsets) === "[]" && JSON.stringify(bEndpoint?.subsets).includes("10.0.0.1");
@@ -301,4 +313,166 @@ test("EndpointSlice port resolution skips invalid targets and honors init-contai
       await running;
     }
   } finally { await store.close(); }
+});
+
+test("large endpoint subsets deduplicate addresses separately by readiness and Pod UID", { timeout: 10_000 }, async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const services = registry.getByPlural("services")!, pods = registry.getByPlural("pods")!, endpoints = registry.getByPlural("endpoints")!;
+  const stop = new AbortController();
+  let running: Promise<void> | undefined;
+  try {
+    await store.create(services, { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "ns" },
+      spec: { selector: { app: "web" }, clusterIP: "10.96.0.1", ports: [{ port: 80 }] } });
+    for (let i = 0; i < 86; i++) {
+      const duplicate = i >= 80;
+      const ready = duplicate ? i % 2 === 0 : i < 40;
+      const number = duplicate ? (i % 2 === 0 ? 0 : 40) : i;
+      await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: {
+        name: `pod-${i}`, namespace: "ns", uid: i >= 84 ? "" : i >= 82 ? undefined : `uid-${number}`, labels: { app: "web" },
+      }, status: { phase: "Running", podIP: `10.0.0.${number + 1}`, conditions: [{ type: "Ready", status: ready ? "True" : "False" }] } });
+    }
+    const errors: unknown[] = [];
+    running = new ServiceEndpointController(store, registry, { onError: (error) => errors.push(error) }).run(stop.signal);
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const result = await store.get(endpoints, "ns", "web");
+      const subsets = result?.subsets as Array<{ addresses: unknown[]; notReadyAddresses: unknown[] }> | undefined;
+      if (subsets?.[0]?.addresses.length === 42 && subsets[0].notReadyAddresses.length === 42) break;
+      if (Date.now() > deadline) assert.fail("Large endpoint subsets did not reconcile");
+      await delay(10);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
+});
+
+test("Pod changes follow indexed Service selectors after selector updates", { timeout: 10_000 }, async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const services = registry.getByPlural("services")!, pods = registry.getByPlural("pods")!, endpoints = registry.getByPlural("endpoints")!;
+  const stop = new AbortController();
+  let running: Promise<void> | undefined;
+  const errors: unknown[] = [];
+  const addresses = async (name: string): Promise<string[]> => {
+    const endpoint = await store.get(endpoints, "ns", name);
+    const subsets = endpoint?.subsets as Array<{ addresses: Array<{ ip: string }> }> | undefined;
+    return subsets?.flatMap((subset) => subset.addresses.map((address) => address.ip)).sort() ?? [];
+  };
+  const wait = async (check: () => Promise<boolean>): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (!await check()) {
+      if (Date.now() > deadline) assert.fail("Indexed Service selectors did not reconcile");
+      await delay(10);
+    }
+  };
+  try {
+    for (let i = 0; i < 40; i++) await store.create(services, { apiVersion: "v1", kind: "Service",
+      metadata: { name: `svc-${i}`, namespace: "ns" },
+      spec: { selector: { app: `svc-${i}` }, clusterIP: "10.96.0.1", ports: [{ port: 80 }] } });
+    const first = await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "first", namespace: "ns", labels: { app: "svc-0" } },
+      status: { phase: "Running", podIP: "10.0.0.1", conditions: [{ type: "Ready", status: "True" }] } });
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "second", namespace: "ns", labels: { app: "svc-1" } },
+      status: { phase: "Running", podIP: "10.0.0.2", conditions: [{ type: "Ready", status: "True" }] } });
+    running = new ServiceEndpointController(store, registry, { onError: (error) => errors.push(error) }).run(stop.signal);
+    await wait(async () => (await addresses("svc-0")).join() === "10.0.0.1" && (await addresses("svc-1")).join() === "10.0.0.2");
+    const moved = await store.update(pods, { ...first, metadata: { ...first.metadata, labels: { app: "svc-1" } } });
+    await wait(async () => (await addresses("svc-0")).length === 0 && (await addresses("svc-1")).join() === "10.0.0.1,10.0.0.2");
+    const service = (await store.get(services, "ns", "svc-0"))!;
+    await store.update(services, { ...service, spec: { ...service.spec, selector: { app: "svc-2" } } });
+    await store.update(pods, { ...moved, metadata: { ...moved.metadata, labels: { app: "svc-2" } } });
+    await wait(async () => (await addresses("svc-0")).join() === "10.0.0.1" && (await addresses("svc-1")).join() === "10.0.0.2");
+    assert.deepEqual(errors, []);
+  } finally { stop.abort(); await running; await store.close(); }
+});
+
+test("Node changes reconcile only Services with Pods on that Node", { timeout: 15_000 }, async () => {
+  const registry = new ResourceRegistry();
+  const services = registry.getByPlural("services")!, pods = registry.getByPlural("pods")!;
+  const nodes = registry.getByPlural("nodes")!, slices = registry.getByPlural("endpointslices", "discovery.k8s.io", "v1")!;
+  class TrackingStore extends MemoryObjectStore {
+    readonly endpointReads: string[] = [];
+    readonly nodeRevisions = new Set<string>();
+    override async get(resource: ResourceDefinition, namespace: string | undefined, name: string): Promise<KubernetesObject | undefined> {
+      if (resource.plural === "endpoints") this.endpointReads.push(name);
+      return super.get(resource, namespace, name);
+    }
+    override async watch(options: WatchOptions): Promise<WatchSubscription> {
+      const subscription = await super.watch(options);
+      if (options.resource.plural !== "nodes") return subscription;
+      const revisions = this.nodeRevisions;
+      return { ...subscription, events: { async *[Symbol.asyncIterator]() {
+        for await (const event of subscription.events) {
+          if (event.type !== "BOOKMARK" && event.object.metadata.resourceVersion !== undefined) revisions.add(event.object.metadata.resourceVersion);
+          yield event;
+        }
+      } } };
+    }
+  }
+  const store = new TrackingStore(0), stop = new AbortController(), errors: unknown[] = [];
+  const wait = async (check: () => boolean | Promise<boolean>): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (!await check()) {
+      if (Date.now() > deadline) assert.fail("Node endpoint reconciliation did not finish");
+      await delay(5);
+    }
+  };
+  const settle = async (): Promise<void> => {
+    let previous = -1, stable = 0;
+    while (stable < 10) {
+      await yieldToEventLoop();
+      stable = previous === store.endpointReads.length ? stable + 1 : 0;
+      previous = store.endpointReads.length;
+    }
+  };
+  const endpoints = async (service: string): Promise<Array<{ zone?: string }>> => {
+    const items = (await store.list(slices, "ns")).items;
+    return items.filter((item) => item.metadata.labels?.["kubernetes.io/service-name"] === service)
+      .flatMap((item) => Array.isArray(item.endpoints) ? item.endpoints as Array<{ zone?: string }> : []);
+  };
+  const node = (name: string, zone: string): KubernetesObject => ({ apiVersion: "v1", kind: "Node",
+    metadata: { name, labels: { "topology.kubernetes.io/zone": zone } } });
+  let running: Promise<void> | undefined;
+  try {
+    const a = await store.create(nodes, node("a", "east"));
+    const b = await store.create(nodes, node("b", "west"));
+    for (const [name, nodeName, ip] of [["alpha", "a", "10.0.0.1"], ["beta", "b", "10.0.0.2"]]) {
+      await store.create(services, { apiVersion: "v1", kind: "Service", metadata: { name, namespace: "ns" },
+        spec: { selector: { app: name }, ipFamilies: ["IPv4"], ports: [{ port: 80 }] } });
+      await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "ns", labels: { app: name } },
+        spec: { nodeName }, status: { phase: "Running", podIP: ip, conditions: [{ type: "Ready", status: "True" }] } });
+    }
+    running = new ServiceEndpointController(store, registry, { onError: (error) => errors.push(error) }).run(stop.signal);
+    await wait(async () => (await endpoints("alpha"))[0]?.zone === "east" && (await endpoints("beta"))[0]?.zone === "west");
+    await settle();
+    store.endpointReads.length = 0;
+    const unused = await store.create(nodes, node("unused", "elsewhere"));
+    await wait(() => store.nodeRevisions.has(unused.metadata.resourceVersion!));
+    await settle();
+    assert.deepEqual(store.endpointReads, []);
+
+    const updatedA = await store.update(nodes, { ...a, metadata: { ...a.metadata, labels: { "topology.kubernetes.io/zone": "north" } } });
+    await wait(async () => (await endpoints("alpha"))[0]?.zone === "north");
+    await settle();
+    assert.deepEqual([...new Set(store.endpointReads)], ["alpha"]);
+
+    const alphaPod = (await store.get(pods, "ns", "alpha"))!;
+    await store.update(pods, { ...alphaPod, spec: { ...alphaPod.spec, nodeName: "b" } });
+    await wait(async () => (await endpoints("alpha"))[0]?.zone === "west");
+    await settle();
+    store.endpointReads.length = 0;
+    const changedA = await store.update(nodes, { ...updatedA, metadata: { ...updatedA.metadata, labels: { "topology.kubernetes.io/zone": "south" } } });
+    await wait(() => store.nodeRevisions.has(changedA.metadata.resourceVersion!));
+    await settle();
+    assert.deepEqual(store.endpointReads, []);
+
+    await store.delete(nodes, undefined, "b", b.metadata.resourceVersion);
+    await wait(async () => (await endpoints("alpha")).length === 0 && (await endpoints("beta")).length === 0);
+    await settle();
+    assert.deepEqual(new Set(store.endpointReads), new Set(["alpha", "beta"]));
+    await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "b" } });
+    await wait(async () => (await endpoints("alpha")).length === 1 && (await endpoints("beta")).length === 1);
+    assert.deepEqual(errors, []);
+  } finally { stop.abort(); await running; await store.close(); }
 });

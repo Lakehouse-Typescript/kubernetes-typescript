@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import type { Environment } from "@marcbachmann/cel-js";
 import test from "node:test";
 import { checkAdmissionPolicyExpression, parseAdmissionCondition } from "../src/server/admission-cel.js";
+import { registerKubernetesSetsCel } from "../src/server/kubernetes-sets-cel.js";
 
 function display(value: unknown): string {
   return Array.isArray(value) ? "[" + value.map(display).join(", ") + "]" : String(value);
@@ -32,6 +34,28 @@ test("string operations and sets work with dynamic request data", async () => {
   await assert.rejects(async () => parseAdmissionCondition('object.text.replace("", object.replacement)')({
     object: { text: "a".repeat(2000), replacement: "x".repeat(3000) },
   }));
+});
+
+test("Kubernetes sets skip values whose CEL equality evaluation throws", () => {
+  const functions = new Map<string, (...args: unknown[]) => unknown>();
+  const environment = {
+    registerType() { return this; },
+    registerConstant() { return this; },
+    parse() {
+      return ({ left, right }: { left: unknown; right: unknown }) => {
+        if (typeof left === "symbol") throw new Error("unsupported CEL value");
+        return left === right;
+      };
+    },
+    registerFunction(signature: string, callback: (...args: unknown[]) => unknown) {
+      functions.set(signature, callback);
+      return this;
+    },
+  } as unknown as Environment;
+  registerKubernetesSetsCel(environment);
+  const contains = functions.get("KubernetesSetsNamespace.contains(list<dyn>, list<dyn>): bool");
+  assert.ok(contains);
+  assert.equal(contains(undefined, [Symbol("unsupported CEL value")], ["1"]), false);
 });
 
 test("CEL string formatting serializes protobuf durations canonically", async () => {

@@ -26,6 +26,19 @@ test("resource metrics format node, Pod and container samples with timestamps an
   assert.ok(!resourceMetrics(summary, true).includes("node_cpu_usage_seconds_total"));
 });
 
+test("resource metrics omit negative and overflowing counters and default missing swap usage", () => {
+  const output = resourceMetrics({
+    node: { memory: { workingSetBytes: "9".repeat(400) } },
+    pods: [{ podRef: { namespace: "ns", name: "worker" }, containers: [
+      { name: "app", swap: { swapAvailableBytes: "8", swapUsageBytes: -1n } },
+      { name: "sidecar", swap: { swapAvailableBytes: "8", swapUsageBytes: 2n } },
+    ] }],
+  }, false);
+  assert.ok(!output.includes("node_memory_working_set_bytes"));
+  assert.match(output, /container_swap_limit_bytes\{container="app",namespace="ns",pod="worker"\} 8/);
+  assert.match(output, /container_swap_limit_bytes\{container="sidecar",namespace="ns",pod="worker"\} 10/);
+});
+
 test("volume mount options enforce runtime support and feature-gated fields", () => {
   assert.equal(resolveRecursiveReadOnly({ name: "data", recursiveReadOnly: "Disabled" }, false), false);
   assert.equal(resolveRecursiveReadOnly({ name: "data", recursiveReadOnly: "IfPossible", readOnly: true }, false), false);
@@ -34,7 +47,11 @@ test("volume mount options enforce runtime support and feature-gated fields", ()
   assert.throws(() => resolveRecursiveReadOnly({ name: "data", recursiveReadOnly: "IfPossible" }, true), /not read only/);
   assert.throws(() => resolveRecursiveReadOnly({ name: "data", recursiveReadOnly: "Enabled", readOnly: true,
     mountPropagation: "HostToContainer" }, true), /incompatible/);
+  assert.throws(() => resolveRecursiveReadOnly({ recursiveReadOnly: "unknown", readOnly: true }, true), (error: unknown) =>
+    error instanceof Error && error.message === "Volume  has an unknown recursive read only mode");
+  assert.deepEqual(bindMountOptions({}), []);
   assert.deepEqual(bindMountOptions({ bindMountOptions: ["noexec", "nodev", "nosuid"] }), ["noexec", "nodev", "nosuid"]);
+  assert.throws(() => bindMountOptions({ bindMountOptions: "noexec" }), /must be an array/);
   assert.throws(() => bindMountOptions({ bindMountOptions: ["nodev", "nodev"] }), /unique/);
   const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "pod" }, spec: {
     containers: [{ name: "app", volumeMounts: [{ name: "data", mountPath: "/data", subPath: "../bad", subPathExpr: "other",
@@ -51,4 +68,21 @@ test("volume mount options enforce runtime support and feature-gated fields", ()
   dropDisabledVolumeBindMountOptions(pod);
   const mount = ((pod.spec!.containers as Array<{ volumeMounts: Array<Record<string, unknown>> }>)[0]!.volumeMounts)[0]!;
   assert.equal(mount.bindMountOptions, undefined);
+});
+
+test("volume mount validation handles malformed entries and valid privileged propagation", () => {
+  const causes: StatusCause[] = [];
+  validateVolumeMountOptions({
+    containers: [
+      { volumeMounts: [null, { mountPropagation: "unknown", recursiveReadOnly: "unknown" }] },
+      { securityContext: { privileged: true }, volumeMounts: [
+        { mountPropagation: "Bidirectional", recursiveReadOnly: "Enabled", readOnly: true },
+      ] },
+    ],
+    initContainers: [],
+    ephemeralContainers: "invalid",
+  }, "spec", causes);
+  assert.deepEqual(causes.map((cause) => cause.reason), [
+    "FieldValueNotSupported", "FieldValueNotSupported", "FieldValueForbidden",
+  ]);
 });

@@ -9,7 +9,7 @@ import { KubernetesApiError } from "../src/node/kubernetes-api-client.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 import { SysctlAllowlist } from "../src/node/sysctl-allowlist.js";
 
-function runtime(initWaiting = false) {
+function runtime(initState?: "waiting" | "running") {
   const calls: string[] = [];
   const statuses: Array<Record<string, unknown>> = [];
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
@@ -24,7 +24,7 @@ function runtime(initWaiting = false) {
     async ensureContainer(_pod: KubernetesObject, container: Record<string, unknown>) {
       const name = String(container.name);
       calls.push(name);
-      if (name === "setup" && initWaiting) return { state: "waiting", status: { name, state: { waiting: {} } } };
+      if (name === "setup" && initState !== undefined) return { state: initState, status: { name, state: { [initState]: {} } } };
       if (name === "setup") return { state: "terminated", exitCode: 0, status: { name, state: { terminated: { exitCode: 0 } } } };
       return { state: "running", status: { name, started: true, ready: true, state: { running: {} } } };
     },
@@ -141,8 +141,10 @@ test("short graceful termination runs preStop and preserves the minimum shutdown
       imagePullCoordinator: { clearPod() {} },
       async removeStoppedContainer() {},
       async withResourceManagers(work: () => Promise<void>) { await work(); },
-    }) as unknown as { terminatePod(uid: string, grace: number): Promise<void> };
-    await instance.terminatePod("uid", grace);
+    }) as unknown as {
+      terminatePod(uid: string, grace: number, afterStop?: undefined, signal?: AbortSignal): Promise<void>;
+    };
+    await instance.terminatePod("uid", grace, undefined, grace === 0 ? undefined : new AbortController().signal);
     assert.deepEqual(calls, grace === 0 ? [2] : ["preStop", 2]);
   }
 });
@@ -171,6 +173,51 @@ test("node status reports the observed Pod generation on owned conditions", asyn
   assert.equal(conditions.find((condition) => condition.type === "example.com/approved")?.observedGeneration, 2);
 });
 
+test("Pod status writes update a separate active Pod instance", async () => {
+  const active = pod();
+  active.metadata.resourceVersion = "1";
+  active.status = { phase: "Running" };
+  const current = pod();
+  current.metadata.resourceVersion = "1";
+  current.status = { phase: "Running" };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    activePods: new Map([["uid", active]]), hostIps: ["192.0.2.1"], hostIp: "192.0.2.1",
+    api: { async patchStatus(_path: string, version: string, status: Record<string, unknown>) {
+      assert.equal(version, "1");
+      return { status, metadata: { resourceVersion: "2" } };
+    } },
+  }) as unknown as { writeStatus(target: KubernetesObject, status: Record<string, unknown>): Promise<void> };
+
+  await instance.writeStatus(current, { phase: "Failed" });
+
+  assert.equal(active.status?.phase, "Failed");
+  assert.equal(active.metadata.resourceVersion, "2");
+});
+
+test("finished Pod deletion tolerates a status write racing with Pod removal", async () => {
+  const deletedPaths: string[] = [];
+  const current = pod();
+  current.metadata.resourceVersion = "1";
+  current.status = { phase: "Running" };
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    activePods: new Map(), hostIps: ["192.0.2.1"], hostIp: "192.0.2.1",
+    api: {
+      async patchStatus() { throw new KubernetesApiError(404, "NotFound", "Pod was removed"); },
+      async delete(path: string) { deletedPaths.push(path); },
+    },
+    async terminatePod(_uid: string, _grace: unknown, afterStop: (containers: unknown[]) => Promise<void>) {
+      await afterStop([]);
+    },
+    async stoppedContainerStatuses() { return []; },
+  }) as unknown as {
+    finishDeletingPod(target: KubernetesObject, uid: string, grace: number): Promise<void>;
+  };
+
+  await instance.finishDeletingPod(current, "uid", 0);
+
+  assert.deepEqual(deletedPaths, ["/api/v1/namespaces/default/pods/web"]);
+});
+
 test("Pod status avoids writes for equivalent Kubernetes timestamps and field order", async () => {
   const writes: Array<Record<string, unknown>> = [];
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
@@ -195,10 +242,19 @@ test("Pod status avoids writes for equivalent Kubernetes timestamps and field or
 });
 
 test("an init container that is waiting keeps application containers stopped", async () => {
-  const { instance, calls, statuses } = runtime(true);
+  const { instance, calls, statuses } = runtime("waiting");
   await instance.reconcilePod(pod());
   assert.deepEqual(calls, ["network", "volumes", "debug", "sidecar", "setup"]);
   assert.equal(statuses.at(-1)?.phase, "Pending");
+});
+
+test("a running non-restartable init container keeps application containers stopped", async () => {
+  const { instance, calls, statuses } = runtime("running");
+  await instance.reconcilePod(pod());
+  assert.deepEqual(calls, ["network", "volumes", "debug", "sidecar", "setup"]);
+  assert.equal(statuses.at(-1)?.phase, "Pending");
+  assert.equal((statuses.at(-1)?.conditions as Array<{ type: string; reason: string }>)
+    .find((condition) => condition.type === "ContainersReady")?.reason, "InitContainerRunning");
 });
 
 for (const restartPolicy of ["Always", "Never"]) {
@@ -313,4 +369,58 @@ test("finished Pod deletion skips static Pods and tolerates an already removed P
   deleting.metadata.annotations = { "kubernetes.io/config.mirror": "hash" };
   await instance.reconcilePod(deleting);
   assert.equal(deletes, 1);
+});
+
+test("Pod reconciliation skips incomplete identities, missing specs, and Pods on other nodes", async () => {
+  const { instance, calls, statuses } = runtime();
+  for (const field of ["namespace", "name", "uid"] as const) {
+    const incomplete = pod();
+    delete incomplete.metadata[field];
+    await instance.reconcilePod(incomplete);
+  }
+  const missingSpec = pod();
+  missingSpec.spec = null;
+  await instance.reconcilePod(missingSpec);
+  const otherNode = pod();
+  (otherNode.spec as Record<string, unknown>).nodeName = "node-2";
+  await instance.reconcilePod(otherNode);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(statuses, []);
+});
+
+test("a Pod with no application containers records a retryable runtime failure", async () => {
+  const { instance, statuses } = runtime();
+  const empty = pod();
+  empty.spec = { nodeName: "node-1", containers: [] };
+  await instance.reconcilePod(empty);
+  assert.equal(statuses.at(-1)?.phase, "Pending");
+  assert.equal(statuses.at(-1)?.conditions instanceof Array, true);
+  assert.match(String(statuses.at(-1)?.conditions && (statuses.at(-1)?.conditions as Array<{ message?: string }>)[0]?.message),
+    /at least one application container/);
+});
+
+test("volume setup failures report named containers and skip incomplete entries", async () => {
+  const { instance, statuses } = runtime();
+  Object.assign(instance, {
+    volumeManager: { async prepare() { throw new Error("volume is not ready"); } },
+    async supportsRecursiveReadOnlyMounts() { return false; },
+    recordPodWarningEvent() {},
+  });
+  const subject = pod();
+  subject.spec = {
+    nodeName: "node-1",
+    initContainers: [{ name: "setup" }, { image: "missing-name" }],
+    containers: [{ name: "web" }],
+  };
+  await instance.reconcilePod(subject);
+  const status = statuses.at(-1);
+  assert.equal(status?.phase, "Pending");
+  assert.deepEqual(status?.initContainerStatuses, [{
+    name: "setup", ready: false, started: false, restartCount: 0, image: "", imageID: "", containerID: "",
+    state: { waiting: { reason: "ContainerCreating", message: "" } },
+  }]);
+  assert.deepEqual(status?.containerStatuses, [{
+    name: "web", ready: false, started: false, restartCount: 0, image: "", imageID: "",
+    state: { waiting: { reason: "PodInitializing", message: "" } },
+  }]);
 });

@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
 import { parseSchedulerExtenders, SchedulerExtenders } from "../src/scheduler/scheduler-extenders.js";
+import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 function pod(name: string, priority: number, nodeName?: string): KubernetesObject {
   return { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "default", uid: name },
@@ -145,6 +148,41 @@ test("extenders exchange full node objects and handle unavailable responses", as
     assert.equal(await empty.bind(workload, "n2"), false);
     assert.deepEqual((await empty.filter(workload, nodes)).nodes, nodes);
   } finally { await close(server); }
+});
+
+test("scheduler reports an extender bind response that leaves the Pod unbound", async () => {
+  const server = createServer((_request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!;
+  const groups = registry.getByPlural("podgroups", "scheduling.k8s.io", "v1beta1")!;
+  const urlPrefix = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const scheduler = new DefaultScheduler(store, registry, {
+    genericWorkload: true,
+    extenders: parseSchedulerExtenders([{ urlPrefix, bindVerb: "bind" }]),
+  });
+  try {
+    await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "node" },
+      status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
+      spec: { containers: [{ name: "web", image: "example" }] } });
+    await store.create(groups, { apiVersion: "scheduling.k8s.io/v1beta1", kind: "PodGroup",
+      metadata: { name: "batch", namespace: "default" }, spec: { schedulingPolicy: { gang: { minCount: 1 } } } });
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "worker", namespace: "default" },
+      spec: { schedulingGroup: { podGroupName: "batch" }, containers: [{ name: "worker", image: "example" }] } });
+    const internal = scheduler as unknown as { reconcile(): Promise<void> };
+    await assert.rejects(() => internal.reconcile(), (error: unknown) => error instanceof AggregateError &&
+      error.errors.length === 2 && error.errors.every((item) => item instanceof Error &&
+        item.message === "scheduler extender did not bind the Pod to node"));
+    assert.equal((await store.get(pods, "default", "web"))?.spec?.nodeName, undefined);
+    assert.equal((await store.get(pods, "default", "worker"))?.spec?.nodeName, undefined);
+  } finally {
+    await store.close();
+    await close(server);
+  }
 });
 
 test("extender configuration validates durations and optional settings", () => {

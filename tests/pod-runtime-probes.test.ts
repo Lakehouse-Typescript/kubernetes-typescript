@@ -68,3 +68,32 @@ test("an aborted probe leaves the running container unchanged", async () => {
   assert.equal(await runtime.applyProbes(pod, { name: "web", startupProbe: { failureThreshold: 1 } }, outcome,
     undefined, "10.0.0.1", false, controller.signal), outcome);
 });
+
+test("a failed startup probe stops the container and clears its probe state", async () => {
+  const stopped: string[] = [];
+  const probeStates = new Map();
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    probeStates,
+    probeRunner: { async run() { return false; } },
+    async stopContainerWithPreStop(_pod: KubernetesObject, _container: object, containerId: string) { stopped.push(containerId); },
+  }) as unknown as {
+    applyProbes(pod: KubernetesObject, container: object, outcome: object, previous: undefined, ip: string, init: boolean):
+      Promise<{ state: string; status: { state: { waiting?: { reason?: string } } }; restartRequested?: boolean }>;
+    clearPodProbeStates(uid: string): void;
+  };
+  const statefulPod = structuredClone(pod);
+  const outcome = { state: "running", runtimeId: "runtime-id", status: { containerID: "containerd://runtime-id", restartCount: 1,
+    state: { running: { startedAt: "not-a-date" } } } };
+  const failed = await runtime.applyProbes(statefulPod, { name: "web", image: "example/web", startupProbe: {
+    failureThreshold: 1,
+  } }, outcome, undefined, "10.0.0.1", false);
+  assert.equal(failed.state, "waiting");
+  assert.equal(failed.status.state.waiting?.reason, "StartupProbeFailed");
+  assert.equal(failed.restartRequested, true);
+  assert.deepEqual(stopped, ["runtime-id"]);
+
+  probeStates.set("uid/web/startup", { containerId: "old" });
+  probeStates.set("other/web/startup", { containerId: "other" });
+  runtime.clearPodProbeStates("uid");
+  assert.deepEqual([...probeStates.keys()], ["other/web/startup"]);
+});

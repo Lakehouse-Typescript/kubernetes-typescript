@@ -71,3 +71,75 @@ test("Pod GC validates thresholds and records deletion errors", async () => {
     assert.match(collector.metrics(), /pod_gc_collector_force_delete_pod_errors_total\{namespace="test",reason="unscheduled"\} 2/);
   } finally { await store.close(); }
 });
+
+test("Pod GC projects selection snapshots and reads full Pods before deletion", async () => {
+  class ObservedStore extends MemoryObjectStore {
+    readonly snapshots: KubernetesObject[][] = [];
+    override async list(...args: Parameters<MemoryObjectStore["list"]>) {
+      const result = await super.list(...args);
+      this.snapshots.push(result.items);
+      return result;
+    }
+  }
+  const registry = new ResourceRegistry(), store = new ObservedStore();
+  const pods = registry.getByPlural("pods")!, nodes = registry.getByPlural("nodes")!;
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "offline", labels: { zone: "a" } },
+    spec: { taints: [{ key: "node.kubernetes.io/out-of-service" }], podCIDR: "10.0.0.0/24" },
+    status: { conditions: [{ type: "Ready", status: "False" }], addresses: [{ type: "InternalIP", address: "10.0.0.1" }] } });
+  await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: {
+    name: "pod", namespace: "ns", uid: "uid", labels: { app: "web" }, deletionTimestamp: "2026-01-01T00:00:00Z",
+  }, spec: { nodeName: "offline", containers: [{ name: "web", image: "example" }] }, status: { phase: "Running", podIP: "10.1.0.1" } });
+  let deleted: KubernetesObject | undefined;
+  const collector = new PodGarbageCollector(store, registry, async (_resource, pod) => { deleted = pod; });
+  const reconcile = (collector as unknown as { reconcile(signal: AbortSignal): Promise<void> }).reconcile.bind(collector);
+  try {
+    await reconcile(new AbortController().signal);
+    const snapshots = store.snapshots.flat();
+    const pod = snapshots.find((item) => item.kind === "Pod")!, node = snapshots.find((item) => item.kind === "Node")!;
+    assert.deepEqual(pod.spec, { nodeName: "offline" });
+    assert.deepEqual(pod.status, { phase: "Running" });
+    assert.equal(pod.metadata.labels, undefined);
+    assert.deepEqual(node.spec, { taints: [{ key: "node.kubernetes.io/out-of-service" }] });
+    assert.equal(node.status?.addresses, undefined);
+    assert.deepEqual(deleted?.spec?.containers, [{ name: "web", image: "example" }]);
+    assert.equal(deleted?.status?.podIP, "10.1.0.1");
+    assert.deepEqual(deleted?.metadata.labels, { app: "web" });
+  } finally { await store.close(); }
+});
+
+test("Pod GC selects the same oldest Pods across ties and eviction priorities", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(0);
+  const pods = registry.getByPlural("pods")!;
+  try {
+    for (let index = 0; index < 400; index++) {
+      const group = Math.floor(index / 4);
+      await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: {
+        name: `pod-${group}`, namespace: `ns-${index % 4}`, uid: `uid-${index}`,
+        ...(group % 11 === 0 ? { creationTimestamp: "invalid" } : group % 13 === 0 ? {} : {
+          creationTimestamp: new Date(1_700_000_000_000 + group % 19 * 1000).toISOString(),
+        }),
+      }, status: index % 7 === 0 ? { phase: "Failed", reason: "Evicted" } : { phase: "Succeeded" } });
+    }
+    const all = (await store.list(pods)).items;
+    const time = (pod: KubernetesObject): number => {
+      const parsed = Date.parse(pod.metadata.creationTimestamp ?? "");
+      return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+    };
+    const ordered = [...all].sort((left, right) => {
+      const leftEvicted = left.status?.phase === "Failed" && left.status.reason === "Evicted";
+      const rightEvicted = right.status?.phase === "Failed" && right.status.reason === "Evicted";
+      if (leftEvicted !== rightEvicted) return leftEvicted ? -1 : 1;
+      const a = time(left), b = time(right);
+      if (a !== b) return a < b ? -1 : 1;
+      return left.metadata.name!.localeCompare(right.metadata.name!);
+    });
+    for (const count of [1, 2, 17, 100, 101, 399]) {
+      const selected: string[] = [];
+      const collector = new PodGarbageCollector(store, registry, async (_resource, pod) => {
+        selected.push(`${pod.metadata.namespace}/${pod.metadata.name}`);
+      }, { terminatedPodThreshold: all.length - count });
+      await (collector as unknown as { reconcile(signal: AbortSignal): Promise<void> }).reconcile(new AbortController().signal);
+      assert.deepEqual(selected, ordered.slice(0, count).map((pod) => `${pod.metadata.namespace}/${pod.metadata.name}`));
+    }
+  } finally { await store.close(); }
+});

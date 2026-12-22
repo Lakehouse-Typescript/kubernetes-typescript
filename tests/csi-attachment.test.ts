@@ -199,6 +199,31 @@ test("CSI detach completion clears only its finalizer and deletes completed atta
   } finally { await store.close(); }
 });
 
+test("CSI detach records an error when the Node does not report a driver ID", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const attachments = registry.getByPlural("volumeattachments", "storage.k8s.io", "v1")!;
+  const nodes = registry.getByPlural("nodes", "", "v1")!;
+  const driver = "example.csi.test";
+  const errors: unknown[] = [];
+  const manager = new CsiControllerManager(store, registry, { onError: (error) => errors.push(error) });
+  const internal = manager as unknown as {
+    detach(attachmentResource: ResourceDefinition, nodeResource: ResourceDefinition, volume: KubernetesObject,
+      attachment: KubernetesObject, client: object, signal: AbortSignal): Promise<void>;
+  };
+  const volume: KubernetesObject = { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "disk" },
+    spec: { csi: { driver, volumeHandle: "volume-1" } } };
+  try {
+    const attachment = await store.create(attachments, { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+      metadata: { name: "disk-node", finalizers: ["external-attacher/example-csi-test"] },
+      spec: { attacher: driver, nodeName: "worker", source: { persistentVolumeName: "disk" } }, status: { attached: true } });
+    await internal.detach(attachments, nodes, volume, attachment, {}, new AbortController().signal);
+    const saved = await store.get(attachments, undefined, "disk-node");
+    assert.match(String((saved?.status?.detachError as Record<string, unknown> | undefined)?.message), /CSI node ID is unavailable/);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]), /CSI node ID is unavailable/);
+  } finally { await store.close(); }
+});
+
 test("CSI attachment deletion removes finalizer-free objects and marks protected ones", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const attachments = registry.getByPlural("volumeattachments", "storage.k8s.io", "v1")!;

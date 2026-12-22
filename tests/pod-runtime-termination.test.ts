@@ -70,6 +70,36 @@ test("eviction records a failed status and stops sidecars in reverse order", asy
   assert.deepEqual(terminated, ["uid"]);
 });
 
+test("eviction retires a Pod when its status update reports that it disappeared", async () => {
+  const { runtime, current } = fixture();
+  const retired = (runtime as unknown as { retiredPods: Map<string, number> }).retiredPods;
+  const evicted = (runtime as unknown as { evictedPods: Set<string> }).evictedPods;
+  const writeStatus = (PodRuntimeReconciler.prototype as unknown as {
+    writeStatus(pod: KubernetesObject, status: Value, signal?: AbortSignal): Promise<void>;
+  }).writeStatus;
+  Object.assign(runtime, {
+    hostIp: "192.0.2.1", hostIps: ["192.0.2.1"], podQosOptions: {},
+    withResourceHealth(_pod: KubernetesObject, status: Value) { return status; },
+    async stoppedContainerStatuses() { return []; },
+    async terminatePod(_uid: string, _grace: number, afterStop?: (stopped: Value[]) => Promise<void>) {
+      await afterStop?.([]);
+    },
+    api: {
+      async get() { return current; },
+      async create() {},
+      async patchStatus() { throw new KubernetesApiError(404, "NotFound", "Pod disappeared"); },
+    },
+    writeStatus(pod: KubernetesObject, status: Value, signal?: AbortSignal) {
+      return writeStatus.call(runtime, pod, status, signal);
+    },
+  });
+
+  await runtime.evictPod(current, "memory pressure");
+
+  assert.equal(retired.has("uid"), true);
+  assert.equal(evicted.has("uid"), false);
+});
+
 test("node shutdown records termination and protects critical Pods from eviction", async () => {
   const { runtime, current, statuses, events } = fixture();
   const critical = structuredClone(current);

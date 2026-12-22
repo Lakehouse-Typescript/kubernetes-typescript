@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { KubernetesObject } from "../src/api/types.js";
+import { isKubernetesObject, type KubernetesObject } from "../src/api/types.js";
 import { KubernetesApiError, type KubernetesApiClient, type KubernetesList, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
 import { NetworkPolicyAgent, type NetworkPolicyBackend } from "../src/node/network-policy-agent.js";
 
@@ -38,6 +38,7 @@ class PolicyApi {
   readonly listFailures = new Map<string, number>();
   readonly watchCalls = new Map<string, number>();
   readonly watchFailures = new Map<string, Error[]>();
+  versionEvents = true;
 
   async list(path: string): Promise<KubernetesList> {
     this.listCalls.set(path, (this.listCalls.get(path) ?? 0) + 1);
@@ -69,7 +70,8 @@ class PolicyApi {
         signal.addEventListener("abort", abort, { once: true });
       });
       if (event === undefined) return;
-      yield event;
+      yield this.versionEvents && isKubernetesObject(event.object) ? { ...event, object: { ...event.object,
+        metadata: { ...event.object.metadata, resourceVersion: event.object.metadata.resourceVersion ?? "4" } } } : event;
     }
   }
 }
@@ -169,6 +171,144 @@ test("NetworkPolicy watch reconciliation retries backend failures with backoff",
   }
 });
 
+test("NetworkPolicy batches watch changes and waits for Pod protection", async () => {
+  const api = new PolicyApi(), snapshots: KubernetesObject[][] = [];
+  let releaseFirst!: () => void, releaseSecond!: () => void;
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const second = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const backend: NetworkPolicyBackend = { async sync(_policies, _namespaces, pods) {
+    snapshots.push(structuredClone(pods));
+    if (snapshots.length === 2) await first;
+    if (snapshots.length === 3) await second;
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  const controller = new AbortController();
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  let protection: Promise<void> | undefined;
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const update = (app: string): KubernetesObject => ({ ...pod, metadata: { ...pod.metadata, labels: { app } } });
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: update("first") });
+    await waitFor(() => snapshots.length === 2 && api.listeners.has(paths.pods));
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: update("second") });
+    await waitFor(() => api.listeners.has(paths.pods));
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: update("latest") });
+    await waitFor(() => api.listeners.has(paths.pods));
+
+    let protectedPod = false;
+    const newPod = { ...pod, metadata: { ...pod.metadata, name: "new", uid: "new-uid" } };
+    protection = agent.protectPod(newPod, ["10.0.0.9"]).then(() => { protectedPod = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(protectedPod, false);
+    assert.equal(snapshots.length, 2);
+    releaseFirst();
+    await waitFor(() => snapshots.length >= 3);
+    assert.equal(protectedPod, false);
+    assert.ok(snapshots[2]?.some((item) => item.metadata.uid === "new-uid" && item.status?.podIP === "10.0.0.9"));
+    assert.ok(snapshots[2]?.some((item) => item.metadata.uid === "web-uid" && item.metadata.labels?.app === "latest"));
+    releaseSecond();
+    await protection;
+    assert.equal(protectedPod, true);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+    await protection;
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy projects watched Pods while retaining protected addresses", async () => {
+  const api = new PolicyApi(), snapshots: KubernetesObject[][] = [];
+  const pagedApi = {
+    list: (path: string) => api.list(path.split("?")[0] ?? path),
+    watch: api.watch.bind(api),
+  };
+  const backend: NetworkPolicyBackend = { podProjection: "network-policy", async sync(_policies, _namespaces, pods) {
+    snapshots.push(structuredClone(pods));
+  } };
+  const agent = new NetworkPolicyAgent(pagedApi as unknown as KubernetesApiClient, "worker", [], { backend });
+  const controller = new AbortController();
+  await agent.initialize(controller.signal);
+  await agent.protectPod(pod, ["10.0.0.1"]);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const updated = { ...pod, metadata: { ...pod.metadata, labels: { app: "updated" }, annotations: { note: "payload" } },
+      spec: { ...pod.spec, volumes: [{ name: "data" }], containers: [{ name: "web", image: "example",
+        env: [{ name: "KEY", value: "payload" }], ports: [{ name: "http", containerPort: 8080 }] }] },
+      status: { podIP: "10.0.0.2", containerStatuses: [{ imageID: "payload" }] } };
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: updated });
+    await waitFor(() => snapshots.at(-1)?.[0]?.metadata.labels?.app === "updated");
+    const projected = snapshots.at(-1)?.[0];
+    assert.equal(projected?.status?.podIP, "10.0.0.1");
+    assert.equal(projected?.metadata.annotations, undefined);
+    assert.equal(projected?.spec?.volumes, undefined);
+    assert.equal(projected?.status?.containerStatuses, undefined);
+    assert.deepEqual(projected?.spec?.containers, [{ name: "web", ports: [{ name: "http", protocol: undefined, containerPort: 8080 }] }]);
+  } finally { controller.abort(); await running; }
+});
+
+test("NetworkPolicy coalesced protection respects each caller's cancellation and failure", async () => {
+  const api = new PolicyApi();
+  let calls = 0, release!: () => void, fail = false;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const backend: NetworkPolicyBackend = { async sync() {
+    if (++calls === 2) await gate;
+    if (fail) throw new Error("backend unavailable");
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(new AbortController().signal);
+  const first = agent.protectPod(pod, ["10.0.0.1"]);
+  await waitFor(() => calls === 2);
+  const canceled = new AbortController();
+  const another = (uid: string): KubernetesObject => ({ ...pod, metadata: { ...pod.metadata, name: uid, uid } });
+  const results = Promise.allSettled([
+    agent.protectPod(another("canceled"), ["10.0.0.2"], canceled.signal),
+    agent.protectPod(another("valid"), ["10.0.0.3"]),
+  ]);
+  canceled.abort();
+  release();
+  await first;
+  assert.deepEqual((await results).map((result) => result.status), ["rejected", "fulfilled"]);
+  assert.equal(calls, 3);
+
+  fail = true;
+  const failed = await Promise.allSettled([
+    agent.protectPod(another("one"), ["10.0.0.4"]),
+    agent.protectPod(another("two"), ["10.0.0.5"]),
+  ]);
+  assert.deepEqual(failed.map((result) => result.status), ["rejected", "rejected"]);
+  assert.equal(calls, 4);
+  fail = false;
+  await agent.protectPod(another("two"), ["10.0.0.5"]);
+  assert.equal(calls, 5);
+});
+
+test("NetworkPolicy shutdown waits for an in-flight watch reconciliation", async () => {
+  const api = new PolicyApi();
+  let calls = 0, release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const backend: NetworkPolicyBackend = { async sync() { if (++calls === 2) await gate; } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  const controller = new AbortController();
+  await agent.initialize(controller.signal);
+  let stopped = false;
+  const running = agent.run(controller.signal).then(() => { stopped = true; });
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: { ...pod, status: { podIP: "10.0.0.2" } } });
+    await waitFor(() => calls === 2);
+    controller.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(stopped, false);
+    release();
+    await running;
+    assert.equal(stopped, true);
+  } finally { release(); controller.abort(); await running; }
+});
+
 test("NetworkPolicy watch relists after transient list failures", async (context) => {
   context.mock.method(console, "error", () => undefined);
   const api = new PolicyApi();
@@ -233,6 +373,43 @@ test("NetworkPolicy watch restarts immediately after an expired resource version
     controller.abort();
     await running;
   }
+});
+
+test("NetworkPolicy keeps healthy watches open until the safety relist", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const api = new PolicyApi(), controller = new AbortController();
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(api.listeners.size, 3);
+    context.mock.timers.tick(300_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(api.listCalls.get(paths.pods), 1);
+    context.mock.timers.tick(3_300_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(api.listCalls.get(paths.pods), 2);
+    assert.equal(api.listCalls.get(paths.policies), 2);
+    assert.equal(api.listCalls.get(paths.namespaces), 2);
+  } finally { controller.abort(); await running; }
+});
+
+test("NetworkPolicy relists when a watch event has an uncertain resource version", async (context) => {
+  context.mock.method(console, "error", () => undefined);
+  const api = new PolicyApi(), controller = new AbortController(), snapshots: KubernetesObject[][] = [];
+  api.versionEvents = false;
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync(_policies, _namespaces, pods) { snapshots.push(structuredClone(pods)); } },
+  });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: { ...pod, metadata: { ...pod.metadata, labels: { app: "unversioned" } } } });
+    await waitFor(() => (api.listCalls.get(paths.pods) ?? 0) >= 2 && api.listeners.has(paths.pods));
+    assert.ok(snapshots.every((pods) => pods[0]?.metadata.labels?.app === "web"));
+  } finally { controller.abort(); await running; }
 });
 
 test("NetworkPolicy watch retry wait ends when the agent is aborted", async (context) => {

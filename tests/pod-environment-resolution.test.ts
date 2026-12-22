@@ -84,6 +84,7 @@ test("Pod environments resolve sources, field references, resources and service 
       [{ env: [{ name: "X", valueFrom: { fieldRef: { fieldPath: "unknown" } } }] }, /not supported/],
       [{ env: [{ name: "X", valueFrom: { resourceFieldRef: { containerName: "missing", resource: "limits.cpu" } } }] }, /was not found/],
       [{ env: [{ name: "X", valueFrom: { secretKeyRef: { name: "secret" } } }] }, /requires name and key/],
+      [{ env: [{ name: "X", valueFrom: { configMapKeyRef: { name: "broken", key: "x" } } }] }, /unavailable/],
       [{ env: [{ name: "X", valueFrom: { configMapKeyRef: { name: "config", key: "missing" } } }] }, /does not contain key/],
       [{ env: [{ name: "X", valueFrom: {} }] }, /must select/],
     ];

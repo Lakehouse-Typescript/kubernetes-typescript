@@ -4,8 +4,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { loadAuditPolicy, matchingAuditRule, type AuditRequestMatch } from "../src/audit/audit-policy.js";
-import { AuditLogger, captureAuditAnnotation, type AuditRequestContext } from "../src/audit/audit-logger.js";
+import { AuditLogger, AuditRequestSession, captureAuditAnnotation, type AuditRequestContext } from "../src/audit/audit-logger.js";
+import type { AuditEventSinks } from "../src/audit/audit-event-sinks.js";
+import type { AuditPolicy } from "../src/audit/audit-policy.js";
 import type { IncomingMessage } from "node:http";
+
+test("audit responses retain owned data and snapshot shared data", () => {
+  const policy: AuditPolicy = { omitStages: [], omitManagedFields: false, rules: [{
+    level: "RequestResponse", users: [], userGroups: [], verbs: [], resources: [], namespaces: [], nonResourceURLs: [], omitStages: [],
+  }] };
+  const events: Array<Record<string, unknown>> = [];
+  const sinks = { record: (event: Record<string, unknown>) => events.push(event) } as unknown as AuditEventSinks;
+  const context: AuditRequestContext = { auditID: "test", requestURI: "/api/v1/pods", sourceIPs: [],
+    match: { username: "", groups: [], verb: "list", resource: "pods" } };
+  const response = { items: [{ value: "before" }] };
+  const shared = new AuditRequestSession(policy, sinks, context);
+  shared.setResponseObject(response);
+  shared.record("ResponseComplete");
+  response.items[0]!.value = "after";
+  assert.deepEqual(events[0]?.responseObject, { items: [{ value: "before" }] });
+  const owned = new AuditRequestSession(policy, sinks, context);
+  owned.setResponseObject(response, true);
+  owned.record("ResponseComplete");
+  assert.equal(events[1]?.responseObject, response);
+});
 
 test("audit rules match users, subresources, namespaces and non-resource URLs in order", async () => {
   const dir = await mkdtemp(join(tmpdir(), "audit-policy-"));

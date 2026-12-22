@@ -82,6 +82,32 @@ test("a failed key retries without delaying other keys", { timeout: 5_000 }, asy
   }
 });
 
+test("a new request cancels a scheduled retry and contains reporting failures", async () => {
+  const stop = new AbortController();
+  const reported: unknown[] = [];
+  const originalError = console.error;
+  console.error = (...values) => { reported.push(values[1]); };
+  let attempts = 0;
+  const queue = new KeyedReconcileQueue(stop.signal, 1, async () => {
+    attempts++;
+    if (attempts === 1) throw new Error("temporary failure");
+  }, () => { throw new Error("reporting failed"); });
+  const state = queue as unknown as { retries: Map<string, ReturnType<typeof setTimeout>> };
+  try {
+    queue.request("work");
+    await waitUntil(() => state.retries.has("work"));
+    queue.request("work");
+    assert.equal(state.retries.has("work"), false);
+    await queue.settled();
+    assert.equal(attempts, 2);
+    assert.equal(reported.length, 1);
+    assert.equal((reported[0] as Error).message, "reporting failed");
+  } finally {
+    stop.abort();
+    console.error = originalError;
+  }
+});
+
 test("cancellation clears retries and waits for active work", async () => {
   const stop = new AbortController();
   const blocked = gate();

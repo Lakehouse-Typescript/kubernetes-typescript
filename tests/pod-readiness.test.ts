@@ -24,3 +24,17 @@ test("readiness gates affect the Pod condition after containers become ready", (
   assert.equal(podReadiness(spec, [], statuses, "Failed", []).pod.reason, "PodFailed");
   assert.equal(podReadiness(spec, [], statuses, "Succeeded", []).pod.reason, "PodCompleted");
 });
+
+test("readiness ignores malformed entries and reports false or unknown gate status", () => {
+  const result = podReadiness({ containers: [{}, { name: "web" }], readinessGates: [
+    {}, { conditionType: "false-gate" }, { conditionType: "unknown-gate" },
+  ] }, [], [{ name: "web", ready: true }], "Running", [
+    { type: "false-gate", status: "False" }, { type: "unknown-gate" },
+  ]);
+  assert.deepEqual(result.containers, { ready: true, reason: "", message: "" });
+  assert.deepEqual(result.pod, {
+    ready: false,
+    reason: "ReadinessGatesNotReady",
+    message: 'the status of pod readiness gate "false-gate" is not "True", but False, the status of pod readiness gate "unknown-gate" is not "True", but Unknown',
+  });
+});

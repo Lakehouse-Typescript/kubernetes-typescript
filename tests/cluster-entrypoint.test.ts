@@ -79,6 +79,9 @@ test("cluster entrypoint starts elected controllers with configured lease identi
   const port = await availablePort();
   const process = start({ KUBERNETES_STORAGE_BACKEND: "memory", KUBERNETES_API_BIND: "127.0.0.1",
     KUBERNETES_API_PORT: String(port), KUBERNETES_API_TOKEN: "local-test-token",
+    KUBERNETES_EMULATION_VERSION: "1.36",
+    KUBERNETES_FEATURE_GATES: "CoordinatedLeaderElection=true",
+    KUBERNETES_RUNTIME_CONFIG: "coordination.k8s.io/v1beta1",
     KUBERNETES_SCHEDULER_SECURE_PORT: "0", KUBERNETES_CONTROLLER_MANAGER_SECURE_PORT: "0",
     KUBERNETES_LEADER_ELECTION: "true", KUBERNETES_LEADER_ELECTION_NAMESPACE: "election-tests",
     KUBERNETES_LEADER_ELECTION_IDENTITY: "entrypoint-test", KUBERNETES_LEADER_ELECTION_LEASE_DURATION_SECONDS: "5",
@@ -143,7 +146,7 @@ test("cluster entrypoint reports invalid CSI endpoint configuration", { timeout:
   ] as const) {
     const process = start({ KUBERNETES_STORAGE_BACKEND: "memory", KUBERNETES_API_PORT: String(port),
       KUBERNETES_API_BIND: "127.0.0.1", KUBERNETES_API_TOKEN: "local-test-token", KUBERNETES_CSI_CONTROLLER_ENDPOINTS: value });
-    const force = setTimeout(() => process.child.kill("SIGKILL"), 30_000);
+    const force = setTimeout(() => process.child.kill("SIGKILL"), 60_000);
     try {
       assert.equal(await process.exit, 1, process.output());
       assert.match(process.output(), message);

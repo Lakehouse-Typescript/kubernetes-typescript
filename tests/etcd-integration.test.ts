@@ -9,6 +9,7 @@ import { AesGcmStorageTransformer } from "../src/storage/storage-encryption.js";
 import { StorageVersionMigrationController } from "../src/cluster/storage-version-migration-controller.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
+import { openStoreListSnapshot } from "../src/storage/list-snapshot.js";
 
 const endpoint = process.env.KUBERNETES_TEST_ETCD_ENDPOINT;
 const resource = new ResourceRegistry().getByPlural("configmaps")!;
@@ -16,6 +17,83 @@ const resource = new ResourceRegistry().getByPlural("configmaps")!;
 function configMap(name: string, namespace = "default"): KubernetesObject {
   return { apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace }, data: { value: name } };
 }
+
+test("etcd watch receives changes created after subscribing", { skip: endpoint === undefined, timeout: 15_000 }, async () => {
+  const prefix = "/kubernetes-typescript-integration/" + randomUUID();
+  const options = { endpoints: [endpoint!], prefix, compactionIntervalMs: 0 };
+  const reader = new EtcdV3ObjectStore(options);
+  const writer = new EtcdV3ObjectStore(options);
+  const watch = await reader.watch({ resource, namespace: "default", includeInitialState: false });
+  try {
+    const created = await writer.create(resource, configMap("after-watch"));
+    const event = await watch.events[Symbol.asyncIterator]().next();
+    assert.equal(event.value?.type, "ADDED");
+    assert.equal(event.value?.object.metadata.name, "after-watch");
+    assert.equal(event.value?.revision, created.metadata.resourceVersion);
+  } finally {
+    watch.close();
+    if (await writer.get(resource, "default", "after-watch")) await writer.delete(resource, "default", "after-watch");
+    await Promise.all([reader.close(), writer.close()]);
+  }
+});
+
+test("API watches deliver new ConfigMaps from etcd", { skip: endpoint === undefined, timeout: 20_000 }, async () => {
+  const prefix = "/kubernetes-typescript-integration/" + randomUUID();
+  const store = new EtcdV3ObjectStore({ endpoints: [endpoint!], prefix, compactionIntervalMs: 0 });
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, store, bearerToken: "test-token",
+    shutdownGracePeriodMs: 0, shutdownWatchTerminationGracePeriodMs: 0 });
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), 12_000);
+  try {
+    await server.listen();
+    const port = (server as unknown as { server: { address(): { port: number } } }).server.address().port;
+    const url = "http://127.0.0.1:" + port + "/api/v1/namespaces/default/configmaps";
+    const headers = { authorization: "Bearer test-token", "content-type": "application/json" };
+    const response = await fetch(url + "?watch=1", { headers, signal: abort.signal });
+    assert.equal(response.status, 200);
+    const created = await fetch(url, { method: "POST", headers, body: JSON.stringify(configMap("after-watch")) });
+    assert.equal(created.status, 201);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    while (!pending.includes("\n")) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      pending += decoder.decode(chunk.value, { stream: true });
+    }
+    const event = JSON.parse(pending.slice(0, pending.indexOf("\n"))) as { type: string; object: KubernetesObject };
+    assert.equal(event.type, "ADDED");
+    assert.equal(event.object.metadata.name, "after-watch");
+  } finally {
+    clearTimeout(timeout);
+    abort.abort();
+    await server.close();
+    if (await store.get(resource, "default", "after-watch")) await store.delete(resource, "default", "after-watch");
+    await store.close();
+  }
+});
+
+test("etcd streamed pages retain their revision across writes", { skip: endpoint === undefined, timeout: 30_000 }, async () => {
+  const store = new EtcdV3ObjectStore({ endpoints: [endpoint!], prefix: "/kubernetes-typescript-integration/" + randomUUID(), compactionIntervalMs: 0 });
+  try {
+    await store.initialize();
+    const [a, b, c] = await store.transact(["a", "b", "c"].map((name) => ({ type: "create" as const, resource, object: configMap(name) })));
+    assert.ok(a && b && c);
+    const snapshot = await openStoreListSnapshot(store, resource, "default", { limit: 1 });
+    const pages = snapshot.pages[Symbol.asyncIterator]();
+    const first = await pages.next();
+    assert.equal(first.value?.[0]?.metadata.name, "a");
+    await store.update(resource, { ...b, data: { value: "changed" } }, b.metadata.resourceVersion);
+    await store.delete(resource, "default", "c", c.metadata.resourceVersion);
+    await store.create(resource, configMap("d"));
+    const remaining: KubernetesObject[] = [];
+    for await (const page of { [Symbol.asyncIterator]: () => pages }) remaining.push(...page);
+    assert.deepEqual(remaining.map((item) => [item.metadata.name, item.data?.value]), [["b", "b"], ["c", "c"]]);
+  } finally {
+    for (const object of (await store.list(resource)).items) await store.delete(resource, object.metadata.namespace, object.metadata.name!);
+    await store.close();
+  }
+});
 
 test("etcd-backed scheduler wakes a failed Pod after a remote node update", { skip: endpoint === undefined, timeout: 30_000 }, async () => {
   const prefix = "/kubernetes-typescript-integration/" + randomUUID();
@@ -63,11 +141,17 @@ test("etcd transactions, watch replay and concurrent revisions", { skip: endpoin
   await second.initialize();
   try {
     const [a, b] = await first.transact([
-      { type: "create", resource, object: configMap("a") },
+      { type: "create", resource, object: { ...configMap("a"), metadata: { name: "a", namespace: "default", uid: "uid-a" } } },
       { type: "create", resource, object: configMap("b", "other") },
     ]);
     assert.ok(a && b);
     assert.equal(a.metadata.resourceVersion, b.metadata.resourceVersion);
+    const projected = await second.get(resource, "default", "a", { projection: { metadataFields: ["uid", "resourceVersion"] } });
+    assert.deepEqual(projected, { apiVersion: "v1", kind: "ConfigMap", metadata: {
+      uid: a.metadata.uid, resourceVersion: a.metadata.resourceVersion,
+    } });
+    projected!.metadata.uid = "changed";
+    assert.deepEqual(await first.get(resource, "default", "a"), a);
     assert.equal((await second.list(resource, "default")).items.length, 1);
     assert.equal((await second.list(resource)).items.length, 2);
     const revision = a.metadata.resourceVersion!;

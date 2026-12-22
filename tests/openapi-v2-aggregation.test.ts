@@ -62,6 +62,20 @@ test("OpenAPI merging resolves component conflicts and updates dependent referen
   assert.deepEqual(mergeOpenApiV2Documents(null, []), { paths: {}, definitions: {}, parameters: {} });
 });
 
+test("OpenAPI merging keeps conflict-free results independent of the input", () => {
+  const incoming = {
+    swagger: "2.0",
+    produces: ["application/json"],
+    paths: { "/new": { get: { responses: { "200": { schema: { $ref: "#/definitions/Item" } } } } } },
+    definitions: { Item: { type: "object", properties: { value: { type: "string" } } } },
+  };
+  const original = structuredClone(incoming);
+  const merged = mergeOpenApiV2Documents({ swagger: "2.0", paths: {}, definitions: {} }, [incoming]);
+  (at(merged, "definitions", "Item", "properties", "value") as { type: string }).type = "integer";
+  (at(merged, "paths", "/new", "get", "produces") as string[]).push("application/yaml");
+  assert.deepEqual(incoming, original);
+});
+
 test("OpenAPI conversion handles schemas, parameters, responses and security", () => {
   const source = { swagger: "2.0", info: { title: "Example", version: "v1" }, produces: ["application/json"],
     consumes: ["application/json"], externalDocs: { url: "https://example.test" }, tags: [{ name: "test" }],

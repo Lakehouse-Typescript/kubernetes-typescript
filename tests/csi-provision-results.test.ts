@@ -27,7 +27,7 @@ test("CSI provisions immediate volumes using registered topologies and cleans up
       csiNodes: KubernetesObject[], nodes: KubernetesObject[], signal: AbortSignal): Promise<void>;
   };
   internal.clients.set(driver, {
-    controllerGetCapabilities: unary(() => ({ capabilities: [{ rpc: { type: "CREATE_DELETE_VOLUME" } }] })),
+    controllerGetCapabilities: unary(() => ({ capabilities: ["CREATE_DELETE_VOLUME", "MODIFY_VOLUME"].map((type) => ({ rpc: { type } })) })),
     createVolume: unary((request) => { requests.push(request); return { volume: responses.get(String(request.name)) }; }),
     deleteVolume: unary((request) => { deletions.push(request); return {}; }),
   });
@@ -41,12 +41,13 @@ test("CSI provisions immediate volumes using registered topologies and cleans up
   }));
   const csiNodes: KubernetesObject[] = nodes.map((node) => ({ apiVersion: "storage.k8s.io/v1", kind: "CSINode",
     metadata: { name: node.metadata.name! }, spec: { drivers: [{ name: driver, topologyKeys: ["zone"] }] } }));
-  const provision = async (name: string, count: number, response: Message) => {
+  const provision = async (name: string, count: number, response: Message, attributes: KubernetesObject[] = []) => {
     responses.set("pvc-" + name, response);
+    const volumeAttributesClassName = attributes.length === 0 ? undefined : "gold";
     const claim = await store.create(claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
       metadata: { name, namespace: "ns", uid: name }, spec: { storageClassName: "fast", accessModes: ["ReadWriteOnce"],
-        resources: { requests: { storage: "2Gi" } } } });
-    await internal.reconcileProvisioning(claims, volumes, attachments, [claim], [storageClass], [],
+        resources: { requests: { storage: "2Gi" } }, ...(volumeAttributesClassName === undefined ? {} : { volumeAttributesClassName }) } });
+    await internal.reconcileProvisioning(claims, volumes, attachments, [claim], [storageClass], attributes,
       csiNodes.slice(0, count), nodes.slice(0, count), new AbortController().signal);
     return store.get(volumes, undefined, "pvc-" + name);
   };
@@ -64,6 +65,12 @@ test("CSI provisions immediate volumes using registered topologies and cleans up
     assert.ok(multiple);
     assert.deepEqual(requests[1]?.accessibility_requirements, { requisite: [{ segments: { zone: "east" } }, { segments: { zone: "west" } }],
       preferred: [{ segments: { zone: "east" } }, { segments: { zone: "west" } }] });
+
+    const attributeClass: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttributesClass",
+      metadata: { name: "gold" }, driverName: driver, parameters: { iops: "5000" } };
+    const attributed = await provision("attributed", 2, { volume_id: "attributed", capacity_bytes: "2147483648" }, [attributeClass]);
+    assert.deepEqual(requests[2]?.mutable_parameters, { iops: "5000" });
+    assert.equal(attributed?.spec?.volumeAttributesClassName, "gold");
 
     assert.equal(await provision("no-topology", 3, { volume_id: "no-topology", capacity_bytes: "2147483648" }), undefined);
     assert.equal(await provision("too-small", 2, { volume_id: "too-small", capacity_bytes: "1" }), undefined);
@@ -87,8 +94,8 @@ test("CSI provisioning checks driver capabilities before allocating a volume", a
   const claim = { metadata: { name: "claim" }, spec: { resources: { requests: { storage: "1Gi" } } } };
   const snapshot = { namespace: "ns", name: "snap", uid: "snap-uid", snapshotHandle: "snapshot", resource: claims };
   const clone = { namespace: "ns", name: "source", uid: "source-uid", volumeHandle: "volume", resource: claims };
-  const attempt = (capabilities: string[], source?: object, attributes?: object) => internal.provisionClaim(
-    volumes, claim, {}, "example.csi.test", { controllerGetCapabilities: unary(() => ({
+  const attempt = (capabilities: string[], source?: object, attributes?: object, targetClaim: object = claim) => internal.provisionClaim(
+    volumes, targetClaim, {}, "example.csi.test", { controllerGetCapabilities: unary(() => ({
       capabilities: capabilities.map((type) => ({ rpc: { type } })),
     })) }, new Map(), new Map(), "pvc-uid", undefined, source, attributes, new AbortController().signal,
   );
@@ -96,6 +103,8 @@ test("CSI provisioning checks driver capabilities before allocating a volume", a
     await assert.rejects(attempt([]), /CREATE_DELETE_VOLUME/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], snapshot), /CREATE_DELETE_SNAPSHOT/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], clone), /CLONE_VOLUME/);
+    await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, undefined,
+      { metadata: { name: "claim" }, spec: { resources: { requests: { storage: "0" } } } }), /positive storage quantity/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, { metadata: { name: "other" }, driverName: "other.csi.test" }), /different CSI driver/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, { metadata: { name: "fast" }, driverName: "example.csi.test" }), /MODIFY_VOLUME/);
   } finally { await store.close(); }
@@ -162,21 +171,27 @@ test("CSI provisioning skips stale claims and refuses conflicting storage assign
   ];
   const staticClaim = claim("static-match", "fast");
   const conflictClaim = claim("conflict", "fast");
+  const malformedExistingClaim = claim("malformed-existing", "fast");
   try {
     await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "static-volume" },
       spec: { storageClassName: "fast", capacity: { storage: "2Gi" }, accessModes: ["ReadWriteOnce"] }, status: { phase: "Available" } });
     await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pvc-conflict" },
       spec: { persistentVolumeReclaimPolicy: "Retain", claimRef: { name: "conflict", namespace: "ns", uid: "someone-else" },
         csi: { driver: "other.csi.test", volumeHandle: "conflict-handle" } }, status: { phase: "Bound" } });
-    await internal.reconcileProvisioning(claims, volumes, attachments, [...skipped, staticClaim, conflictClaim], classes, attributes,
-      [], [], new AbortController().signal);
+    await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pvc-malformed-existing" },
+      spec: { claimRef: { name: "malformed-existing", namespace: "ns", uid: "malformed-existing" },
+        awsElasticBlockStore: { volumeID: "aws://broken/path/extra" } } });
+    await internal.reconcileProvisioning(claims, volumes, attachments,
+      [...skipped, staticClaim, conflictClaim, malformedExistingClaim], classes, attributes, [], [], new AbortController().signal);
     assert.equal(await store.get(volumes, undefined, "pvc-beta-storage-class"), undefined);
     assert.equal(await store.get(volumes, undefined, "pvc-static-match"), undefined);
     const existingConflict = await store.get(volumes, undefined, "pvc-conflict");
     assert.equal((existingConflict?.spec?.claimRef as Record<string, unknown> | undefined)?.uid, "someone-else");
-    assert.equal(errors.length, 2);
+    assert.equal(errors.length, 4);
     assert.match(String(errors[0]), /VolumeAttributesClass foreign uses a different CSI driver/);
     assert.match(String(errors[1]), /PersistentVolume pvc-conflict already exists for a different claim or CSI driver/);
+    assert.match(String(errors[2]), /Invalid AWS EBS volume ID/);
+    assert.match(String(errors[3]), /PersistentVolume pvc-malformed-existing already exists for a different claim or CSI driver/);
   } finally { await store.close(); }
 });
 
@@ -217,5 +232,38 @@ test("CSI volume creation validates claim identity and reuses only the same allo
     await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pv-conflict" },
       spec: { claimRef: { uid: "other-claim" }, csi: { driver: "example.csi.test", volumeHandle: "handle" } } });
     await assert.rejects(create("pv-conflict"), /already exists with a different CSI allocation/);
+  } finally { await store.close(); }
+});
+
+test("CSI storage provisioner annotations preserve migration and conflict states", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const claims = registry.getByPlural("persistentvolumeclaims")!;
+  const manager = new CsiControllerManager(store, registry);
+  const internal = manager as unknown as {
+    ensureStorageProvisionerAnnotation(resource: ResourceDefinition, claim: KubernetesObject,
+      provisioner: string, driver: string): Promise<KubernetesObject | undefined>;
+  };
+  const createClaim = (name: string, annotations?: Record<string, string>) => store.create(claims, {
+    apiVersion: "v1", kind: "PersistentVolumeClaim",
+    metadata: { name, namespace: "ns", ...(annotations === undefined ? {} : { annotations }) },
+  });
+  try {
+    const migratedClaim = await createClaim("migrated");
+    const migrated = await internal.ensureStorageProvisionerAnnotation(claims, migratedClaim, "example.com/provisioner", "example.csi.test");
+    assert.equal(migrated?.metadata.annotations?.["volume.kubernetes.io/storage-provisioner"], "example.com/provisioner");
+    assert.equal(migrated?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], "example.csi.test");
+
+    const directClaim = await createClaim("direct");
+    const direct = await internal.ensureStorageProvisionerAnnotation(claims, directClaim, "example.csi.test", "example.csi.test");
+    assert.equal(direct?.metadata.annotations?.["volume.kubernetes.io/storage-provisioner"], "example.csi.test");
+    assert.equal(direct?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], undefined);
+    const unchanged = await internal.ensureStorageProvisionerAnnotation(claims, direct!, "example.csi.test", "example.csi.test");
+    assert.equal(unchanged?.metadata.resourceVersion, direct?.metadata.resourceVersion);
+
+    const conflictingClaim = await createClaim("conflicting", { "volume.kubernetes.io/storage-provisioner": "other.csi.test" });
+    assert.equal(await internal.ensureStorageProvisionerAnnotation(claims, conflictingClaim, "example.csi.test", "example.csi.test"), undefined);
+    assert.equal(await internal.ensureStorageProvisionerAnnotation(claims,
+      { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name: "missing", namespace: "ns" } },
+      "example.csi.test", "example.csi.test"), undefined);
   } finally { await store.close(); }
 });

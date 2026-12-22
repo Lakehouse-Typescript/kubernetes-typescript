@@ -114,6 +114,30 @@ test("prepareUpdate applies status-only metadata and status while preserving cur
   assert.equal(Object.hasOwn(withoutDeletionFields.prepared.metadata, "deletionGracePeriodSeconds"), false);
 });
 
+test("status normalization leaves the current object and request independent", () => {
+  const f = fixture("pods", "", "sample", "status");
+  const value = { metadata: { name: "sample" }, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } };
+  const current = structuredClone(f.currentForRequest), request = structuredClone(value);
+  const { prepared } = prepareUpdate({ ...f.options, statusOnly: true, value });
+  (prepared.spec!.containers as Array<{ image: string }>)[0]!.image = "changed";
+  (prepared.status!.conditions as Array<{ type: string }>)[0]!.type = "Changed";
+  assert.deepEqual(f.currentForRequest, current);
+  assert.deepEqual(value, request);
+});
+
+test("status ownership follows the update mode", () => {
+  const f = fixture("pods", "", "sample", "status");
+  const managedFields = structuredClone(f.current.metadata.managedFields!);
+  managedFields[0]!.manager = "requested";
+  const value = { metadata: { name: "sample", managedFields }, status: { phase: "Running" } };
+  const updated = prepareUpdate({ ...f.options, statusOnly: true, value });
+  const applied = prepareUpdate({ ...f.options, statusOnly: true, apply: true, value });
+  assert.deepEqual(updated.prepared.metadata.managedFields, f.current.metadata.managedFields);
+  assert.deepEqual(applied.prepared.metadata.managedFields, managedFields);
+  managedFields[0]!.manager = "changed";
+  assert.equal(applied.prepared.metadata.managedFields?.[0]?.manager, "requested");
+});
+
 test("Namespace finalize updates deduplicate finalizers and preserve unrelated status", () => {
   const f = fixture("namespaces");
   const result = prepareUpdate({ ...f.options, namespaceFinalizeOnly: true, value: {

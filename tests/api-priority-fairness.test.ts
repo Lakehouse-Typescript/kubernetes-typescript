@@ -19,6 +19,7 @@ async function fixture(
     levels: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
     schemas: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
   ) => Promise<void> | void,
+  maxRequestsInFlight = 1,
 ) {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const group = "flowcontrol.apiserver.k8s.io";
@@ -30,7 +31,7 @@ async function fixture(
     kind: "FlowSchema", metadata: { name, uid: name }, spec: { matchingPrecedence: 100,
       priorityLevelConfiguration: { name: priority }, distinguisherMethod: { type: "ByUser" }, rules: [{
         subjects: [{ kind: "User", user: { name: user } }], resourceRules: [{ verbs: ["get", "list", "watch", "create"],
-          apiGroups: [""], resources: ["pods"], namespaces: ["*"] }],
+          apiGroups: [""], resources: ["pods"], namespaces: ["*"], clusterScope: true }],
       }] } });
   const limited = (response: Record<string, unknown>) => ({ type: "Limited", limited: { nominalConcurrencyShares: 100,
     lendablePercent: 0, borrowingLimitPercent: 0, limitResponse: response } });
@@ -40,7 +41,7 @@ async function fixture(
   await schema("alice-flow", "queued", "alice"); await schema("bob-flow", "reject", "bob");
   await schema("admin-flow", "exempt", "admin");
   await configureStore?.(store, levels, schemas);
-  const apf = new ApiPriorityAndFairness(store, registry, { maxRequestsInFlight: 1, maxMutatingRequestsInFlight: 0, queueWaitMs });
+  const apf = new ApiPriorityAndFairness(store, registry, { maxRequestsInFlight, maxMutatingRequestsInFlight: 0, queueWaitMs });
   await apf.initialize();
   const attributes = { verb: "get", group: "", resource: "pods", namespace: "ns", name: "web" };
   const admit = (name: string, signal = new AbortController().signal) => apf.admit({ username: name, groups: [] }, attributes, signal);
@@ -76,6 +77,43 @@ test("queued requests cancel, respect capacity and resume when a seat opens", as
     assert.equal(granted.priorityLevelUid, "queued");
     granted.release();
   } finally { await f.close(); }
+});
+
+test("large cluster lists are limited while exempt requests remain available", async (context) => {
+  const f = await fixture(50, (store) => {
+    context.mock.method(store, "count", async () => 2_000);
+    context.mock.method(store, "estimatedAverageObjectSize", async () => 100_000);
+  }, 20);
+  const attributes = { verb: "list", group: "", resource: "pods" };
+  const url = new URL("http://localhost/api/v1/pods");
+  const results = Array.from({ length: 16 }, () => f.apf.admit({ username: "alice", groups: [] }, attributes,
+    new AbortController().signal, url).then((admission) => ({ admission }), (error: unknown) => ({ error })));
+  try {
+    const admin = await f.apf.admit({ username: "admin", groups: [] }, attributes, new AbortController().signal, url);
+    assert.equal(admin.priorityLevelUid, "exempt");
+    admin.release();
+    const outcomes = await Promise.all(results);
+    assert.ok(outcomes.some((result) => "admission" in result));
+    assert.ok(outcomes.some((result) => "error" in result && result.error instanceof ApiError && result.error.reason === "TooManyRequests"));
+    for (const result of outcomes) if ("admission" in result) result.admission.release();
+  } finally { await f.close(); }
+});
+
+test("exempt requests and canceled admissions do not wait for storage estimates", async (context) => {
+  const f = await fixture();
+  let release!: (count: number) => void;
+  const count = new Promise<number>((resolve) => { release = resolve; });
+  context.mock.method(f.store, "count", () => count);
+  const attributes = { verb: "list", group: "", resource: "pods" };
+  const url = new URL("http://localhost/api/v1/pods");
+  const cancel = new AbortController();
+  const pending = f.apf.admit({ username: "alice", groups: [] }, attributes, cancel.signal, url);
+  try {
+    const admin = await f.apf.admit({ username: "admin", groups: [] }, attributes, new AbortController().signal, url);
+    admin.release();
+    cancel.abort();
+    await assert.rejects(pending, (error: unknown) => error instanceof ApiError && error.reason === "Timeout");
+  } finally { release(0); await f.close(); }
 });
 
 test("queue deadlines and dangling priority levels update FlowSchema status", async () => {

@@ -34,18 +34,19 @@ test("size-based list estimates account for cache, storage, selectors and missin
   context.mock.method(f.store, "count", async () => 750);
   const average = context.mock.method(f.store, "estimatedAverageObjectSize", async () => 12_000);
   try {
-    assert.deepEqual(await f.estimate(), seats(10));
-    assert.deepEqual(await f.estimate("", {}, "/pods"), seats(10));
-    assert.deepEqual(await f.estimate("", { group: "apps", resource: "deployments" }, "/apis/apps/v1/deployments"), seats(10));
+    assert.deepEqual(await f.estimate(), seats(90));
+    assert.deepEqual(await f.estimate("", {}, "/pods"), seats(90));
+    assert.deepEqual(await f.estimate("", { group: "apps", resource: "deployments" }, "/apis/apps/v1/deployments"), seats(90));
     assert.deepEqual(await f.estimate("?limit=20&resourceVersion=10&resourceVersionMatch=Exact"), seats(3));
-    assert.deepEqual(await f.estimate("?limit=20&resourceVersion=10&resourceVersionMatch=Exact&labelSelector=app%3Dweb"), seats(45));
-    assert.deepEqual(await f.estimate("?limit=20&continue=token&fieldSelector=metadata.name%3Dweb"), seats(45));
+    assert.deepEqual(await f.estimate("?limit=20&resourceVersion=10&resourceVersionMatch=Exact&labelSelector=app%3Dweb"), seats(90));
+    assert.deepEqual(await f.estimate("?limit=20&continue=token&fieldSelector=metadata.name%3Dweb"), seats(90));
+    assert.deepEqual(await f.estimate("?limit=20&labelSelector=app%3Dweb"), seats(90));
     assert.deepEqual(await f.estimate("?limit=20", { name: "web" }), seats(1));
     assert.deepEqual(await f.estimate("?limit=-1"), seats(100));
     assert.deepEqual(await f.estimate("?resourceVersionMatch=Unknown"), seats(100));
     assert.deepEqual(await f.estimate("?sendInitialEvents=false", { verb: "watch" }), seats(1));
     assert.deepEqual(await f.estimate("?resourceVersion=10", { verb: "watch" }), seats(1));
-    assert.deepEqual(await f.estimate("?sendInitialEvents=true", { verb: "watch" }), seats(10));
+    assert.deepEqual(await f.estimate("?sendInitialEvents=true", { verb: "watch" }), seats(90));
     assert.deepEqual(await f.estimate("", { resource: "unknown" }), seats(1));
     average.mock.mockImplementation(async () => 0);
     assert.deepEqual(await f.estimate("?limit=20&continue=token"), seats(100));

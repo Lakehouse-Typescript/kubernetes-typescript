@@ -210,6 +210,46 @@ test("Pod validation reports malformed scheduling, restart, and image-volume sha
   ]) assert.ok(imageVolumeFields.includes(field), `${field}; got ${imageVolumeFields.join(", ")}`);
 });
 
+test("Pod validation enforces unique container names and request limits", () => {
+  const fields = fieldsFor("pods", {
+    metadata: { name: "invalid-container-resources" },
+    spec: {
+      containers: [
+        { name: "duplicate", image: "example/app", resources: { requests: { cpu: "1500m" }, limits: { cpu: "1" } } },
+        { name: "duplicate", image: "example/sidecar" },
+      ],
+      initContainers: [{ name: "duplicate", image: "example/init" }],
+      ephemeralContainers: [{ name: "duplicate", image: "example/debug" }],
+    },
+  });
+  for (const field of [
+    "spec.containers[1].name",
+    "spec.initContainers[0].name",
+    "spec.ephemeralContainers[0].name",
+    "spec.containers[0].resources.requests.cpu",
+  ]) assert.ok(fields.includes(field), `${field}; got ${fields.join(", ")}`);
+
+  const podResource = registry.getByPlural("pods");
+  assert.ok(podResource);
+  assert.doesNotThrow(() => normalizeObject({
+    metadata: { name: "valid-container-resources" },
+    spec: { containers: [{ name: "app", image: "example/app", resources: { requests: { cpu: "1" }, limits: { cpu: "2" } } }] },
+  }, podResource, "default", { validateSchema: false }));
+  const malformedQuantityFields = fieldsFor("pods", {
+    metadata: { name: "malformed-container-resources" },
+    spec: { containers: [
+      { name: "bad-request", image: "example/app", resources: { requests: { cpu: "invalid" }, limits: { cpu: "1" } } },
+      { name: "bad-limit", image: "example/sidecar", resources: { requests: { cpu: "1" }, limits: { cpu: "invalid" } } },
+      { name: "bad-request-without-limit", image: "example/worker", resources: { requests: { memory: "invalid" } } },
+      { name: "bad-limit-without-request", image: "example/metrics", resources: { limits: { memory: "invalid" } } },
+    ] },
+  });
+  assert.ok(malformedQuantityFields.includes("spec.containers[0].resources.requests.cpu"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[1].resources.limits.cpu"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[2].resources.requests.memory"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[3].resources.limits.memory"));
+});
+
 test("StatefulSet validation covers malformed strategy, ordinals and selector shapes", () => {
   const fields = fieldsFor("statefulsets", {
     metadata: { name: "database" },

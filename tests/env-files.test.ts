@@ -47,6 +47,12 @@ test("environment files read quoted and multiline values across line endings", l
     await assert.rejects(readEnvFile(root, "bad", "NAME"), /unclosed/);
     await writeFile(join(root, "bad"), "NAME='" + "x".repeat(65_536));
     await assert.rejects(readEnvFile(root, "bad", "NAME"), /too long/);
+    await writeFile(join(root, "bad"), "invalid assignment\n");
+    await assert.rejects(readEnvFile(root, "bad", "NAME"), /invalid environment file assignment/);
+    await writeFile(join(root, "bad"), "NAME ='value'\n");
+    await assert.rejects(readEnvFile(root, "bad", "NAME"), /whitespace before environment assignment/);
+    await writeFile(join(root, "bad"), "\nNAME='" + "x".repeat(65_536) + "\n");
+    await assert.rejects(readEnvFile(root, "bad", "NAME"), /too long/);
     const stop = new AbortController();
     stop.abort();
     await assert.rejects(readEnvFile(root, "vars", "NAME", stop.signal), { name: "AbortError" });
@@ -106,4 +112,23 @@ test("environment file selectors validate volumes and preserve existing gated fi
   assert.deepEqual((value.spec!.containers as Record<string, unknown>[])[0]!.env, [
     { name: "VALUE", valueFrom: {} }, { name: "OPTIONAL", valueFrom: {} },
   ]);
+});
+
+test("environment file references reject malformed records and volume sources", () => {
+  const causes: StatusCause[] = [];
+  validateEnvFiles({
+    volumes: [{ name: "config", configMap: { name: "config" } }, { name: "data", emptyDir: {} }],
+    containers: [{ env: [
+      { valueFrom: { fileKeyRef: "invalid" } },
+      { valueFrom: { fileKeyRef: { key: "", volumeName: "", path: "" } } },
+      { valueFrom: { fileKeyRef: { key: "bad=key", volumeName: "BadName", path: "../vars" } } },
+      { valueFrom: { fileKeyRef: { key: "KEY", volumeName: "config", path: "vars" } } },
+    ] }],
+  }, "spec", causes);
+  const fields = causes.map((cause) => cause.field);
+  for (const suffix of [
+    ".key", ".volumeName", ".path", ".volumeName",
+  ]) assert.ok(fields.some((field) => field.endsWith("fileKeyRef" + suffix)), suffix);
+  assert.equal(fields.filter((field) => field.endsWith("fileKeyRef.volumeName")).length, 3);
+  assert.equal(fields.filter((field) => field.endsWith("fileKeyRef.path")).length, 2);
 });

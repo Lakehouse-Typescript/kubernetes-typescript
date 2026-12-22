@@ -22,14 +22,24 @@ Start a local control plane with in-memory storage:
 
 ```sh
 # macOS or Linux
+export KUBERNETES_API_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
 KUBERNETES_STORAGE_BACKEND=memory npx kubernetes-typescript
 ```
 
 In PowerShell, use:
 
 ```powershell
+$env:KUBERNETES_API_TOKEN = node -p "require('node:crypto').randomBytes(32).toString('hex')"
 $env:KUBERNETES_STORAGE_BACKEND = "memory"
 npx kubernetes-typescript
+```
+
+The token grants local cluster-administrator access. Configure clients with it
+as a bearer token to create and update resources. Keep the token private.
+For example, with the same environment variable in the client terminal, run
+
+```sh
+curl -H "Authorization: Bearer $KUBERNETES_API_TOKEN" http://127.0.0.1:6443/api/v1/namespaces
 ```
 
 The API server listens on `127.0.0.1:6443` by default. In another terminal,
@@ -40,8 +50,40 @@ curl --fail --show-error http://127.0.0.1:6443/readyz
 ```
 
 The response is `ok`. Memory storage keeps objects until the process stops.
-For persistent storage, connect the control plane to etcd. See
+The server uses etcd by default. Set `ETCD_ENDPOINTS` for persistent storage or
+`KUBERNETES_STORAGE_BACKEND=memory` for a temporary cluster. See
 [cluster operations](docs/operations.md#control-plane-services).
+
+To run Pods with projected ServiceAccount tokens, configure
+`KUBERNETES_SERVICE_ACCOUNT_SIGNING_KEY_FILE` and
+`KUBERNETES_SERVICE_ACCOUNT_ISSUER`. Set `KUBERNETES_ROOT_CA_FILE` to the
+CA that signs the API server certificate so Pods can verify the server.
+The [ServiceAccount credentials guide](docs/operations.md#serviceaccount-credentials)
+describes these settings and API server TLS.
+
+## Embedded API
+
+Applications can start the API server and use the in-memory object store
+through supported package entry points:
+
+```ts
+import { startApiServer } from "kubernetes-typescript/server";
+import { MemoryObjectStore } from "kubernetes-typescript/storage";
+
+const server = await startApiServer({
+  host: "127.0.0.1",
+  port: 0,
+  advertiseAddress: "127.0.0.1",
+  store: new MemoryObjectStore(),
+});
+
+console.log(`Listening on ${server.address?.address}:${server.address?.port}`);
+await server.close();
+```
+
+When `port` is `0`, `server.address` reports the assigned TCP address after
+startup. `KubeApiServerOptions` and the `ObjectStore` contract are exported
+from their matching subpaths as well.
 
 ## Commands
 

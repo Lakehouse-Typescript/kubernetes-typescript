@@ -18,7 +18,8 @@ function unary(handler: (request: Message) => Message) {
   };
 }
 
-async function fixture(expansion = "ONLINE", nodeExpansionRequired = false, capabilities = ["CREATE_DELETE_VOLUME", "EXPAND_VOLUME", "MODIFY_VOLUME"]) {
+async function fixture(expansion = "ONLINE", nodeExpansionRequired = false,
+  capabilities = ["CREATE_DELETE_VOLUME", "EXPAND_VOLUME", "MODIFY_VOLUME"], retryIntervalMs = 1) {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore(), errors: unknown[] = [];
   const claims = registry.getByPlural("persistentvolumeclaims")!, volumes = registry.getByPlural("persistentvolumes")!;
   const classes = registry.getByPlural("storageclasses", "storage.k8s.io", "v1")!;
@@ -40,11 +41,13 @@ async function fixture(expansion = "ONLINE", nodeExpansionRequired = false, capa
     }),
   };
   const identity = { getPluginCapabilities: unary(() => ({ capabilities: [{ volume_expansion: { type: expansion } }] })) };
-  const manager = new CsiControllerManager(store, registry, { retryIntervalMs: 1, onError: (error) => errors.push(error) });
+  const manager = new CsiControllerManager(store, registry, { retryIntervalMs, onError: (error) => errors.push(error) });
   const internal = manager as unknown as {
     clients: Map<string, object>; identityClients: Map<string, object>;
     reconcileVolumeExpansion(claims: ResourceDefinition, volumes: ResourceDefinition, claimItems: KubernetesObject[],
       volumeItems: KubernetesObject[], classes: KubernetesObject[], pods: KubernetesObject[], attachments: KubernetesObject[], signal: AbortSignal): Promise<void>;
+    updatePersistentVolumeCapacity(resource: ResourceDefinition, volume: KubernetesObject, driver: string,
+      volumeHandle: string, capacityBytes: bigint): Promise<KubernetesObject | undefined>;
     reconcileVolumeAttributesClassChanges(claims: ResourceDefinition, volumes: ResourceDefinition, claimItems: KubernetesObject[],
       volumeItems: KubernetesObject[], classes: KubernetesObject[], signal: AbortSignal): Promise<void>;
   };
@@ -62,11 +65,13 @@ async function fixture(expansion = "ONLINE", nodeExpansionRequired = false, capa
   const volume = async () => (await store.get(volumes, undefined, "disk"))!;
   const items = async (resource: ResourceDefinition) => (await store.list(resource)).items;
   const signal = new AbortController().signal;
-  const expand = async (pods: KubernetesObject[] = []) => internal.reconcileVolumeExpansion(claims, volumes,
-    await items(claims), await items(volumes), await items(classes), pods, [], signal);
+  const expand = async (pods: KubernetesObject[] = [], attachmentItems: KubernetesObject[] = []) => internal.reconcileVolumeExpansion(claims, volumes,
+    await items(claims), await items(volumes), await items(classes), pods, attachmentItems, signal);
   const modify = async (attributes: KubernetesObject[]) => internal.reconcileVolumeAttributesClassChanges(claims, volumes,
     await items(claims), await items(volumes), attributes, signal);
   return { store, registry, claims, volumes, claim, volume, expand, modify, requests, errors,
+    updateCapacity: (current: KubernetesObject, bytes: bigint) => internal.updatePersistentVolumeCapacity(
+      volumes, current, driver, "handle", bytes),
     setInvalidCapacity: () => { invalidCapacity = true; }, setModifyError: (error?: Error) => { modifyError = error; },
     setExpandError: (error?: Error) => { expandError = error; } };
 }
@@ -95,6 +100,65 @@ test("CSI expansion updates capacities and reports node work when required", asy
   }
 });
 
+test("CSI controller expansion receives the referenced Secret data", async () => {
+  const f = await fixture();
+  const secrets = f.registry.getByPlural("secrets")!;
+  try {
+    await f.store.create(secrets, { apiVersion: "v1", kind: "Secret", metadata: { name: "expand", namespace: "test" },
+      data: { token: Buffer.from("controller-credential").toString("base64") } });
+    const volume = await f.volume();
+    const csi = volume.spec?.csi as Record<string, unknown>;
+    await f.store.update(f.volumes, { ...volume, spec: { ...volume.spec,
+      csi: { ...csi, controllerExpandSecretRef: { name: "expand", namespace: "test" } },
+    } }, volume.metadata.resourceVersion);
+
+    await f.expand();
+
+    assert.deepEqual(f.requests[0]?.[1].secrets, { token: "controller-credential" });
+  } finally { await f.store.close(); }
+});
+
+test("CSI capacity updates verify the live volume and only grow its capacity", async () => {
+  const f = await fixture();
+  const oneGi = 1_073_741_824n;
+  const twoGi = 2_147_483_648n;
+  try {
+    const original = await f.volume();
+    assert.equal(await f.updateCapacity({ ...original, metadata: { ...original.metadata, name: "" } }, twoGi), undefined);
+    assert.equal(await f.updateCapacity({ ...original, metadata: { ...original.metadata, name: "missing" } }, twoGi), undefined);
+
+    const deleting = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "deleting", deletionTimestamp: "2026-12-01T00:00:00Z" },
+      spec: { csi: { driver, volumeHandle: "handle" }, capacity: { storage: "1Gi" } } });
+    assert.equal(await f.updateCapacity(deleting, twoGi), undefined);
+
+    const mismatched = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "mismatched" }, spec: { csi: { driver: "other.csi.test", volumeHandle: "handle" },
+        capacity: { storage: "1Gi" } } });
+    assert.equal(await f.updateCapacity(mismatched, twoGi), undefined);
+
+    const missingSpec = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "missing-spec" } });
+    assert.equal(await f.updateCapacity(missingSpec, twoGi), undefined);
+
+    const same = await f.updateCapacity(original, oneGi);
+    assert.equal(same?.metadata.resourceVersion, original.metadata.resourceVersion);
+    const grown = await f.updateCapacity(original, twoGi);
+    assert.equal((grown?.spec?.capacity as Message | undefined)?.storage, "2147483648");
+    const kept = await f.updateCapacity(original, oneGi);
+    assert.equal(kept?.metadata.resourceVersion, grown?.metadata.resourceVersion);
+
+    const emptyCapacity = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "empty-capacity" }, spec: { csi: { driver, volumeHandle: "handle" }, capacity: {} } });
+    const initialized = await f.updateCapacity(emptyCapacity, oneGi);
+    assert.equal((initialized?.spec?.capacity as Message | undefined)?.storage, "1073741824");
+    const absentCapacity = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "absent-capacity" }, spec: { csi: { driver, volumeHandle: "handle" } } });
+    const initializedAbsent = await f.updateCapacity(absentCapacity, oneGi);
+    assert.equal((initializedAbsent?.spec?.capacity as Message | undefined)?.storage, "1073741824");
+  } finally { await f.store.close(); }
+});
+
 test("offline expansion waits for the volume to be unused and rejects invalid capacity", async () => {
   const f = await fixture("OFFLINE");
   const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "test" },
@@ -108,6 +172,16 @@ test("offline expansion waits for the volume to be unused and rejects invalid ca
     assert.equal((await f.volume()).spec?.capacity && ((await f.volume()).spec?.capacity as Message).storage, "1Gi");
     assert.deepEqual((await f.claim()).status?.allocatedResourceStatuses, { storage: "ControllerResizeInfeasible" });
     assert.match(String(f.errors[0]), /invalid expanded capacity/);
+  } finally { await f.store.close(); }
+});
+
+test("offline expansion waits for an attached PersistentVolume to detach", async () => {
+  const f = await fixture("OFFLINE");
+  const attachment: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttachment",
+    metadata: { name: "disk-node" }, spec: { source: { persistentVolumeName: "disk" } }, status: { attached: true } };
+  try {
+    await f.expand([], [attachment]);
+    assert.equal(f.requests.length, 0);
   } finally { await f.store.close(); }
 });
 
@@ -377,4 +451,66 @@ test("CSI expansion returns immediately when its reconciliation signal is alread
     await manager.reconcileVolumeExpansion(claims, volumes, [{} as KubernetesObject], [], [], [], [], controller.signal);
     assert.deepEqual((await store.list(volumes)).items, []);
   } finally { await store.close(); }
+});
+
+test("CSI expansion reports malformed migrated volumes and skips missing CSI identities", async () => {
+  for (const scenario of ["malformed-migration", "missing-driver", "missing-handle", "unknown-driver"] as const) {
+    const f = await fixture();
+    try {
+      const volume = await f.volume();
+      if (scenario === "malformed-migration") {
+        await f.store.update(f.volumes, { ...volume, spec: {
+          capacity: volume.spec?.capacity,
+          claimRef: volume.spec?.claimRef,
+          azureDisk: { kind: "unmanaged", diskURI: "disk" },
+        } }, volume.metadata.resourceVersion);
+      } else {
+        const csi = { ...(volume.spec?.csi as Message) };
+        if (scenario === "missing-driver") delete csi.driver;
+        if (scenario === "missing-handle") delete csi.volumeHandle;
+        if (scenario === "unknown-driver") csi.driver = "unregistered.csi.test";
+        await f.store.update(f.volumes, { ...volume, spec: { ...volume.spec, csi } }, volume.metadata.resourceVersion);
+      }
+
+      await f.expand();
+
+      assert.equal(f.requests.length, 0, scenario);
+      assert.equal(f.errors.length, scenario === "malformed-migration" ? 1 : 0, scenario);
+      if (scenario === "malformed-migration") assert.match(String(f.errors[0]), /cannot be migrated to CSI/);
+    } finally { await f.store.close(); }
+  }
+});
+
+test("CSI expansion preserves a larger PV when the PVC has no reported capacity", async () => {
+  const f = await fixture();
+  try {
+    const claim = await f.claim();
+    const volume = await f.volume();
+    await f.store.update(f.claims, { ...claim, status: { phase: "Bound" } });
+    await f.store.update(f.volumes, { ...volume, spec: {
+      ...volume.spec,
+      capacity: { storage: "3Gi" },
+    } }, volume.metadata.resourceVersion);
+
+    await f.expand();
+
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual((await f.volume()).spec?.capacity, { storage: "3Gi" });
+    assert.deepEqual((await f.claim()).status?.capacity, { storage: "3221225472" });
+    assert.deepEqual(f.errors, []);
+  } finally { await f.store.close(); }
+});
+
+test("offline expansion suppresses repeated work while a volume remains in use", async () => {
+  const f = await fixture("OFFLINE", false, ["CREATE_DELETE_VOLUME", "EXPAND_VOLUME"], 10_000);
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "test" },
+    spec: { nodeName: "node", volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] }, status: { phase: "Running" } };
+  try {
+    await f.expand([pod]);
+    await f.expand([pod]);
+
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual((await f.claim()).status?.allocatedResourceStatuses, undefined);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.store.close(); }
 });

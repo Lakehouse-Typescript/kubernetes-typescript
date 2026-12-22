@@ -18,6 +18,18 @@ function causeFields(action: () => unknown): string[] {
   assert.fail("expected validation to fail");
 }
 
+test("normalization copies metadata independently and preserves field order", () => {
+  const configMaps = new ResourceRegistry().getByPlural("configmaps")!;
+  const shared = { app: "demo" };
+  const input = { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "example", labels: shared }, data: shared };
+  const result = normalizeObject(input, configMaps, "default", { validateSchema: false });
+  result.metadata.labels!.app = "changed";
+  assert.equal((result.data as Record<string, string>).app, "demo");
+  assert.equal(shared.app, "demo");
+  const withoutMetadata = normalizeObject({ data: { app: "demo" } }, { ...configMaps, validate: undefined }, "default", { validateSchema: false });
+  assert.deepEqual(Object.keys(withoutMetadata), ["data", "apiVersion", "kind", "metadata"]);
+});
+
 test("resource normalization covers generated names, DNS-label services and Secret string data", () => {
   const registry = new ResourceRegistry();
   const pod = registry.getByPlural("pods")!;
@@ -42,6 +54,16 @@ test("resource normalization covers generated names, DNS-label services and Secr
 test("resource normalization fills RoleBinding API groups", () => {
   const registry = new ResourceRegistry();
   const roleBinding = registry.getByPlural("rolebindings", "rbac.authorization.k8s.io", "v1")!;
+  const generated = normalizeObject({
+    metadata: { generateName: "generated-binding-" },
+    roleRef: { kind: "ClusterRole", name: "view" },
+  }, roleBinding, "default", { validateSchema: false, deferRbacValidation: true });
+  assert.equal(generated.metadata.generateName, "generated-binding-");
+  assert.ok(causeFields(() => normalizeObject({ metadata: {} }, roleBinding, "default", {
+    validateSchema: false,
+    deferRbacValidation: true,
+  })).includes("metadata.name"));
+
   const normalized = normalizeObject({
     metadata: { name: "read" },
     roleRef: { kind: "ClusterRole", name: "view" },
@@ -90,7 +112,8 @@ test("resource normalization handles ingress status, Pod templates and Secret da
   const podTemplate = registry.getByPlural("podtemplates")!;
   assert.doesNotThrow(() => normalizeObject({ metadata: { name: "empty-template" } }, podTemplate, "default", { validateSchema: false }));
   const replicationController = registry.getByPlural("replicationcontrollers")!;
-  assert.doesNotThrow(() => normalizeObject({ metadata: { name: "empty-controller" } }, replicationController, "default", { validateSchema: false }));
+  assert.ok(causeFields(() => normalizeObject({ metadata: { name: "empty-controller" } },
+    replicationController, "default", { validateSchema: false })).includes("spec.template"));
 
   const secret = registry.getByPlural("secrets")!;
   assert.ok(causeFields(() => normalizeObject({ metadata: { name: "bad-data" }, data: "invalid" }, secret, "default", {
@@ -128,6 +151,26 @@ test("resource normalization handles ingress status, Pod templates and Secret da
   assert.equal(emptySecret.type, "Opaque");
   assert.equal(emptySecret.data, undefined);
   assert.equal(emptySecret.stringData, undefined);
+});
+
+test("Service status normalization validates load balancer status independently", () => {
+  const registry = new ResourceRegistry();
+  const service = registry.getByPlural("services")!;
+  const warnings: string[] = [];
+  const normalized = normalizeObject({
+    metadata: { name: "load-balancer" },
+    spec: { type: "LoadBalancer" },
+    status: { loadBalancer: { ingress: [{ ip: "2001:0db8::1" }] } },
+  }, service, "default", { validateSchema: false, statusOnly: true, warnings });
+  assert.ok(normalized.status?.loadBalancer);
+  assert.ok(warnings.some((warning) => warning.includes("RFC 5952")));
+
+  const fields = causeFields(() => normalizeObject({
+    metadata: { name: "load-balancer" },
+    spec: { type: "LoadBalancer" },
+    status: { loadBalancer: { ingress: [{ ip: "invalid" }] } },
+  }, service, "default", { validateSchema: false, statusOnly: true }));
+  assert.ok(fields.includes("status.loadBalancer.ingress[0].ip"));
 });
 
 test("StatefulSet normalization removes gated maxUnavailable while preserving stored values", () => {

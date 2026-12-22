@@ -7,7 +7,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { validateCertificateSigningRequest } from "../src/api/certificate-signing-request.js";
+import {
+  certificateSigningRequestDER,
+  prepareCertificateSigningRequestCreate,
+  prepareCertificateSigningRequestUpdate,
+  validateCertificateSigningRequest,
+} from "../src/api/certificate-signing-request.js";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { isRecord, type KubernetesObject } from "../src/api/types.js";
@@ -43,6 +48,62 @@ test("certificate requests verify signatures, usages and signer names", async ()
   const object = manifest(requestPEM(request));
   object.spec = { ...object.spec, signerName: "kubernetes.io/legacy-unknown", usages: ["client auth", "client auth"], expirationSeconds: 599 };
   assert.throws(() => validateCertificateSigningRequest(object), ApiError);
+});
+
+test("CSR preparation clears absent identity fields and preserves only the requested subresource data", async () => {
+  const { request } = await createPodCertificateCSR("ED25519");
+  const created = manifest(requestPEM(request));
+  created.spec = { ...created.spec, uid: "old", extra: { old: ["value"] } };
+  prepareCertificateSigningRequestCreate(created, { username: "requester", uid: "", groups: [], extra: {} });
+  assert.equal(created.spec?.uid, undefined);
+  assert.equal(created.spec?.extra, undefined);
+  assert.deepEqual(created.status, { conditions: [] });
+
+  const populated = manifest(requestPEM(request));
+  prepareCertificateSigningRequestCreate(populated, { username: "requester", uid: "user-id", groups: ["users"], extra: { team: ["platform"] } });
+  assert.equal(populated.spec?.uid, "user-id");
+  assert.deepEqual(populated.spec?.extra, { team: ["platform"] });
+
+  const previous = manifest(requestPEM(request));
+  previous.spec = undefined;
+  previous.status = undefined;
+  const ordinary = manifest(requestPEM(request));
+  prepareCertificateSigningRequestUpdate(ordinary, previous, undefined);
+  assert.deepEqual(ordinary.spec, {});
+  assert.deepEqual(ordinary.status, {});
+  const approval = manifest(requestPEM(request));
+  approval.status = {};
+  prepareCertificateSigningRequestUpdate(approval, previous, "approval");
+  assert.deepEqual(approval.status, {});
+});
+
+test("CSR validation reports malformed requests, usages, conditions and certificate PEM", async () => {
+  const { request } = await createPodCertificateCSR("ED25519");
+  const pem = requestPEM(request);
+  const previous = manifest(pem);
+  previous.status = { conditions: [
+    { type: "Approved", status: "True" },
+    { type: "Denied", status: "True" },
+    { type: "Failed", status: "True" },
+  ], certificate: "old certificate" };
+  const candidate = manifest(pem);
+  candidate.spec = { ...candidate.spec, signerName: 12, usages: ["unknown", "unknown"] };
+  candidate.status = { conditions: [
+    { type: "", status: "Unknown" },
+    { type: "Approved", status: "False" },
+    { type: "Approved", status: "True" },
+    { type: "Denied", status: "Maybe" },
+  ], certificate: Buffer.from("-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n\n-----END CERTIFICATE-----\n").toString("base64") };
+  assert.throws(() => validateCertificateSigningRequest(candidate, previous), ApiError);
+
+  assert.throws(() => validateCertificateSigningRequest({
+    apiVersion: "certificates.k8s.io/v1", kind: "CertificateSigningRequest", metadata: { name: "missing-spec" },
+  }), ApiError);
+  assert.throws(() => certificateSigningRequestDER(Buffer.from("-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----").toString("base64")),
+    /expected CERTIFICATE REQUEST PEM block/);
+  const emptyCertificate = manifest(pem);
+  emptyCertificate.status = { certificate: Buffer.from("-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n").toString("base64") };
+  assert.throws(() => validateCertificateSigningRequest(emptyCertificate), ApiError);
 });
 
 test("RSA certificate requests support PKCS#1 and PSS signatures", { skip: !opensslAvailable }, async () => {
