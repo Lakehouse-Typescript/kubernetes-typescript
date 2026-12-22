@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { rootCertificates } from "node:tls";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
@@ -190,4 +191,172 @@ test("legacy token cleanup runner reports failures and stops when cancelled", as
   }
   assert.equal(logged.length, 1);
   assert.match(String(logged[0]?.[0]), /legacy token cleanup failed/);
+});
+
+test("service-account token reconciliation skips stale identities and handles immutable or raced writes", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry();
+  const accounts = registry.getByPlural("serviceaccounts")!, secrets = registry.getByPlural("secrets")!;
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "good", namespace: "ns", uid: "good-uid" } });
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "no-uid", namespace: "ns", uid: "" } });
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: {
+    name: "deleting", namespace: "ns", uid: "deleting-uid", deletionTimestamp: "2026-12-01T00:00:00Z",
+  } });
+  const token = (name: string, account: string, extra: Partial<KubernetesObject> = {}): KubernetesObject => {
+    const { metadata, ...fields } = extra;
+    return { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType, ...fields,
+      metadata: { name, namespace: "ns", ...metadata,
+        annotations: metadata?.annotations ?? { [serviceAccountNameAnnotation]: account } } };
+  };
+  await store.create(secrets, { apiVersion: "v1", kind: "Secret", metadata: { name: "ordinary", namespace: "ns" }, type: "Opaque" });
+  await store.create(secrets, token("deleted", "good", { metadata: { deletionTimestamp: "2026-12-01T00:00:00Z" } }));
+  await store.create(secrets, token("unannotated", ""));
+  await store.create(secrets, token("orphan", "missing"));
+  await store.create(secrets, token("stale-uid", "good", {
+    metadata: { annotations: { [serviceAccountNameAnnotation]: "good", [serviceAccountUidAnnotation]: "old-uid" } },
+  }));
+  await store.create(secrets, token("no-account-uid", "no-uid"));
+  await store.create(secrets, token("deleting-account", "deleting"));
+  await store.create(secrets, token("complete", "good", {
+    metadata: { annotations: { [serviceAccountNameAnnotation]: "good", [serviceAccountUidAnnotation]: "good-uid" } },
+    data: { namespace: Buffer.from("ns").toString("base64"), token: Buffer.from("present").toString("base64") },
+  }));
+  await store.create(secrets, token("immutable", "good", { immutable: true }));
+  await store.create(secrets, token("conflict", "good"));
+  await store.create(secrets, token("not-found", "good"));
+
+  const deleted: string[] = [], errors: unknown[] = [];
+  store.update = async (_resource, object) => {
+    if (object.metadata.name === "conflict") throw new ApiError("Conflict", "token changed");
+    if (object.metadata.name === "not-found") throw new ApiError("NotFound", "token removed");
+    throw new Error("unexpected update");
+  };
+  const controller = new ServiceAccountTokenController(store, registry, { issueLegacyToken: () => "unused" }, undefined,
+    async (_resource, secret) => { deleted.push(String(secret.metadata.name)); }, (error) => errors.push(error));
+  await controller.reconcile("ns");
+  assert.deepEqual(deleted.sort(), ["orphan", "stale-uid"]);
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /immutable service account token secret ns\/immutable/);
+
+  const unavailable = new ServiceAccountTokenController(store, new ResourceRegistry([]), { issueLegacyToken: () => "unused" });
+  await unavailable.run(new AbortController().signal);
+  await unavailable.reconcile("ns");
+  await store.close();
+});
+
+test("service-account token reconciliation propagates unexpected Secret write failures", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry();
+  const accounts = registry.getByPlural("serviceaccounts")!, secrets = registry.getByPlural("secrets")!;
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: "ns", uid: "account" } });
+  await store.create(secrets, { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+    metadata: { name: "failed", namespace: "ns", annotations: { [serviceAccountNameAnnotation]: "default" } } });
+  store.update = async () => { throw new Error("secret write failed"); };
+  const controller = new ServiceAccountTokenController(store, registry, { issueLegacyToken: () => "token" });
+  await assert.rejects(controller.reconcile("ns"), /secret write failed/);
+  await store.close();
+});
+
+test("service-account token controller uses its default delete and error handlers", async () => {
+  const registry = new ResourceRegistry(), secrets = registry.getByPlural("secrets")!;
+  const deleteStore = new MemoryObjectStore();
+  await deleteStore.create(secrets, { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+    metadata: { name: "orphan", namespace: "ns", annotations: { [serviceAccountNameAnnotation]: "missing" } } });
+  const deleting = new ServiceAccountTokenController(deleteStore, registry, { issueLegacyToken: () => "unused" });
+  await deleting.reconcile("ns");
+  assert.equal(await deleteStore.get(secrets, "ns", "orphan"), undefined);
+  await deleteStore.close();
+
+  const errorStore = new MemoryObjectStore(), accounts = registry.getByPlural("serviceaccounts")!;
+  await errorStore.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: "ns", uid: "account" } });
+  await errorStore.create(secrets, { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+    metadata: { name: "broken", namespace: "ns", annotations: { [serviceAccountNameAnnotation]: "default" } } });
+  errorStore.update = async () => { throw new Error("default handler write failure"); };
+  const originalError = console.error, logged: unknown[][] = [], stop = new AbortController();
+  console.error = (...values: unknown[]) => { logged.push(values); };
+  try {
+    const running = new ServiceAccountTokenController(errorStore, registry, { issueLegacyToken: () => "token" }).run(stop.signal);
+    setImmediate(() => stop.abort());
+    await running;
+  } finally {
+    console.error = originalError;
+    await errorStore.close();
+  }
+  assert.equal(logged.length, 1);
+  assert.match(String(logged[0]?.[0]), /service account token reconciliation failed/);
+});
+
+test("service-account token watches remove only references to deleted legacy tokens", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry();
+  const accounts = registry.getByPlural("serviceaccounts")!, secrets = registry.getByPlural("secrets")!;
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: "ns", uid: "" },
+    secrets: [{ name: "referenced" }] });
+  for (const name of ["referenced", "unreferenced"]) {
+    await store.create(secrets, { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+      metadata: { name, namespace: "ns", annotations: { [serviceAccountNameAnnotation]: "default" } } });
+  }
+  const stop = new AbortController();
+  const controller = new ServiceAccountTokenController(store, registry, { issueLegacyToken: () => "unused" }, undefined,
+    async () => {}, () => {});
+  const running = controller.run(stop.signal);
+  try {
+    await delay(10);
+    await store.create(secrets, { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: { name: "not-a-token", namespace: "ns" } });
+    for (const name of ["referenced", "unreferenced"]) await store.delete(secrets, "ns", name);
+    await eventually(async () => records((await store.get(accounts, "ns", "default"))?.secrets).length === 0);
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
+});
+
+test("service-account token watches replay pending removals after reconnect", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry();
+  const accounts = registry.getByPlural("serviceaccounts")!, secrets = registry.getByPlural("secrets")!;
+  await store.create(accounts, { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: "default", namespace: "ns", uid: "account" },
+    secrets: [{ name: "gone" }] });
+  const token = await store.create(secrets, { apiVersion: "v1", kind: "Secret", type: serviceAccountTokenSecretType,
+    metadata: { name: "gone", namespace: "ns", annotations: { [serviceAccountNameAnnotation]: "default" } } });
+  const staleDeletionEvent: KubernetesObject = structuredClone(token);
+  let firstSecretWatch = true, secretWatchCount = 0, conflicts = 0;
+  const originalWatch = store.watch.bind(store);
+  store.watch = async (options) => {
+    if (options.resource.plural === "secrets") {
+      secretWatchCount++;
+      if (firstSecretWatch) {
+        firstSecretWatch = false;
+        return {
+          initial: [],
+          resourceVersion: "1",
+          events: (async function* () {
+            await store.delete(secrets, "ns", "gone");
+            yield { type: "DELETED" as const, revision: "2", object: staleDeletionEvent };
+          })(),
+          close() {},
+        };
+      }
+    }
+    return originalWatch(options);
+  };
+  const originalUpdate = store.update.bind(store);
+  store.update = async (resource, object, resourceVersion, options) => {
+    if (resource.plural === "serviceaccounts" && secretWatchCount < 2) {
+      conflicts++;
+      throw new ApiError("Conflict", "account changed during token deletion");
+    }
+    return originalUpdate(resource, object, resourceVersion, options);
+  };
+  const stop = new AbortController(), errors: unknown[] = [];
+  const controller = new ServiceAccountTokenController(store, registry, { issueLegacyToken: () => "unused" }, undefined,
+    async () => {}, (error) => errors.push(error));
+  const running = controller.run(stop.signal);
+  try {
+    await eventually(async () => records((await store.get(accounts, "ns", "default"))?.secrets).length === 0);
+    assert.equal(secretWatchCount >= 2, true);
+    assert.ok(conflicts > 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
 });
