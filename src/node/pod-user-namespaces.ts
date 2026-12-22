@@ -39,8 +39,8 @@ export function validateUserNamespaceIdsPerPod(value: number): number {
 
 function parseSubIds(output: string): Range {
   const lines = output.trim().split("\n");
-  const fields = lines[0]?.trim().split(/\s+/) ?? [];
-  if (lines.length !== 1 || fields.length !== 4 || !/^\d+$/.test(fields[2] ?? "") || !/^\d+$/.test(fields[3] ?? "")) {
+  const fields = lines[0]!.trim().split(/\s+/);
+  if (lines.length !== 1 || fields.length !== 4 || !/^\d+$/.test(fields[2]!) || !/^\d+$/.test(fields[3]!)) {
     throw new Error("getsubids must return one subordinate ID range for kubelet");
   }
   const start = Number(fields[2]);
