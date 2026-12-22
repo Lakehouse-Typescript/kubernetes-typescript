@@ -154,8 +154,11 @@ test("DRA quota usage skips malformed requests and subtracts matching Pod reques
         null,
       ] },
       { exactly: { deviceClassName: "gpu" } },
+      { exactly: { deviceClassName: "gpu", allocationMode: "All" } },
       { exactly: { deviceClassName: "gpu", allocationMode: "Unsupported", count: 4 } },
       { exactly: { deviceClassName: "gpu", count: "bad" } },
+      { exactly: { deviceClassName: "gpu", count: -1 } },
+      { exactly: { deviceClassName: "gpu", count: 1.5 } },
       { exactly: { deviceClassName: "unmapped", count: "2" } },
       5,
     ]));
@@ -172,10 +175,10 @@ test("DRA quota usage skips malformed requests and subtracts matching Pod reques
     await new ResourceQuotaController(store, registry).initialize();
     const actual = await used(store, quotas, "devices");
     assert.deepEqual(actual, {
-      "gpu.deviceclass.resource.k8s.io/devices": "8",
+      "gpu.deviceclass.resource.k8s.io/devices": "40",
       "unmapped.deviceclass.resource.k8s.io/devices": "2",
-      "requests.example.com/gpu": "8",
-      "requests.deviceclass.resource.kubernetes.io/gpu": "8",
+      "requests.example.com/gpu": "40",
+      "requests.deviceclass.resource.kubernetes.io/gpu": "40",
     });
   } finally {
     await store.close();

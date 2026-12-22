@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { record } from "../src/api/json.js";
-import { buildOpenApiV3Document, OpenApiV3Service, openApiV3SchemaAtPath } from "../src/api/openapi-v3.js";
+import { buildOpenApiV3Document, createOpenApiV3Payload, OpenApiV3Service, openApiV3SchemaAtPath } from "../src/api/openapi-v3.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 
@@ -179,6 +179,8 @@ test("OpenAPI v3 discovery refreshes local and remote paths when their definitio
   const registry = new ResourceRegistry([]), service = new OpenApiV3Service(registry);
   assert.equal(service.document("apis/example.com"), undefined);
   assert.equal(service.document("apis/example.com/v1"), undefined);
+  assert.ok(service.document("api/v1"));
+  assert.equal(service.document("api/v2"), undefined);
   const remote = { "apis/remote.example/v1": { serverRelativeURL: "/remote?hash=first" } };
   const initial = service.discovery([], remote);
   assert.equal(service.discovery([], remote), initial);
@@ -212,6 +214,29 @@ test("OpenAPI v3 schema paths resolve array items and map values", () => {
       } } } }],
     } };
   assert.deepEqual(openApiV3SchemaAtPath(resource, ["spec", "items", "@item", "value"]), { type: "string" });
+  assert.deepEqual(openApiV3SchemaAtPath(resource, ["spec", "items", "k:name", "value"]), { type: "string" });
+  assert.deepEqual(openApiV3SchemaAtPath(resource, ["spec", "items", "v:name", "value"]), { type: "string" });
+  assert.deepEqual(openApiV3SchemaAtPath(resource, ["spec", "items", "i:0", "value"]), { type: "string" });
   assert.deepEqual(openApiV3SchemaAtPath(resource, ["spec", "labels", "team"]), { type: "string" });
   assert.equal(openApiV3SchemaAtPath(resource, ["spec", "missing"]), undefined);
+});
+
+test("OpenAPI v3 resolves built-in references and creates stable payloads", () => {
+  const core: ResourceDefinition = {
+    apiVersion: "v1", group: "", version: "v1", plural: "pods", singularName: "pod", kind: "Pod",
+    namespaced: true, verbs: ["get"], schemaName: "io.k8s.api.core.v1.Pod", openApiSchema: {
+      $ref: "#/components/schemas/io.k8s.api.core.v1.PodSpec",
+    },
+  };
+  assert.equal(openApiV3SchemaAtPath(core, ["containers", "@item", "name"])?.type, "string");
+  assert.equal(openApiV3SchemaAtPath({ ...core, schemaName: undefined, openApiSchema: undefined }, []), undefined);
+  assert.ok(buildOpenApiV3Document("", "v1", []));
+  assert.equal(buildOpenApiV3Document("missing.example", "v1", []), undefined);
+  assert.equal(buildOpenApiV3Document("missing.example", "v1", []), undefined);
+  assert.deepEqual(openApiV3SchemaAtPath({ ...core, openApiSchema: { $ref: "#/components/schemas/missing" } }, []),
+    { $ref: "#/components/schemas/missing" });
+
+  const payload = createOpenApiV3Payload({ openapi: "3.0.0", paths: {} });
+  assert.equal(payload.body, JSON.stringify({ openapi: "3.0.0", paths: {} }));
+  assert.match(payload.hash, /^[A-F0-9]{128}$/);
 });
