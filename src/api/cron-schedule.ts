@@ -147,6 +147,15 @@ function dayMatches(schedule: CronSchedule, local: ZonedMinute): boolean {
   return dateMatches || weekdayMatches;
 }
 
+function hasCalendarDate(schedule: CronSchedule): boolean {
+  if (schedule.dayOfMonthWildcard || !schedule.dayOfWeekWildcard) return true;
+  for (const month of schedule.month) {
+    const maximumDay = month === 2 ? 29 : month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+    if ([...schedule.dayOfMonth].some((day) => day <= maximumDay)) return true;
+  }
+  return false;
+}
+
 function localDateStart(
   year: number,
   month: number,
@@ -242,6 +251,7 @@ export function nextCronOccurrence(
     hour: "numeric",
     minute: "numeric",
   });
+  if (!hasCalendarDate(schedule)) return undefined;
   let cursor = Math.floor(afterExclusive / 60_000) * 60_000 + 60_000;
   const maximumDays = 146_097;
   for (let scannedDays = 0; scannedDays < maximumDays; scannedDays += 1) {

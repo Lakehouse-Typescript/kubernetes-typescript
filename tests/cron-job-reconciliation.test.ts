@@ -138,6 +138,92 @@ test("CronJob honors deadlines, reports invalid schedules and handles name colli
   assert.match(String(errors[0]), /invalid time zone/);
 });
 
+test("CronJob reports malformed templates, schedules, and concurrency policies independently", async () => {
+  const { create, reconcile, errors } = fixture();
+  await create("template", { jobTemplate: {} });
+  await create("schedule", { schedule: "not a cron schedule" });
+  await create("policy", { concurrencyPolicy: "Never" });
+
+  await reconcile();
+
+  assert.equal(errors.length, 3);
+  const messages = errors.map(String);
+  assert.ok(messages.some((message) => /Job template/.test(message)));
+  assert.ok(messages.some((message) => /cron|schedule/i.test(message)));
+  assert.ok(messages.some((message) => /concurrencyPolicy/.test(message)));
+});
+
+test("CronJob keeps a matching scheduled Job and formats UTC timestamps", async (context) => {
+  const { store, jobs, create, get, children, reconcile, errors } = fixture();
+  context.mock.method(Date, "now", () => Date.parse("2025-03-30T01:01:00Z"));
+  await create("existing", { timeZone: "UTC" }, "2025-03-30T00:40:00Z");
+  const scheduledMinute = Math.floor(Date.parse("2025-03-30T01:00:00Z") / 60_000);
+  await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: {
+    name: `existing-${scheduledMinute}`, namespace: "default", uid: "existing-job-uid",
+    ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name: "existing", uid: "existing-uid", controller: true }],
+  } });
+
+  await reconcile();
+
+  assert.equal((await children()).length, 1);
+  assert.equal((await get("existing")).status?.lastScheduleTime, "2025-03-30T01:00:00.000Z");
+  assert.deepEqual(errors, []);
+});
+
+test("CronJob uses safe defaults for malformed template metadata and missing terminal timestamps", async (context) => {
+  const { store, jobs, create, children, reconcile, errors } = fixture();
+  context.mock.method(Date, "now", () => Date.parse("2025-03-30T01:16:00Z"));
+  await create("labels", { jobTemplate: {
+    metadata: { labels: [], annotations: "invalid" },
+    spec: { template: { spec: { restartPolicy: "Never", containers: [{ name: "app", image: "example" }] } } },
+  } }, "2025-03-30T00:40:00Z");
+  await create("archive", { suspend: true, successfulJobsHistoryLimit: 1 });
+  for (const name of ["first", "second"]) {
+    await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: {
+      name, namespace: "default", uid: name,
+      ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name: "archive", uid: "archive-uid", controller: true }],
+    }, status: { conditions: [{ type: "Complete", status: "True" }] } });
+  }
+
+  await reconcile();
+
+  const created = (await children()).find((job) => job.metadata.name?.startsWith("labels-"));
+  assert.ok(created);
+  assert.deepEqual(created.metadata.labels, {});
+  assert.equal(typeof created.metadata.annotations?.["batch.kubernetes.io/cronjob-scheduled-timestamp"], "string");
+  assert.equal((await store.list(jobs, "default")).items.filter((job) => job.metadata.name === "first" || job.metadata.name === "second").length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("CronJob returns cleanly when its API resources are unavailable", async () => {
+  const registry = new ResourceRegistry();
+  registry.getByPlural = () => undefined;
+  await new CronJobController(new MemoryObjectStore(), registry).run(new AbortController().signal);
+});
+
+test("CronJob controller watches both resources and stops on cancellation", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const controller = new CronJobController(store, registry, { onError: () => undefined, resyncIntervalMs: 5 });
+  const abort = new AbortController();
+  const running = controller.run(abort.signal);
+  setTimeout(() => abort.abort(), 15);
+  await running;
+  await store.close();
+});
+
+test("CronJob caches a schedule that has no matching calendar date", async (context) => {
+  const { create, reconcile, children, errors } = fixture();
+  context.mock.method(Date, "now", () => Date.parse("2025-03-30T01:16:00Z"));
+  await create("impossible-date", { schedule: "0 0 30 2 *", timeZone: "UTC" });
+
+  await reconcile();
+  await reconcile();
+
+  assert.deepEqual(await children(), []);
+  assert.deepEqual(errors, []);
+});
+
 test("CronJob removes its deletion finalizer and leaves other finalizers in place", async () => {
   const { store, cronJobs, jobs, reconcile, errors } = fixture();
   const controllerFinalizer = "batch.kubernetes.io/cronjob-controller-cleanup";

@@ -54,6 +54,12 @@ test("monthly cron schedules skip nonmatching months and dates", () => {
     Date.parse("2024-02-01T00:00:00Z"));
 });
 
+test("impossible calendar dates have no next cron occurrence", () => {
+  const februaryThirtieth = parseCronSchedule("0 0 30 2 *");
+  assert.equal(nextCronOccurrence(februaryThirtieth, Date.parse("2025-01-01T00:00:00Z"), "UTC"), undefined);
+  assert.throws(() => nextCronOccurrence(februaryThirtieth, Date.parse("2025-01-01T00:00:00Z"), "Not/AZone"), RangeError);
+});
+
 test("cron occurrence search crosses a historically skipped local date", () => {
   const schedule = parseCronSchedule("0 0 1 * *");
   const previous = previousCronOccurrence(schedule, Date.parse("2011-12-30T10:30:00Z"), "Pacific/Apia");
