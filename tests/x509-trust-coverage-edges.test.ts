@@ -91,3 +91,26 @@ test("certificate trust verifies a peer through its issuing CA", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("certificate trust contains issuer verification errors", () => {
+  const [leafPem, authorityPem] = rootCertificates;
+  assert.ok(leafPem && authorityPem);
+  const leaf = new X509Certificate(leafPem), authority = new X509Certificate(authorityPem);
+  assert.equal(authority.ca, true);
+  const bundle = parseCertificateAuthorityBundle(Buffer.from(authority.toString()), "client CA");
+  const socket = {
+    authorized: true,
+    getPeerCertificate: () => ({ raw: leaf.raw, issuerCertificate: { raw: authority.raw } }),
+  } as unknown as TLSSocket;
+  const descriptor = Object.getOwnPropertyDescriptor(X509Certificate.prototype, "checkIssued");
+  assert.ok(descriptor);
+  Object.defineProperty(X509Certificate.prototype, "checkIssued", {
+    ...descriptor,
+    value: () => { throw new Error("issuer check failed"); },
+  });
+  try {
+    assert.equal(certificateChainTrustedBy(socket, bundle), false);
+  } finally {
+    Object.defineProperty(X509Certificate.prototype, "checkIssued", descriptor);
+  }
+});

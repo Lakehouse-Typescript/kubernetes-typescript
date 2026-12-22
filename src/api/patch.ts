@@ -460,7 +460,7 @@ function findListItem(list: unknown[], marker: string, resource: ResourceDefinit
     }
     return list.findIndex((item) => isDeepEqual(item, value));
   }
-  throw new Error("unknown managed fields list item marker");
+  return -1;
 }
 
 function getOwnedValue(root: unknown, path: string[], resource: ResourceDefinition): unknown {

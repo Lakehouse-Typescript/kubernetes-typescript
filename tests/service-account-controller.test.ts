@@ -34,6 +34,17 @@ test("default service account creation tolerates a concurrent create and reports
     /storage unavailable/);
 });
 
+test("service account reconciliation returns when required APIs are unavailable", async () => {
+  const store = new MemoryObjectStore();
+  const controller = new ServiceAccountController(store, new ResourceRegistry([]));
+  try {
+    await controller.ensureDefaultServiceAccount("team");
+    await controller.run(new AbortController().signal);
+  } finally {
+    await store.close();
+  }
+});
+
 test("namespace creation returns while the default service account is being reconciled", { timeout: 15_000 }, async () => {
   let release = (): void => undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -108,6 +119,8 @@ test("an external service account controller reconciles existing namespaces", { 
       assert.ok(Date.now() < deadline, "external controller did not create the account");
       await delay(10);
     }
+    const namespace = (await server.controllerStore.get(namespaces, undefined, "external"))!;
+    await server.controllerStore.delete(namespaces, undefined, "external", namespace.metadata.resourceVersion);
   } finally {
     stop.abort();
     await running;

@@ -569,26 +569,35 @@ test("default HPA behavior clamps recommendations and applies both policy select
 });
 
 test("rescale events identify the metric that drove the increase", async () => {
-  const cases: Array<{ metric: Record<string, unknown>; description: string }> = [
+  const cases: Array<{ metric: Record<string, unknown>; description: string; objectValue?: string }> = [
     { metric: { type: "Resource", resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 80 } } },
       description: "cpu resource utilization (percentage of request)" },
     { metric: { type: "ContainerResource", containerResource: { name: "cpu", container: "app",
       target: { type: "Utilization", averageUtilization: 80 } } },
       description: "cpu container resource utilization (percentage of request)" },
+    { metric: { type: "Resource", resource: { name: "cpu", target: { type: "AverageValue", averageValue: "100m" } } },
+      description: "cpu resource" },
+    { metric: { type: "ContainerResource", containerResource: { name: "cpu", container: "app",
+      target: { type: "AverageValue", averageValue: "100m" } } }, description: "cpu resource" },
     { metric: { type: "Pods", pods: { metric: { name: "requests" }, target: { type: "AverageValue", averageValue: "10" } } },
       description: "pods metric requests" },
     { metric: { type: "Object", object: { metric: { name: "requests" },
       describedObject: { apiVersion: "apps/v1", kind: "Deployment", name: "web" }, target: { type: "Value", value: "10" } } },
       description: "Deployment metric requests" },
+    { metric: { type: "Object", object: { metric: { name: "requests" },
+      describedObject: { apiVersion: "apps/v1", kind: "Deployment", name: "web" },
+      target: { type: "AverageValue", averageValue: "10" } } }, description: "Deployment metric requests", objectValue: "40" },
     { metric: { type: "External", external: { metric: { name: "queue", selector: { matchLabels: { zone: "east" },
       matchExpressions: [{ key: "tier", operator: "In", values: ["gold"] }] } }, target: { type: "Value", value: "10" } } },
       description: "external metric queue(&{MatchLabels:map[zone:east] MatchExpressions:[{Key:tier Operator:In Values:[gold]}]})" },
+    { metric: { type: "External", external: { metric: { name: "queue" }, target: { type: "Value", value: "10" } } },
+      description: "external metric queue(<nil>)" },
   ];
-  for (const { metric, description } of cases) {
+  for (const { metric, description, objectValue = "20" } of cases) {
     const f = await fixture({ onMetricApiRequest: async (group, path) => {
       if (group === "external.metrics.k8s.io") return { items: [{ value: "30" }] };
-      const items = [{ describedObject: { name: "web-0" }, value: "20" }];
-      if (path.includes("pods/*")) items.push({ describedObject: { name: "web-1" }, value: "20" });
+      const items = [{ describedObject: { name: "web-0" }, value: objectValue }];
+      if (path.includes("pods/*")) items.push({ describedObject: { name: "web-1" }, value: objectValue });
       return { items };
     } });
     try {
@@ -596,7 +605,9 @@ test("rescale events identify the metric that drove the increase", async () => {
       await f.store.update(f.autoscalers, { ...autoscaler, metadata: { ...autoscaler.metadata, uid: "hpa-uid" } });
       await f.reconcile();
       const events = new ResourceRegistry().getByPlural("events", "", "v1")!;
-      const event = (await f.store.list(events, "test")).items.find((item) => item.reason === "SuccessfulRescale");
+      const eventList = await f.store.list(events, "test");
+      const event = eventList.items.find((item) => item.reason === "SuccessfulRescale");
+      assert.ok(event, `${JSON.stringify(metric)}: ${JSON.stringify(eventList.items)}`);
       assert.ok(String(event?.message).endsWith("reason: " + description + " above target"), String(event?.message));
     } finally { await f.store.close(); }
   }

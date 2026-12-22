@@ -36,3 +36,17 @@ test("reports unavailable etcd with startup guidance", async (t) => {
     return true;
   });
 });
+
+test("reports configuration failures during startup", async () => {
+  await assert.rejects(execute(process.execPath, ["--import", "tsx", "src/cli.ts"], {
+    cwd: root,
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, KUBERNETES_API_PORT: "invalid",
+      KUBERNETES_STORAGE_BACKEND: "memory" },
+    timeout: 10_000,
+  }), (error: unknown) => {
+    const failure = error as Error & { code: number; stderr: string };
+    assert.equal(failure.code, 1);
+    assert.match(failure.stderr, /Kubernetes API server could not start: KUBERNETES_API_PORT must be an integer/);
+    return true;
+  });
+});

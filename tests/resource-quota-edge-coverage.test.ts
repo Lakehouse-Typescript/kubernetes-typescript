@@ -24,6 +24,35 @@ async function used(store: MemoryObjectStore, quotaResource: ResourceDefinition,
   return record(record((await store.get(quotaResource, "default", name))?.status)?.used);
 }
 
+test("quota reservations are empty when the ResourceQuota API is unavailable", async () => {
+  const store = new MemoryObjectStore();
+  try {
+    const controller = new ResourceQuotaController(store, new ResourceRegistry([]));
+    assert.deepEqual(await controller.reserveWrites([]), []);
+  } finally {
+    await store.close();
+  }
+});
+
+test("quota status-only updates bypass write reservations", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const quotas = registry.getByPlural("resourcequotas")!;
+  const previous = object(quotas, "compute", { hard: { "requests.cpu": "2" } });
+  try {
+    const controller = new ResourceQuotaController(store, registry);
+    const reservations = await controller.reserveWrites([{
+      operation: "update",
+      resource: quotas,
+      previous,
+      object: { ...previous, status: { used: { "requests.cpu": "1" } } },
+    }]);
+    assert.deepEqual(reservations, []);
+  } finally {
+    await store.close();
+  }
+});
+
 test("quota storage-class usage handles default, legacy, explicit and malformed selectors", async () => {
   const registry = new ResourceRegistry();
   const store = new MemoryObjectStore();

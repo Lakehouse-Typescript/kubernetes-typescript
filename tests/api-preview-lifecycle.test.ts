@@ -45,6 +45,21 @@ test("dry-run creates previews and CRD deletion removes stored custom resources"
     const servicePreview = await request("POST", services + "?dryRun=All", service);
     assert.equal(servicePreview.status, 201, JSON.stringify(servicePreview.body));
     assert.equal((await request("GET", services + "/web")).status, 404);
-    assert.equal((await request("POST", services, service)).status, 201);
+    const createdService = await request("POST", services, service);
+    assert.equal(createdService.status, 201, JSON.stringify(createdService.body));
+    const candidate = structuredClone(createdService.body);
+    const ports = (candidate.spec as Record<string, unknown>).ports as Array<Record<string, unknown>>;
+    ports[0]!.port = 81;
+
+    const updatePreview = await request("PUT", services + "/web?dryRun=All", candidate);
+    assert.equal(updatePreview.status, 200, JSON.stringify(updatePreview.body));
+    assert.equal(((updatePreview.body.spec as Record<string, unknown>).ports as Array<Record<string, unknown>>)[0]?.port, 81);
+    const unchanged = await request("GET", services + "/web");
+    assert.equal(((unchanged.body.spec as Record<string, unknown>).ports as Array<Record<string, unknown>>)[0]?.port, 80);
+
+    const updatedService = await request("PUT", services + "/web", candidate);
+    assert.equal(updatedService.status, 200, JSON.stringify(updatedService.body));
+    const stored = await request("GET", services + "/web");
+    assert.equal(((stored.body.spec as Record<string, unknown>).ports as Array<Record<string, unknown>>)[0]?.port, 81);
   } finally { await server.close(); }
 });

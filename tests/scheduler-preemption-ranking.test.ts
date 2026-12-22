@@ -18,8 +18,10 @@ test("preemption ranks nodes by budget violations, priority, victim count and st
     victims: Victim[];
     protected?: string;
     selector?: Record<string, unknown>;
-    disruptionsAllowed?: number;
+    disruptionsAllowed?: unknown;
     disruptedVictim?: string;
+    budgetNamespace?: string;
+    malformedBudget?: boolean;
     selected: string;
   }> = [
     { victims: [
@@ -50,6 +52,18 @@ test("preemption ranks nodes by budget violations, priority, victim count and st
       { name: "single", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
     ], selector: { matchExpressions: [{ key: "app", operator: "In", values: ["first", "second", "single"] }] },
     disruptionsAllowed: 1, selected: "b" },
+    { victims: [
+      { name: "protected", node: "a", cpu: "4", priority: 1, start: "2025-01-01T00:00:00Z" },
+      { name: "free", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
+    ], protected: "protected", budgetNamespace: "elsewhere", selected: "a" },
+    { victims: [
+      { name: "protected", node: "a", cpu: "4", priority: 1, start: "2025-01-01T00:00:00Z" },
+      { name: "free", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
+    ], protected: "protected", disruptionsAllowed: "malformed", selected: "b" },
+    { victims: [
+      { name: "protected", node: "a", cpu: "4", priority: 1, start: "2025-01-01T00:00:00Z" },
+      { name: "free", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
+    ], malformedBudget: true, selected: "a" },
   ];
   for (const scenario of scenarios) {
     const registry = new ResourceRegistry(), store = new MemoryObjectStore();
@@ -69,11 +83,13 @@ test("preemption ranks nodes by budget violations, priority, victim count and st
           status: { phase: "Running", startTime: victim.start } };
         await store.create(pods, object);
       }
-      if (scenario.protected !== undefined || scenario.selector !== undefined) await store.create(budgets, {
+      if (scenario.protected !== undefined || scenario.selector !== undefined || scenario.malformedBudget) await store.create(budgets, {
         apiVersion: "policy/v1",
         kind: "PodDisruptionBudget",
-        metadata: { name: "protect", namespace: "ns" },
-        spec: { selector: scenario.selector ?? { matchLabels: { app: scenario.protected } } },
+        metadata: { name: "protect", namespace: scenario.budgetNamespace ?? "ns" },
+        ...(scenario.malformedBudget ? {} : {
+          spec: { selector: scenario.selector ?? { matchLabels: { app: scenario.protected } } },
+        }),
         status: { disruptionsAllowed: scenario.disruptionsAllowed ?? 0, ...(scenario.disruptedVictim === undefined ? {} : {
           disruptedPods: { [scenario.disruptedVictim]: "2025-01-01T00:00:00Z" },
         }) },

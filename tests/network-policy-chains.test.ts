@@ -63,6 +63,37 @@ test("matching rule samples preserve differences in the remaining rules", () => 
   assert.deepEqual(expanded(shared), expanded(plan));
 });
 
+test("chain sharing rewrites jump targets and preserves rules without jumps", () => {
+  const first = "KNP-I-000000000000000001", second = "KNP-I-000000000000000002";
+  const plan: NetfilterPlan = { family: 4, chains: new Map([
+    [second, ["shared rule"]], [first, ["shared rule"]],
+    ["KNP-IN", [`-A KNP-IN -j ${second}`, "-A KNP-IN -m comment --comment keep"]],
+  ]) };
+  const shared = shareNetworkPolicyChains(plan);
+  assert.equal(shared.chains.has(second), false);
+  assert.deepEqual(shared.chains.get("KNP-IN"), [
+    `-A KNP-IN -j ${first}`, "-A KNP-IN -m comment --comment keep",
+  ]);
+});
+
+test("signature size limits leave later identical chains independent", () => {
+  const name = (index: number): string => `KNP-I-${String(index).padStart(18, "0")}`;
+  const chains = new Map<string, string[]>();
+  for (let index = 1; index <= 360; index++) {
+    chains.set(name(index), ["x".repeat(3_996) + String(index).padStart(4, "0")]);
+  }
+  const repeatedRules = ["x".repeat(3_996) + "pair"];
+  const firstRepeated = name(361), secondRepeated = name(362);
+  chains.set(firstRepeated, repeatedRules);
+  chains.set(secondRepeated, repeatedRules);
+  const plan: NetfilterPlan = { family: 4, chains };
+
+  const shared = shareNetworkPolicyChains(plan);
+
+  assert.equal(shared.chains.has(firstRepeated), true);
+  assert.equal(shared.chains.has(secondRepeated), true);
+});
+
 test("both Linux backends install one chain for identical Pod rules", { skip: process.platform !== "linux" }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "policy-chains-"));
   const save = join(directory, "save"), restore = join(directory, "restore"), nft = join(directory, "nft");

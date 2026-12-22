@@ -169,3 +169,32 @@ test("API enforces namespace policies and controller writes use the same admissi
       (error: unknown) => error instanceof ApiError && error.reason === "Forbidden");
   } finally { await server.close(); }
 });
+
+test("API returns Pod Security warnings for updates admitted under warn policy", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  await server.listen();
+  const native = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = native.address();
+  assert.ok(address !== null && typeof address !== "string");
+  const base = "http://127.0.0.1:" + address.port;
+  const headers = { authorization: "Bearer admin-token", "content-type": "application/json" };
+  try {
+    const namespace = await fetch(base + "/api/v1/namespaces", { method: "POST", headers, body: JSON.stringify({
+      apiVersion: "v1", kind: "Namespace", metadata: { name: "warning-only",
+        labels: { "pod-security.kubernetes.io/warn": "restricted" } },
+    }) });
+    assert.equal(namespace.status, 201, await namespace.clone().text());
+    const created = await fetch(base + "/api/v1/namespaces/warning-only/pods", { method: "POST", headers,
+      body: JSON.stringify({ ...pod({ containers: [{ name: "app", image: "example:v1", securityContext: { privileged: true } }] }),
+        metadata: { name: "example", namespace: "warning-only" } }) });
+    assert.equal(created.status, 201, await created.clone().text());
+
+    const candidate = await created.json() as KubernetesObject;
+    const containers = candidate.spec?.containers as Array<Record<string, unknown>>;
+    containers[0]!.image = "example:v2";
+    const updated = await fetch(base + "/api/v1/namespaces/warning-only/pods/example", { method: "PUT", headers,
+      body: JSON.stringify(candidate) });
+    assert.equal(updated.status, 200, await updated.clone().text());
+    assert.match(updated.headers.get("warning") ?? "", /privileged/);
+  } finally { await server.close(); }
+});

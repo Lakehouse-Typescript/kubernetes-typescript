@@ -223,7 +223,7 @@ function metricDescription(metric: RecordValue | undefined): string {
   const identifier = record(source.metric) ?? {};
   const name = stringValue(identifier.name) ?? "";
   if (type === "Pods") return "pods metric " + name;
-  if (type === "Object" && record(source.target)?.value != null) {
+  if (type === "Object" && (record(source.target)?.value != null || record(source.target)?.averageValue != null)) {
     return (stringValue(record(source.describedObject)?.kind) ?? "") + " metric " + name;
   }
   const selector = record(identifier.selector);

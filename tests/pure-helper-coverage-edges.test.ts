@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { builtinDeprecation, introducedAfter } from "../src/api/api-deprecation.js";
+import { builtinApiLifecycle } from "../src/api/builtin-api-lifecycle.js";
 import { builtinStorageVersion, convertBuiltinToStorage, convertBuiltinVersion } from "../src/api/builtin-version-conversion.js";
 import { applyHpaToleranceGate } from "../src/api/hpa-tolerance.js";
 import { initializePersistentVolumeStatus, preparePersistentVolumeStatus } from "../src/api/persistent-volume-status.js";
@@ -72,6 +73,22 @@ test("built-in API deprecation follows the selected emulation release", () => {
   assert.equal(introducedAfter(introduced, "1.36"), true);
   assert.equal(introducedAfter(introduced, "1.37"), false);
   assert.equal(introducedAfter({ ...introduced, customResourceDefinition: "workloads.example.test" }, "1.36"), false);
+});
+
+test("core API deprecations without a removal release keep their warning shape", () => {
+  const lifecycle = builtinApiLifecycle as Record<string, readonly [string, string | null]>;
+  const key = "/v1/CoverageCoreResource";
+  const previous = lifecycle[key];
+  lifecycle[key] = ["1.36", null];
+  try {
+    const resource: ResourceDefinition = { ...eventResource, group: "", version: "v1", kind: "CoverageCoreResource" };
+    assert.deepEqual(builtinDeprecation(resource), {
+      warning: "v1 CoverageCoreResource is deprecated in v1.36+",
+    });
+  } finally {
+    if (previous === undefined) delete lifecycle[key];
+    else lifecycle[key] = previous;
+  }
 });
 
 test("legacy HPA tolerance annotations handle missing, malformed, and non-object data", () => {

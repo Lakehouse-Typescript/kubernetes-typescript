@@ -869,3 +869,26 @@ test("coordinated election watches candidates, recreates deleted entries and col
     assert.deepEqual(errors, []);
   } finally { stop.abort(); await Promise.all(tasks); await store.close(); }
 });
+
+test("coordinated election skips expired candidates without names", { timeout: 5_000 }, async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
+  const candidates = registry.getByPlural("leasecandidates", "coordination.k8s.io", "v1beta1")!;
+  const malformed: KubernetesObject = { apiVersion: "coordination.k8s.io/v1beta1", kind: "LeaseCandidate",
+    metadata: { namespace: "test" }, spec: { renewTime: coordinationTime(Date.now() - 31 * 60_000) } };
+  const originalList = store.list.bind(store);
+  store.list = async (resource, namespace) => {
+    const listed = await originalList(resource, namespace);
+    return resource === candidates ? { ...listed, items: [malformed] } : listed;
+  };
+  let deleteCalls = 0;
+  const election = new CoordinatedLeaderElectionController(store, registry, async () => { deleteCalls++; });
+  const running = election.run(stop.signal);
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    assert.equal(deleteCalls, 0);
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
+});

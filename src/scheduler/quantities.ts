@@ -109,7 +109,7 @@ export function formatExactResourceQuantity(value: bigint): string {
   ] as const) {
     if (magnitude % scale === 0n) return sign + (magnitude / scale).toString() + suffix;
   }
-  return "0";
+  return sign + magnitude.toString();
 }
 
 export function addResources(target: ResourceVector, source: ResourceVector): void {

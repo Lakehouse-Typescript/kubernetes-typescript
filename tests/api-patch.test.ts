@@ -565,6 +565,11 @@ test("apply ignores malformed historical list ownership markers safely", () => {
         fieldsV1: { "f:spec": { "f:containers": { "k:bad-json": { "f:name": {} } } } } },
     ] } };
   assert.doesNotThrow(() => applyServerSideApply(malformedWithOtherOwner, podManifest("web:v1"), podResource, "manager-a", false));
+
+  const unknownMarker = { ...podManifest("web:v1"), metadata: { ...podManifest("web:v1").metadata,
+    managedFields: [{ manager: "manager-a", operation: "Apply" as const, apiVersion: "v1", fieldsType: "FieldsV1" as const,
+      fieldsV1: { "f:spec": { "f:containers": { "x:unknown": { "f:image": {} } } } } }] } };
+  assert.doesNotThrow(() => applyServerSideApply(unknownMarker, podManifest("web:v1"), podResource, "manager-a", false));
 });
 
 test("update managed fields compares positional list entries and scalar-to-object transitions", () => {

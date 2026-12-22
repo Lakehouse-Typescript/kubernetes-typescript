@@ -145,6 +145,39 @@ test("scheduler prefers a pre-bound volume over a smaller available volume", asy
   } finally { await f.close(); }
 });
 
+test("scheduler chooses the smallest matching volume and uses names to break capacity ties", async () => {
+  const scenarios = [
+    { volumes: [["large", "3Gi"], ["small", "1Gi"]], selected: "small" },
+    { volumes: [["a-small", "1Gi"], ["z-large", "3Gi"]], selected: "a-small" },
+    { volumes: [["z-disk", "2Gi"], ["a-disk", "2Gi"]], selected: "a-disk" },
+  ] as const;
+  for (const scenario of scenarios) {
+    const f = fixture();
+    try {
+      await f.node("node", "east");
+      await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+        metadata: { name: "local" }, provisioner: "kubernetes.io/no-provisioner", volumeBindingMode: "WaitForFirstConsumer" });
+      await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+        metadata: { name: "data", namespace: "app", uid: "claim" },
+        spec: { storageClassName: "local", accessModes: ["ReadWriteOnce"], resources: { requests: { storage: "1Gi" } } } });
+      for (const [name, storage] of scenario.volumes) {
+        await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name },
+          spec: { storageClassName: "local", accessModes: ["ReadWriteOnce"], capacity: { storage } },
+          status: { phase: "Available" } });
+      }
+      await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+
+      await f.scheduler.reconcile();
+
+      const selected = await f.store.get(f.volumes, undefined, scenario.selected);
+      assert.equal((selected?.spec?.claimRef as { uid: string } | undefined)?.uid, "claim", scenario.selected);
+      for (const [name] of scenario.volumes) {
+        if (name !== scenario.selected) assert.equal((await f.store.get(f.volumes, undefined, name))?.spec?.claimRef, undefined, name);
+      }
+    } finally { await f.close(); }
+  }
+});
+
 test("scheduler waits for an ephemeral claim owned by the current Pod", async () => {
   const f = fixture();
   try {

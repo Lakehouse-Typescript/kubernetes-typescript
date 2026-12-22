@@ -98,6 +98,30 @@ test("repeated copies preserve sparse arrays with extra properties", () => {
   assert.equal(copy.sparse.extra, "value");
 });
 
+test("deepened cached trees use the structured-clone fallback after recursion fails", () => {
+  const source: Record<string, unknown> = {};
+  cloneStoredObject(source);
+  let current = source;
+  for (let index = 0; index < 20_000; index++) {
+    const child: Record<string, unknown> = {};
+    current.child = child;
+    current = child;
+  }
+
+  const nativeClone = globalThis.structuredClone;
+  let fallbackCalls = 0;
+  globalThis.structuredClone = <T>(_value: T): T => {
+    fallbackCalls++;
+    return { fallback: true } as T;
+  };
+  try {
+    assert.deepEqual(cloneStoredObject(source), { fallback: true });
+    assert.equal(fallbackCalls, 1);
+  } finally {
+    globalThis.structuredClone = nativeClone;
+  }
+});
+
 test("memory store reads and watch events keep stored versions independent", async () => {
   const resource = new ResourceRegistry().getByPlural("configmaps")!;
   const store = new MemoryObjectStore();

@@ -42,6 +42,7 @@ test("quantity parsing rejects unknown suffixes and invalid values", () => {
 });
 
 test("exact quantities format positive and negative decimal scales", () => {
+  assert.equal(formatExactResourceQuantity(0n), "0");
   assert.equal(formatExactResourceQuantity(1_000_000_000n), "1");
   assert.equal(formatExactResourceQuantity(1_000_000n), "1m");
   assert.equal(formatExactResourceQuantity(1_000n), "1u");
