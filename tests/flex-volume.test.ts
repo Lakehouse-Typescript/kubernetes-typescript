@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
 import { ApiError } from "../src/api/errors.js";
@@ -16,8 +17,9 @@ import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { StoreChange } from "../src/storage/object-store.js";
 
 const driverName = "example.com/storage";
+const fsPromises = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
 
-async function fixture(attach: boolean, requiresFSResize = true) {
+async function fixture(attach: boolean, requiresFSResize = true, supportsMetrics = true) {
   const root = await mkdtemp(join(tmpdir(), "flex-volume-"));
   const pluginRoot = join(root, "drivers");
   const executable = join(pluginRoot, "example.com~storage", "storage");
@@ -26,6 +28,7 @@ async function fixture(attach: boolean, requiresFSResize = true) {
   await chmod(executable, 0o755);
   const mounts = new Set<string>();
   const calls: Array<{ command: string; args: string[] }> = [];
+  const operationCalls: Array<{ command: string; args: string[] }> = [];
   let supportedMount = true;
   let supportedDeviceMount = true;
   const unsupportedCommands = new Set<string>();
@@ -35,7 +38,7 @@ async function fixture(attach: boolean, requiresFSResize = true) {
     assert.ok(command);
     calls.push({ command, args });
     if (command === "init") return JSON.stringify({ status: "Success", capabilities: {
-      attach, selinuxRelabel: true, supportsMetrics: true, fsGroup: true, requiresFSResize,
+      attach, selinuxRelabel: true, supportsMetrics, fsGroup: true, requiresFSResize,
     } });
     if (unsupportedCommands.has(command)) return JSON.stringify({ status: "Not supported" });
     if (command === "getvolumename" || command === "waitforattach") return JSON.stringify({ status: "Not supported" });
@@ -54,17 +57,23 @@ async function fixture(attach: boolean, requiresFSResize = true) {
   const operations: FlexMountOperations = {
     isMount: async (path) => mounts.has(path),
     run: async (command, args) => {
+      operationCalls.push({ command, args });
       if (command === "mount") mounts.add(args.at(-1)!);
       else if (command === "umount") mounts.delete(args[0]!);
+      else if (["resize2fs", "xfs_growfs", "btrfs"].includes(command)) return;
       else assert.fail(command);
     },
   };
   const drivers = new FlexVolumeDrivers(pluginRoot, process.platform, execute);
   return {
-    root, pluginRoot, drivers, mounts, calls, operations,
+    root, pluginRoot, drivers, mounts, calls, operationCalls, operations,
     mounter: new FlexVolumeMounter(join(root, "pods"), drivers, operations),
     setSupportedMount: (value: boolean) => { supportedMount = value; },
     setSupportedDeviceMount: (value: boolean) => { supportedDeviceMount = value; },
+    setFilesystemType: (value: string | undefined) => {
+      if (value === undefined) delete operations.filesystemType;
+      else operations.filesystemType = async () => value;
+    },
     setUnsupportedCommand: (command: string, value: boolean) => {
       if (value) unsupportedCommands.add(command);
       else unsupportedCommands.delete(command);
@@ -150,6 +159,37 @@ test("FlexVolume uses the default bind mount when the driver omits mount", async
     await f.mounter.cleanupPod("pod-one");
     assert.equal(f.mounts.size, 0);
   } finally { await f.cleanup(); }
+});
+
+test("FlexVolume creates a default filesystem for a block-device mount", { skip: process.platform !== "linux" }, async (context) => {
+  const f = await fixture(true);
+  const directory = await mkdtemp(join(tmpdir(), "flex-filesystem-"));
+  const originalPath = process.env.PATH;
+  const executable = (name: string) => join(directory, name);
+  const originalStat = fsPromises.stat.bind(fsPromises);
+  context.mock.method(fsPromises, "stat", async (path: string) => {
+    if (path === "/dev/example") return { isBlockDevice: () => true } as Awaited<ReturnType<typeof fsPromises.stat>>;
+    return originalStat(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    await writeFile(executable("wipefs"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFile(executable("mkfs"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    process.env.PATH = directory + delimiter + (originalPath ?? "");
+    f.setSupportedDeviceMount(false);
+    const result = await f.mounter.prepare({ spec: { driver: driverName, name: "pv", source: { fsType: "ext4" }, readOnly: false },
+      podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+      attachedDevice: async () => "/dev/example" });
+    assert.ok(f.mounts.has(result.path));
+    assert.ok(f.operationCalls.some((entry) => entry.command === "mount" && entry.args.includes("ext4")));
+    await f.mounter.cleanupPod("pod-one");
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+    await rm(directory, { recursive: true, force: true });
+    await f.cleanup();
+  }
 });
 
 test("FlexVolume rejects default device mounts that are not Linux block devices", { skip: process.platform !== "linux" }, async () => {
@@ -298,6 +338,77 @@ test("FlexVolume expands the device and filesystem once per volume", async () =>
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0]?.args.slice(1), ["/dev/example", join(f.root, "pods", "pod-one", "volumes", "example.com~storage", "data"), "2048", "1024"]);
     await f.mounter.cleanupPod("pod-one");
+  } finally { await f.cleanup(); }
+});
+
+test("FlexVolume handles absent state, non-metric drivers, and aborted operations", async () => {
+  const f = await fixture(false, false, false);
+  const input = { spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+    podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default" };
+  try {
+    const empty = new FlexVolumeMounter(join(f.root, "empty-pods"), f.drivers, f.operations);
+    assert.deepEqual(await empty.volumesInUse(), []);
+    assert.deepEqual(await empty.metricVolumes("missing-pod"), []);
+    const mounted = await f.mounter.prepare(input);
+    assert.equal(mounted.supportsMetrics, false);
+    assert.deepEqual(await f.mounter.metricVolumes("pod-one"), []);
+    await f.mounter.expand({ ...input, volumeUID: "pv-uid", oldSize: 1024n, newSize: 2048n });
+    assert.equal(f.calls.filter((call) => call.command === "expandfs").length, 0);
+
+    const stopped = new AbortController();
+    stopped.abort(new Error("cancelled"));
+    await assert.rejects(f.mounter.prepare({ ...input, signal: stopped.signal }), /cancelled/);
+    await assert.rejects(f.mounter.expand({ ...input, volumeUID: "other", oldSize: 1n, newSize: 2n, signal: stopped.signal }), /cancelled/);
+    await f.mounter.cleanupPod("pod-one");
+  } finally { await f.cleanup(); }
+});
+
+test("FlexVolume reports unsupported host filesystem expansion and tolerates a missing target", async () => {
+  const f = await fixture(true);
+  const input = { spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+    podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+    attachedDevice: async () => "/dev/example" };
+  try {
+    const prepared = await f.mounter.prepare(input);
+    f.setUnsupportedCommand("expandfs", true);
+    await assert.rejects(f.mounter.expand({ ...input, volumeUID: "pv-uid", oldSize: 1024n, newSize: 2048n }),
+      /default filesystem expansion requires a Linux block device/);
+    await rm(prepared.path, { recursive: true, force: true });
+    await f.mounter.cleanupPod("pod-one");
+  } finally { await f.cleanup(); }
+});
+
+test("FlexVolume uses host umount when installed drivers do not support unmount commands", async () => {
+  const f = await fixture(true);
+  try {
+    const prepared = await f.mounter.prepare({ spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+      podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+      attachedDevice: async () => "/dev/example" });
+    f.setUnsupportedCommand("unmount", true);
+    f.setUnsupportedCommand("unmountdevice", true);
+    await f.mounter.cleanupPod("pod-one");
+    assert.ok(f.operationCalls.some((entry) => entry.command === "umount" && entry.args[0] === prepared.path));
+    assert.ok(f.operationCalls.some((entry) => entry.command === "umount" && entry.args[0]?.includes("/mounts/pv")));
+  } finally { await f.cleanup(); }
+});
+
+test("FlexVolume resizes supported host filesystem types after driver expansion is unavailable", { skip: process.platform !== "linux" }, async () => {
+  const f = await fixture(true);
+  const input = { spec: { driver: driverName, name: "pv", source: {}, readOnly: false },
+    podUID: "pod-one", volumeName: "data", podName: "one", namespace: "ns", serviceAccount: "default",
+    attachedDevice: async () => "/dev/example" };
+  try {
+    await f.mounter.prepare(input);
+    f.setUnsupportedCommand("expandfs", true);
+    for (const [type, expected] of [["ext3", "resize2fs"], ["ext4", "resize2fs"], ["xfs", "xfs_growfs"], ["btrfs", "btrfs"]] as const) {
+      f.setFilesystemType(type);
+      await f.mounter.expand({ ...input, volumeUID: type, oldSize: 1024n, newSize: 2048n });
+      assert.ok(f.operationCalls.some((entry) => entry.command === expected));
+    }
+    f.setFilesystemType("unknown");
+    await assert.rejects(f.mounter.expand({ ...input, volumeUID: "unknown", oldSize: 1n, newSize: 2n }), /cannot be expanded/);
+    f.setFilesystemType("");
+    await f.mounter.expand({ ...input, volumeUID: "empty", oldSize: 1n, newSize: 2n });
   } finally { await f.cleanup(); }
 });
 

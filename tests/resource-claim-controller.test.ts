@@ -6,6 +6,7 @@ import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.
 import type { KubernetesObject } from "../src/api/types.js";
 import { ResourceClaimController } from "../src/cluster/resource-claim-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import type { WatchOptions, WatchSubscription } from "../src/storage/object-store.js";
 
 test("resource claims are generated once and shared through PodGroups", async () => {
   class CollisionStore extends MemoryObjectStore {
@@ -126,4 +127,79 @@ test("resource claim allocation caps generated-name retries and reports create f
   assert.match(String(errors[0]), /could not create a ResourceClaim/);
   assert.equal((await store.list(claims, "ns")).items.length, 0);
   await store.close();
+});
+
+test("resource claim reconciliation reports PodGroup and Pod creation failures", async () => {
+  class SelectedFailureStore extends MemoryObjectStore {
+    failOwnerKind: "PodGroup" | "Pod" | undefined = "PodGroup";
+    override async create(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject> {
+      if (resource.plural === "resourceclaims" && object.metadata.ownerReferences?.[0]?.kind === this.failOwnerKind) {
+        const ownerKind = this.failOwnerKind;
+        this.failOwnerKind = undefined;
+        throw new Error(ownerKind + " claim write failed");
+      }
+      return super.create(resource, object);
+    }
+  }
+  const registry = new ResourceRegistry(), store = new SelectedFailureStore();
+  const pods = registry.getByPlural("pods")!, claims = registry.getByPlural("resourceclaims", "resource.k8s.io", "v1")!;
+  const templates = registry.getByPlural("resourceclaimtemplates", "resource.k8s.io", "v1")!;
+  const groups = registry.getByPlural("podgroups", "scheduling.k8s.io", "v1beta1")!;
+  await store.create(templates, { apiVersion: templates.apiVersion, kind: templates.kind,
+    metadata: { name: "template", namespace: "ns" }, spec: { spec: { devices: { requests: [] } } } });
+  const group = await store.create(groups, { apiVersion: groups.apiVersion, kind: groups.kind,
+    metadata: { name: "group", namespace: "ns", uid: "group" },
+    spec: { resourceClaims: [{ name: "shared", resourceClaimTemplateName: "template" }] } });
+  const pod = await store.create(pods, { apiVersion: pods.apiVersion, kind: pods.kind,
+    metadata: { name: "pod", namespace: "ns", uid: "pod" },
+    spec: { resourceClaims: [{ name: "private", resourceClaimTemplateName: "template" }] } });
+  const errors: unknown[] = [];
+  const controller = new ResourceClaimController(store, registry, { onError: (error) => errors.push(error) });
+  await (controller as unknown as { reconcileOnce(namespace?: string): Promise<void> }).reconcileOnce("ns");
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /PodGroup claim write failed/);
+  assert.equal((await store.get(groups, "ns", group.metadata.name!))?.status, undefined);
+  const podStatuses = (await store.get(pods, "ns", pod.metadata.name!))?.status?.resourceClaimStatuses;
+  assert.equal(podStatuses?.length, 1);
+  assert.equal(podStatuses?.[0]?.name, "private");
+  assert.match(String(podStatuses?.[0]?.resourceClaimName), /^pod-private-/);
+
+  store.failOwnerKind = "Pod";
+  const anotherPod = await store.create(pods, { apiVersion: pods.apiVersion, kind: pods.kind,
+    metadata: { name: "another", namespace: "ns", uid: "another" },
+    spec: { resourceClaims: [{ name: "private", resourceClaimTemplateName: "template" }] } });
+  await (controller as unknown as { reconcileOnce(namespace?: string): Promise<void> }).reconcileOnce("ns");
+  assert.equal(errors.length, 2);
+  assert.match(String(errors[1]), /Pod claim write failed/);
+  assert.equal((await store.get(pods, "ns", anotherPod.metadata.name!))?.status?.resourceClaimStatuses, undefined);
+  assert.equal((await store.list(claims, "ns")).items.length, 2);
+  await store.close();
+});
+
+test("resource claim controller reports a watch failure and shuts down cleanly", async () => {
+  class WatchFailureStore extends MemoryObjectStore {
+    failed = false;
+    override async watch(options: WatchOptions): Promise<WatchSubscription> {
+      if (!this.failed) {
+        this.failed = true;
+        throw new Error("watch unavailable");
+      }
+      return super.watch(options);
+    }
+  }
+  const registry = new ResourceRegistry(), store = new WatchFailureStore();
+  const errors: unknown[] = [], stop = new AbortController();
+  const running = new ResourceClaimController(store, registry, { onError: (error) => errors.push(error) }).run(stop.signal);
+  try {
+    const deadline = Date.now() + 1000;
+    while (errors.length === 0) {
+      if (Date.now() > deadline) assert.fail("watch failure was not reported");
+      await delay(5);
+    }
+    assert.match(String(errors[0]), /watch unavailable/);
+  } finally {
+    stop.abort();
+    await running;
+    await store.close();
+  }
 });

@@ -108,3 +108,53 @@ test("CPU topology discovery reads sysfs topology, NUMA nodes and shared caches"
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test("CPU topology discovery falls back when NUMA, sibling and cache files are absent", async (context) => {
+  const missing = () => Object.assign(new Error("missing"), { code: "ENOENT" });
+  context.mock.method(fs, "readFile", async (path: string, encoding: BufferEncoding) => {
+    assert.equal(encoding, "utf8");
+    if (path.endsWith("/cpu/online")) return "0";
+    if (path.endsWith("/physical_package_id") || path.endsWith("/core_id")) return "2";
+    throw missing();
+  });
+  context.mock.method(fs, "readdir", async (path: string) => {
+    if (path.endsWith("/node") || path.endsWith("/cache")) throw missing();
+    return [];
+  });
+  syncBuiltinESMExports();
+  try {
+    const machine = await CpuTopology.discover();
+    assert.deepEqual(machine.cpus.get(0), { id: 0, socket: 2, numa: 0, core: "2/2", cache: "socket/2" });
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("CPU topology discovery propagates unexpected sysfs listing and file errors", async (context) => {
+  const failure = () => Object.assign(new Error("permission denied"), { code: "EACCES" });
+  let listingFailure: "nodes" | "cache" = "nodes";
+  context.mock.method(fs, "readFile", async (path: string, encoding: BufferEncoding) => {
+    assert.equal(encoding, "utf8");
+    if (path.endsWith("/cpu/online")) return "0";
+    if (path.endsWith("/physical_package_id") || path.endsWith("/core_id")) return "0";
+    if (path.endsWith("/thread_siblings_list")) return "0";
+    throw failure();
+  });
+  context.mock.method(fs, "readdir", async (path: string) => {
+    if (listingFailure === "nodes" && path.endsWith("/node")) throw failure();
+    if (listingFailure === "cache" && path.endsWith("/cache")) throw failure();
+    return [];
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(CpuTopology.discover(), /permission denied/);
+    listingFailure = "cache";
+    await assert.rejects(CpuTopology.discover(), /permission denied/);
+    listingFailure = "nodes";
+    await assert.rejects(CpuTopology.discover(), /permission denied/);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});

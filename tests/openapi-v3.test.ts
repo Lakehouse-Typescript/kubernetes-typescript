@@ -122,6 +122,32 @@ test("custom resource OpenAPI describes apply patches and their options", () => 
   assert.equal(record(record(scale?.requestBody)?.content)?.["application/apply-patch+yaml"], undefined);
 });
 
+test("custom OpenAPI documents include every resource verb and supported subresource", () => {
+  const resource: ResourceDefinition = {
+    apiVersion: "example.com/v1", group: "example.com", version: "v1", plural: "widgets",
+    singularName: "widget", kind: "Widget", namespaced: true,
+    verbs: ["get", "list", "create", "deletecollection", "update", "patch", "delete"],
+    subresources: ["status", "resize", "scale"], schemaName: "example.Widget", openApiSchema: { type: "object" },
+  };
+  const document = buildOpenApiV3Document("example.com", "v1", [resource]);
+  assert.ok(document);
+  const paths = record(document.paths);
+  const collection = "/apis/example.com/v1/namespaces/{namespace}/widgets";
+  const item = collection + "/{name}";
+  assert.deepEqual(Object.keys(record(paths?.[collection]) ?? {}).sort(), ["delete", "get", "post"]);
+  assert.deepEqual(Object.keys(record(paths?.["/apis/example.com/v1/widgets"]) ?? {}).sort(), ["get"]);
+  assert.deepEqual(Object.keys(record(paths?.[item]) ?? {}).sort(), ["delete", "get", "patch", "put"]);
+  for (const subresource of ["status", "resize", "scale"]) {
+    assert.deepEqual(Object.keys(record(paths?.[item + "/" + subresource]) ?? {}).sort(), ["get", "patch", "put"]);
+  }
+
+  const noSchema = { ...resource, schemaName: undefined, openApiSchema: undefined };
+  const malformedSchema = { ...resource, schemaName: "example.Invalid", openApiSchema: [] as unknown as Record<string, unknown> };
+  const skipped = buildOpenApiV3Document("example.com", "v2", [noSchema, malformedSchema]);
+  assert.ok(skipped);
+  assert.equal(record(record(skipped.components)?.schemas)?.["example.Invalid"], undefined);
+});
+
 test("OpenAPI v2 publishes custom resource status and scale operations", () => {
   const registry = new ResourceRegistry();
   const definition = {

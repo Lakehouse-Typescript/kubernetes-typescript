@@ -24,7 +24,7 @@ function readDER(input: Buffer, start: number): DERValue {
     const count = first & 0x7f;
     if (count === 0 || count > 4 || cursor + count > input.length || input[cursor] === 0) throw new Error("invalid DER length");
     length = 0;
-    for (let i = 0; i < count; i++) length = length * 256 + (input[cursor++] ?? 0);
+    for (let i = 0; i < count; i++) length = length * 256 + input[cursor++]!;
     if (length < 128) throw new Error("invalid DER length");
   }
   const end = cursor + length;
