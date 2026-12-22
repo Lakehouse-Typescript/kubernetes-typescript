@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../api/errors.js";
 import { record, records } from "../api/json.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
@@ -167,8 +168,14 @@ export class ServiceAccountAdmission {
   private async getAccount(pod: KubernetesObject, name: string): Promise<KubernetesObject> {
     const resource = this.registry.getByPlural("serviceaccounts");
     const namespace = pod.metadata.namespace;
-    const account = resource === undefined || namespace === undefined ? undefined : await this.store.get(resource, namespace, name);
-    if (account === undefined) throw new ApiError("Forbidden", "serviceaccount " + namespace + "/" + name + " not found");
-    return account;
+    if (resource !== undefined && namespace !== undefined) {
+      // The default account is created by the namespace controller.
+      for (let attempt = 0; attempt < (name === "default" ? 10 : 1); attempt++) {
+        const account = await this.store.get(resource, namespace, name);
+        if (account !== undefined) return account;
+        if (name === "default" && attempt < 9) await delay(100);
+      }
+    }
+    throw new ApiError("Forbidden", "serviceaccount " + namespace + "/" + name + " not found");
   }
 }

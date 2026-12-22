@@ -48,10 +48,10 @@ function readName(packet: Buffer, start: number): { name: string; end: number } 
   let jumped = false;
   let jumps = 0;
   while (cursor < packet.byteLength) {
-    const length = packet[cursor] ?? 0;
+    const length = packet[cursor]!;
     if ((length & 0xc0) === 0xc0) {
       if (cursor + 1 >= packet.byteLength) throw new Error("truncated DNS name pointer");
-      const pointer = ((length & 0x3f) << 8) | (packet[cursor + 1] ?? 0);
+      const pointer = ((length & 0x3f) << 8) | packet[cursor + 1]!;
       if (pointer >= packet.byteLength || ++jumps > 32) throw new Error("invalid DNS name pointer");
       if (!jumped) end = cursor + 2;
       cursor = pointer;
@@ -69,6 +69,9 @@ function readName(packet: Buffer, start: number): { name: string; end: number } 
     cursor += length;
   }
   if (cursor > packet.byteLength || end === start) throw new Error("truncated DNS name");
+  if (labels.reduce((length, label) => length + label.length + 1, 1) > 255) {
+    throw new Error("DNS name is longer than 255 bytes");
+  }
   return { name: labels.join(".").toLowerCase(), end };
 }
 
@@ -78,8 +81,8 @@ function readQuestion(packet: Buffer): DnsQuestion {
   if (parsedName.end + 4 > packet.byteLength) throw new Error("truncated DNS question");
   return {
     name: parsedName.name,
-    type: packet.readUInt16BE(parsedName.end) ?? 0,
-    class: packet.readUInt16BE(parsedName.end + 2) ?? 0,
+    type: packet.readUInt16BE(parsedName.end),
+    class: packet.readUInt16BE(parsedName.end + 2),
     end: parsedName.end + 4,
   };
 }
@@ -97,10 +100,10 @@ function matchesResponse(query: Buffer, response: Buffer): boolean {
 function udpPayloadSize(packet: Buffer): number | undefined {
   if (packet.byteLength < 12) return undefined;
   let cursor = 12;
-  const questions = packet.readUInt16BE(4) ?? 0;
-  const answerCount = packet.readUInt16BE(6) ?? 0;
-  const authorityCount = packet.readUInt16BE(8) ?? 0;
-  const additionalCount = packet.readUInt16BE(10) ?? 0;
+  const questions = packet.readUInt16BE(4);
+  const answerCount = packet.readUInt16BE(6);
+  const authorityCount = packet.readUInt16BE(8);
+  const additionalCount = packet.readUInt16BE(10);
   try {
     for (let index = 0; index < questions; index += 1) {
       const question = readName(packet, cursor);
@@ -113,9 +116,9 @@ function udpPayloadSize(packet: Buffer): number | undefined {
       const owner = readName(packet, cursor);
       cursor = owner.end;
       if (cursor + 10 > packet.byteLength) return undefined;
-      const type = packet.readUInt16BE(cursor) ?? 0;
-      const udpSize = packet.readUInt16BE(cursor + 2) ?? 0;
-      const dataLength = packet.readUInt16BE(cursor + 8) ?? 0;
+      const type = packet.readUInt16BE(cursor);
+      const udpSize = packet.readUInt16BE(cursor + 2);
+      const dataLength = packet.readUInt16BE(cursor + 8);
       cursor += 10;
       if (cursor + dataLength > packet.byteLength) return undefined;
       if (index >= answerSectionCount && type === 41) return Math.min(4_096, Math.max(512, udpSize));
@@ -715,12 +718,12 @@ export class ClusterDnsServer {
 
     const srv = /^_([^.]*)\._(tcp|udp|sctp)\.(.+)$/.exec(name);
     if (srv !== null) {
-      const parsedService = this.serviceNameFromFqdn(srv[3] ?? "");
-      const parsedEndpoint = this.endpointFromFqdn(srv[3] ?? "");
+      const parsedService = this.serviceNameFromFqdn(srv[3]!);
+      const parsedEndpoint = this.endpointFromFqdn(srv[3]!);
       if (parsedService !== undefined || parsedEndpoint !== undefined) {
         const service = this.services.get(`${(parsedService ?? parsedEndpoint)!.namespace}/${parsedService?.name ?? parsedEndpoint?.service}`);
         if (service === undefined) return { responseCode: 3, answers: [] };
-        const result = this.serviceSrvAnswers(service, srv[1] ?? "", srv[2] ?? "", parsedEndpoint?.hostname);
+        const result = this.serviceSrvAnswers(service, srv[1]!, srv[2]!, parsedEndpoint?.hostname);
         return question.type === DNS_TYPES.SRV
           ? { responseCode: result.answers.length === 0 ? 3 : 0, ...result }
           : { responseCode: result.answers.length === 0 ? 3 : 0, answers: [] };
@@ -846,7 +849,7 @@ export class ClusterDnsServer {
     if (!name.endsWith(suffix)) return undefined;
     const labels = name.slice(0, -suffix.length).split(".");
     if (labels.length !== 2) return undefined;
-    return { name: labels[0] ?? "", namespace: labels[1] ?? "" };
+    return { name: labels[0]!, namespace: labels[1]! };
   }
 
   private endpointFromFqdn(name: string): { hostname: string; service: string; namespace: string } | undefined {
@@ -854,7 +857,7 @@ export class ClusterDnsServer {
     if (!name.endsWith(suffix)) return undefined;
     const labels = name.slice(0, -suffix.length).split(".");
     if (labels.length !== 3) return undefined;
-    return { hostname: labels[0] ?? "", service: labels[1] ?? "", namespace: labels[2] ?? "" };
+    return { hostname: labels[0]!, service: labels[1]!, namespace: labels[2]! };
   }
 
   private serviceAddressAnswers(service: KubernetesObject, type: number): DnsAnswer[] {
@@ -906,7 +909,7 @@ export class ClusterDnsServer {
     const result = { answers, additional };
     const addresses = new Set<string>();
     const addAddress = (owner: string, type: number, value: string): void => {
-      const key = `${owner}/${type}/${addressKey(value) ?? value}`;
+      const key = `${owner}/${type}/${addressKey(value)!}`;
       if (addresses.has(key)) return;
       addresses.add(key);
       additional.push({ type, value, owner });
@@ -1002,8 +1005,8 @@ export class ClusterDnsServer {
     additional: Buffer[] = [],
   ): Buffer {
     const response = Buffer.alloc(12);
-    response.writeUInt16BE(packet.readUInt16BE(0) ?? 0, 0);
-    const queryFlags = packet.readUInt16BE(2) ?? 0;
+    response.writeUInt16BE(packet.readUInt16BE(0), 0);
+    const queryFlags = packet.readUInt16BE(2);
     const flags = 0x8000 | (queryFlags & 0x0100) | 0x0400 | 0x0080 | (truncated ? 0x0200 : 0) | responseCode;
     response.writeUInt16BE(flags, 2);
     response.writeUInt16BE(1, 4);
@@ -1014,7 +1017,7 @@ export class ClusterDnsServer {
   }
 
   private errorResponse(packet: Buffer, responseCode: number): Buffer {
-    const id = packet.byteLength >= 2 ? packet.readUInt16BE(0) ?? 0 : 0;
+    const id = packet.byteLength >= 2 ? packet.readUInt16BE(0) : 0;
     const response = Buffer.alloc(12);
     response.writeUInt16BE(id, 0);
     response.writeUInt16BE(0x8000 | responseCode, 2);
@@ -1127,8 +1130,8 @@ export class ClusterDnsServer {
         socket.write(frame);
       });
       socket.on("data", (chunk) => {
-        response = Buffer.concat([response, chunk]);
-        if (expectedLength === undefined && response.byteLength >= 2) expectedLength = response.readUInt16BE(0) ?? 0;
+        response = Buffer.concat([response, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+        if (expectedLength === undefined && response.byteLength >= 2) expectedLength = response.readUInt16BE(0);
         if (expectedLength !== undefined && response.byteLength >= expectedLength + 2) {
           finish(undefined, response.subarray(2, expectedLength + 2));
         }
@@ -1140,9 +1143,9 @@ export class ClusterDnsServer {
     let buffer = Buffer.alloc(0);
     let pending = Promise.resolve();
     socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
+      buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       while (buffer.byteLength >= 2) {
-        const length = buffer.readUInt16BE(0) ?? 0;
+        const length = buffer.readUInt16BE(0);
         if (buffer.byteLength < length + 2) break;
         const packet = buffer.subarray(2, length + 2);
         buffer = buffer.subarray(length + 2);

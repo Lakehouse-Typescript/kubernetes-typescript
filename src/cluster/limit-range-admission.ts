@@ -278,8 +278,8 @@ export class LimitRangeAdmission {
         Object.assign(defaults.requests as RecordValue, resourceMap(item, "defaultRequest"));
         Object.assign(defaults.limits as RecordValue, resourceMap(item, "default"));
       }
-      const defaultRequests = record(defaults.requests) ?? {};
-      const defaultLimits = record(defaults.limits) ?? {};
+      const defaultRequests = defaults.requests as RecordValue;
+      const defaultLimits = defaults.limits as RecordValue;
       for (const container of containers) {
         const containerRecord = record(container);
         if (containerRecord === undefined) continue;

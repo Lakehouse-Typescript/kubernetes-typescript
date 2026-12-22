@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { endianness } from "node:os";
 import { createInterface } from "node:readline";
+import { LinuxNetlinkError } from '../error-definitions.js';
+
 
 const little = endianness() === "LE";
 
@@ -84,11 +86,7 @@ export function attributes(data: Buffer): Map<number, Buffer> {
   return result;
 }
 
-export class LinuxNetlinkError extends Error {
-  constructor(readonly errno: number) {
-    super("Linux netlink request failed with errno " + errno);
-  }
-}
+export { LinuxNetlinkError } from '../error-definitions.js';
 
 export class LinuxNetlinkTransport {
   private readonly child: ChildProcessWithoutNullStreams;

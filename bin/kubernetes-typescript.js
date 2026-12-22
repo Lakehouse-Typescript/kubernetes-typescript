@@ -11,5 +11,5 @@ if (args.length === 1 && ["-h", "--help"].includes(args[0])) {
   process.stderr.write("This command accepts no arguments. Use --help for usage.\n");
   process.exitCode = 2;
 } else {
-  await import("../dist/main.js");
+  await import("../dist/cli.js");
 }

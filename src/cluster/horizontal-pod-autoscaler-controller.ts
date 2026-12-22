@@ -8,7 +8,9 @@ import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { parseQuantityRatio, type QuantityRatio } from "../scheduler/quantities.js";
 import { waitForAbort } from "../storage/watch-loop.js";
+import { AutoscalerSelectorIndex } from "./autoscaler-selector-index.js";
 import { ControllerEventRecorder } from "./controller-event-recorder.js";
+import { PodLabelIndex } from "./pod-label-index.js";
 
 type RecordValue = Record<string, unknown>;
 type MetricRecommendation = { desiredReplicas: number; time: number };
@@ -19,10 +21,10 @@ type MetricResult = {
   desiredReplicas: number;
   currentMetric: RecordValue;
 };
-type TrackedSelector = {
-  namespace: string;
-  name: string;
-  selector: ReturnType<typeof parseLabelSelector>;
+type PodSnapshot = {
+  items: KubernetesObject[];
+  selections: number;
+  labels?: PodLabelIndex | null;
 };
 type ScaleTarget =
   | { kind: string; local: ResourceDefinition; remote?: undefined }
@@ -178,6 +180,20 @@ function podShouldCount(pod: KubernetesObject): boolean {
   if (pod.metadata.deletionTimestamp != null) return false;
   const phase = stringValue(record(pod.status)?.phase);
   return phase !== "Failed";
+}
+
+function hasIndexablePodLabels(pods: readonly KubernetesObject[]): boolean {
+  for (const key of Object.getOwnPropertyNames(Object.prototype)) {
+    const descriptor = Object.getOwnPropertyDescriptor(Object.prototype, key)!;
+    if (typeof descriptor.value === "string" || (descriptor.get !== undefined && key !== "__proto__")) return false;
+  }
+  return pods.every((pod) => {
+    const labels = pod.metadata.labels;
+    if (labels == null) return true;
+    if (typeof labels !== "object" || Array.isArray(labels)) return false;
+    const prototype: unknown = Object.getPrototypeOf(labels);
+    return prototype === null || prototype === Object.prototype;
+  });
 }
 
 function podIsRunningAndReady(pod: KubernetesObject): boolean {
@@ -452,7 +468,7 @@ export class HorizontalPodAutoscalerController {
   private readonly recommendations = new Map<string, MetricRecommendation[]>();
   private readonly scaleUpEvents = new Map<string, ScaleEvent[]>();
   private readonly scaleDownEvents = new Map<string, ScaleEvent[]>();
-  private readonly selectors = new Map<string, TrackedSelector>();
+  private readonly selectors = new AutoscalerSelectorIndex();
 
   constructor(
     private readonly store: ObjectStore,
@@ -498,13 +514,30 @@ export class HorizontalPodAutoscalerController {
         }
         for (const key of this.selectors.keys()) if (!activeKeys.has(key)) this.selectors.delete(key);
         await this.refreshSelectors(list.items);
+        const podSnapshots = new Map<string, PodSnapshot>();
+        const remaining = new Map<string, number>();
+        for (const autoscaler of list.items) {
+          const namespace = stringValue(autoscaler.metadata.namespace);
+          if (namespace !== undefined) remaining.set(namespace, (remaining.get(namespace) ?? 0) + 1);
+        }
         for (const autoscaler of list.items) {
           if (signal.aborted) return;
           try {
-            await this.reconcileOne(autoscalers, autoscaler);
+            await this.reconcileOne(autoscalers, autoscaler, podSnapshots);
           } catch (error) {
             this.onError(error);
             await this.recordFailure(autoscalers, autoscaler, error);
+          } finally {
+            const namespace = stringValue(autoscaler.metadata.namespace);
+            if (namespace !== undefined) {
+              const count = (remaining.get(namespace) ?? 1) - 1;
+              if (count === 0) {
+                remaining.delete(namespace);
+                podSnapshots.delete(namespace);
+              } else {
+                remaining.set(namespace, count);
+              }
+            }
           }
         }
       } catch (error) {
@@ -564,7 +597,11 @@ export class HorizontalPodAutoscalerController {
     }
   }
 
-  private async reconcileOne(autoscalers: ResourceDefinition, autoscaler: KubernetesObject): Promise<void> {
+  private async reconcileOne(
+    autoscalers: ResourceDefinition,
+    autoscaler: KubernetesObject,
+    podSnapshots?: Map<string, PodSnapshot>,
+  ): Promise<void> {
     const namespace = stringValue(autoscaler.metadata.namespace);
     const name = stringValue(autoscaler.metadata.name);
     const spec = record(autoscaler.spec) ?? {};
@@ -670,11 +707,28 @@ export class HorizontalPodAutoscalerController {
     this.selectors.set(historyKey, { namespace, name, selector });
     const podsResource = this.registry.getByPlural("pods");
     if (podsResource === undefined) throw new Error("Pod API is not registered");
-    const podList = await this.store.list(podsResource, namespace);
-    const pods = podList.items.filter((pod) => matchesLabels(pod, selector));
-    const selecting = [...this.selectors.values()]
-      .filter((entry) => entry.namespace === namespace && pods.some((pod) => matchesLabels(pod, entry.selector)))
-      .map((entry) => entry.name).sort();
+    let snapshot = podSnapshots?.get(namespace);
+    if (snapshot === undefined) {
+      snapshot = { items: (await this.store.list(podsResource, namespace)).items, selections: 0 };
+      podSnapshots?.set(namespace, snapshot);
+    }
+    snapshot.selections++;
+    const positiveLabels = selector.filter((item) =>
+      (item.operator === "equals" || item.operator === "in") && item.values.length === 1);
+    let candidates = snapshot.items;
+    if (podSnapshots !== undefined && snapshot.selections >= 4 && snapshot.items.length >= 32 && positiveLabels.length > 0) {
+      const items = snapshot.items;
+      if (snapshot.labels === undefined) {
+        snapshot.labels = hasIndexablePodLabels(items) ? new PodLabelIndex(() => items, () => items.length) : null;
+        snapshot.labels?.prime(namespace, this.selectors.anchorKeys(namespace));
+      }
+      if (snapshot.labels !== null) {
+        const labels = Object.fromEntries(positiveLabels.map((item) => [item.key, item.values[0]!]));
+        candidates = snapshot.labels.matching(namespace, labels);
+      }
+    }
+    const selectedPods = candidates.filter((pod) => matchesLabels(pod, selector));
+    const selecting = this.selectors.selecting(namespace, selectedPods);
     if (selecting.length > 1) {
       throw new MetricUnavailableError(
         "pods by selector " + selectorText + " are controlled by more than one HPA (e.g. " + selecting.slice(0, 2).join(", ") + ")",
@@ -682,6 +736,8 @@ export class HorizontalPodAutoscalerController {
       );
     }
     const usesResourceMetrics = metrics.some((metric) => metric.type === "Resource" || metric.type === "ContainerResource");
+    // Callbacks receive independent Pods even when the namespace snapshot is shared.
+    const pods = podSnapshots === undefined || !usesResourceMetrics ? selectedPods : selectedPods.map((pod) => structuredClone(pod));
     const resourceMetrics = usesResourceMetrics
       ? await Promise.resolve().then(() => this.onPodMetrics(pods.filter(podShouldCount))).then(
         (values) => ({ values }), (error: unknown) => ({ error }),

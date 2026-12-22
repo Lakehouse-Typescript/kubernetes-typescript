@@ -10,6 +10,7 @@ import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import { isRecord, type KubernetesObject } from "../api/types.js";
 import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
+import { withAbortSignal } from "../storage/abortable.js";
 import { ControllerEventRecorder } from "./controller-event-recorder.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 
@@ -135,7 +136,8 @@ export class ServiceIPRepair {
           onInitial: initial, onChange: initial, onReconnect: initial, onError: this.onError,
         }),
       ]);
-      await queue.settled();
+      try { await withAbortSignal(queue.settled(), signal); }
+      catch (error) { if (!signal.aborted) throw error; }
     } finally {
       this.queue = undefined;
       for (const { timer } of this.timers.values()) clearTimeout(timer);

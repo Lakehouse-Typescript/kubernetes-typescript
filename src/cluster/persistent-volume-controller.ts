@@ -66,6 +66,34 @@ function claimReferenceMatches(reference: unknown, claim: KubernetesObject): boo
   return referenceUid === undefined || uid === undefined || referenceUid === uid;
 }
 
+function bindingState(volume: KubernetesObject, claim: KubernetesObject, volumeName: string) {
+  const volumeSpec = record(volume.spec) ?? {}, claimSpec = record(claim.spec) ?? {};
+  const volumeStatus = record(volume.status) ?? {}, claimStatus = record(claim.status) ?? {};
+  const reference = record(volumeSpec.claimRef), uid = stringValue(claim.metadata.uid);
+  const referenceMatches = claimReferenceMatches(reference, claim);
+  const volumeAnnotations = stringRecord(volume.metadata.annotations), claimAnnotations = stringRecord(claim.metadata.annotations);
+  const existingVolumeName = persistentVolumeClaimVolumeName(claim);
+  const bindingInstalledByController = volumeAnnotations["pv.kubernetes.io/bound-by-controller"] === "yes" ||
+    reference === undefined && existingVolumeName === undefined;
+  const volumeNeedsUpdate = !referenceMatches || uid !== undefined && stringValue(reference?.uid) !== uid || volumeStatus.phase !== "Bound";
+  const desiredAccessModes = stringValues(volumeSpec.accessModes);
+  const currentAccessModes = stringValues(claimStatus.accessModes);
+  const desiredCapacity = record(volumeSpec.capacity) ?? {};
+  const currentCapacity = record(claimStatus.capacity) ?? {};
+  const desiredAttributesClassName = stringValue(volumeSpec.volumeAttributesClassName);
+  const currentAttributesClassName = stringValue(claimStatus.currentVolumeAttributesClassName);
+  const claimIsAlreadyBound = claimStatus.phase === "Bound";
+  const claimNeedsUpdate = existingVolumeName !== volumeName || !claimIsAlreadyBound ||
+    claimAnnotations["pv.kubernetes.io/bind-completed"] !== "yes" ||
+    bindingInstalledByController && claimAnnotations["pv.kubernetes.io/bound-by-controller"] !== "yes" ||
+    !isDeepStrictEqual([...currentAccessModes].sort(), [...desiredAccessModes].sort()) ||
+    currentAttributesClassName !== desiredAttributesClassName ||
+    !claimIsAlreadyBound && !isDeepStrictEqual(currentCapacity, desiredCapacity);
+  return { volumeSpec, claimSpec, volumeStatus, claimStatus, reference, uid, volumeAnnotations, claimAnnotations,
+    bindingInstalledByController, volumeNeedsUpdate, claimNeedsUpdate, desiredAccessModes, desiredCapacity,
+    desiredAttributesClassName, claimIsAlreadyBound };
+}
+
 export interface PersistentVolumeControllerOptions {
   onError?: (error: unknown) => void;
 }
@@ -164,12 +192,16 @@ export class PersistentVolumeController {
     const claims = claimSnapshot.items.sort((left, right) =>
       `${claimNamespace(left) ?? ""}/${claimName(left) ?? ""}`.localeCompare(`${claimNamespace(right) ?? ""}/${claimName(right) ?? ""}`),
     );
+    let volumesByName: Map<string, KubernetesObject | null> | undefined;
+    let claimsByVolume: Map<string, string | null> | undefined;
+    let refreshReclaimSnapshot = false;
 
     for (const claim of claims) {
       if (signal.aborted) return;
       if (claim.metadata.deletionTimestamp !== undefined) continue;
       const claimStatus = record(claim.status) ?? {};
       if (claimStatus.phase === undefined || claimStatus.phase === "") {
+        refreshReclaimSnapshot = true;
         const updated = structuredClone(claim);
         updated.status = { ...claimStatus, phase: "Pending" };
         await this.store.update(claimResource, updated, claim.metadata.resourceVersion);
@@ -181,6 +213,7 @@ export class PersistentVolumeController {
       if (claimSpec.storageClassName === undefined &&
         claimAnnotations["volume.beta.kubernetes.io/storage-class"] === undefined && defaultClassName !== undefined &&
         selectedVolumeName === undefined && stringValue(record(claim.status)?.phase) !== "Bound") {
+        refreshReclaimSnapshot = true;
         await this.assignDefaultStorageClass(claimResource, claim, defaultClassName);
         continue;
       }
@@ -196,20 +229,38 @@ export class PersistentVolumeController {
 
       let candidates: KubernetesObject[];
       if (selectedVolumeName !== undefined) {
-        candidates = volumes.filter((volume) => volumeName(volume) === selectedVolumeName);
+        if (volumesByName === undefined) {
+          volumesByName = new Map();
+          for (const volume of volumes) {
+            const name = volumeName(volume);
+            if (name !== undefined) volumesByName.set(name, volumesByName.has(name) ? null : volume);
+          }
+        }
+        const volume = volumesByName.get(selectedVolumeName);
+        if (volume === undefined) continue;
+        if (volume !== null && record(volume.status)?.phase === "Bound" && claimStatus.phase === "Bound") {
+          const state = bindingState(volume, claim, selectedVolumeName);
+          if (!state.volumeNeedsUpdate && !state.claimNeedsUpdate) continue;
+        }
+        candidates = volume === null ? volumes.filter((item) => volumeName(item) === selectedVolumeName) : [volume];
       } else {
         candidates = volumes.filter((volume) => persistentVolumeMatchesClaim(volume, claim));
         const currentClaimKey = claimKey(claim);
+        if (candidates.length > 0 && claimsByVolume === undefined) {
+          claimsByVolume = new Map();
+          for (const other of claims) {
+            if (other.metadata.deletionTimestamp !== undefined) continue;
+            const key = claimKey(other), selected = persistentVolumeClaimVolumeName(other);
+            if (key === undefined || selected === undefined) continue;
+            const previous = claimsByVolume.get(selected);
+            claimsByVolume.set(selected, previous === undefined || previous === key ? key : null);
+          }
+        }
         candidates = candidates.filter((volume) => {
           const candidateName = volumeName(volume);
           if (candidateName === undefined) return false;
-          return !claims.some((otherClaim) => {
-            if (otherClaim.metadata.deletionTimestamp !== undefined) return false;
-            const otherClaimKey = claimKey(otherClaim);
-            if (otherClaimKey === undefined || otherClaimKey === currentClaimKey) return false;
-            if (persistentVolumeClaimVolumeName(otherClaim) !== candidateName) return false;
-            return true;
-          });
+          const reservedBy = claimsByVolume?.get(candidateName);
+          return reservedBy === undefined || reservedBy === currentClaimKey;
         });
         const reserved = candidates.filter((volume) => claimReferenceMatches(record(volume.spec)?.claimRef, claim));
         if (reserved.length > 0) candidates = reserved;
@@ -226,7 +277,10 @@ export class PersistentVolumeController {
           : leftCapacity < rightCapacity ? -1 : 1;
       });
       const selected = candidates[0];
-      if (selected !== undefined) await this.bindPair(volumeResource, claimResource, selected, claim);
+      if (selected !== undefined) {
+        refreshReclaimSnapshot = true;
+        await this.bindPair(volumeResource, claimResource, selected, claim);
+      }
     }
     if (volumeAttributesClassResource !== undefined) {
       await this.reconcileVolumeAttributesClassProtection(
@@ -237,7 +291,8 @@ export class PersistentVolumeController {
         signal,
       );
     }
-    await this.reconcileReclaim(volumeResource, claimResource, signal);
+    await this.reconcileReclaim(volumeResource, claimResource, signal,
+      refreshReclaimSnapshot ? undefined : { volumes, claims: claimSnapshot.items });
   }
 
   private async reconcileVolumeAttributesClassProtection(
@@ -292,17 +347,21 @@ export class PersistentVolumeController {
     volumeResource: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
     claimResource: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
     signal: AbortSignal,
+    snapshot?: { volumes: KubernetesObject[]; claims: KubernetesObject[] },
   ): Promise<void> {
-    const [volumeSnapshot, claimSnapshot] = await Promise.all([
-      this.store.list(volumeResource),
-      this.store.list(claimResource),
-    ]);
-    const claims = new Map(claimSnapshot.items.flatMap((claim) => {
+    if (snapshot === undefined) {
+      const [volumeList, claimList] = await Promise.all([
+        this.store.list(volumeResource), this.store.list(claimResource),
+      ]);
+      snapshot = { volumes: volumeList.items, claims: claimList.items };
+    }
+    const { volumes, claims: claimItems } = snapshot;
+    const claims = new Map(claimItems.flatMap((claim) => {
       const key = claimKey(claim);
       return key === undefined ? [] : [[key, claim] as const];
     }));
 
-    for (const volume of volumeSnapshot.items) {
+    for (const volume of volumes) {
       if (signal.aborted) return;
       const name = volumeName(volume);
       if (name === undefined) continue;
@@ -346,8 +405,6 @@ export class PersistentVolumeController {
       const released = phase === "Failed" ? volume : await this.updateVolumePhase(volumeResource, volume, "Released");
       if (reclaimPolicy === "Delete") {
         await this.reclaimVolume(volumeResource, released);
-      } else if (claimRef === undefined) {
-        await this.updateVolumePhase(volumeResource, released, "Available");
       }
     }
   }
@@ -567,8 +624,6 @@ export class PersistentVolumeController {
       this.store.get(claimResource, namespace, pvcName),
     ]);
     if (currentVolume === undefined || currentClaim === undefined || !persistentVolumeMatchesClaim(currentVolume, currentClaim)) return;
-    const currentClaimSpec = record(currentClaim.spec) ?? {};
-    const currentVolumeSpec = record(currentVolume.spec) ?? {};
     const existingVolumeName = persistentVolumeClaimVolumeName(currentClaim);
     if (existingVolumeName !== undefined && existingVolumeName !== volumeObjectName) return;
     const selectedNodeName = stringValue(record(currentClaim.metadata.annotations)?.["volume.kubernetes.io/selected-node"]);
@@ -578,26 +633,14 @@ export class PersistentVolumeController {
       if (selectedNode === undefined || !persistentVolumeNodeAffinityMatches(currentVolume, selectedNode)) return;
     }
 
-    const volumeStatus = record(currentVolume.status) ?? {};
-    const volumeClaimReference = record(currentVolumeSpec.claimRef);
-    const referenceMatches = claimReferenceMatches(volumeClaimReference, currentClaim);
-    const uid = stringValue(currentClaim.metadata.uid);
-    const claimRef: RecordValue = {
-      ...(volumeClaimReference ?? {}),
-      apiVersion: "v1",
-      kind: "PersistentVolumeClaim",
-      name: pvcName,
-      namespace,
-      ...(uid === undefined ? {} : { uid }),
-    };
-    const volumeAnnotations = stringRecord(currentVolume.metadata.annotations);
-    const claimAnnotations = stringRecord(currentClaim.metadata.annotations);
-    const bindingInstalledByController = volumeAnnotations["pv.kubernetes.io/bound-by-controller"] === "yes" ||
-      volumeClaimReference === undefined && existingVolumeName === undefined;
-    const volumeNeedsUpdate = !referenceMatches ||
-      uid !== undefined && stringValue(volumeClaimReference?.uid) !== uid ||
-      volumeStatus.phase !== "Bound";
+    const { volumeSpec: currentVolumeSpec, claimSpec: currentClaimSpec, volumeStatus, claimStatus, reference: volumeClaimReference,
+      uid, volumeAnnotations, claimAnnotations, bindingInstalledByController, volumeNeedsUpdate, claimNeedsUpdate,
+      desiredAccessModes, desiredCapacity, desiredAttributesClassName, claimIsAlreadyBound } = bindingState(currentVolume, currentClaim, volumeObjectName);
     if (volumeNeedsUpdate) {
+      const claimRef: RecordValue = {
+        ...(volumeClaimReference ?? {}), apiVersion: "v1", kind: "PersistentVolumeClaim", name: pvcName, namespace,
+        ...(uid === undefined ? {} : { uid }),
+      };
       const updatedVolume = structuredClone(currentVolume);
       const updatedVolumeAnnotations = { ...volumeAnnotations };
       if (bindingInstalledByController) {
@@ -610,20 +653,6 @@ export class PersistentVolumeController {
       await this.store.update(volumeResource, updatedVolume, currentVolume.metadata.resourceVersion);
     }
 
-    const claimStatus = record(currentClaim.status) ?? {};
-    const desiredAccessModes = stringValues(currentVolumeSpec.accessModes);
-    const currentAccessModes = stringValues(claimStatus.accessModes);
-    const desiredCapacity = record(currentVolumeSpec.capacity) ?? {};
-    const currentCapacity = record(claimStatus.capacity) ?? {};
-    const desiredAttributesClassName = stringValue(currentVolumeSpec.volumeAttributesClassName);
-    const currentAttributesClassName = stringValue(claimStatus.currentVolumeAttributesClassName);
-    const claimIsAlreadyBound = claimStatus.phase === "Bound";
-    const claimNeedsUpdate = existingVolumeName !== volumeObjectName || claimStatus.phase !== "Bound" ||
-      claimAnnotations["pv.kubernetes.io/bind-completed"] !== "yes" ||
-      bindingInstalledByController && claimAnnotations["pv.kubernetes.io/bound-by-controller"] !== "yes" ||
-      !isDeepStrictEqual([...currentAccessModes].sort(), [...desiredAccessModes].sort()) ||
-      currentAttributesClassName !== desiredAttributesClassName ||
-      !claimIsAlreadyBound && !isDeepStrictEqual(currentCapacity, desiredCapacity);
     if (claimNeedsUpdate) {
       const updatedClaim = structuredClone(currentClaim);
       const updatedClaimAnnotations: Record<string, string> = {

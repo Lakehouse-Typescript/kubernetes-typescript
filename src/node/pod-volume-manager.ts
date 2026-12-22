@@ -38,6 +38,7 @@ type JsonRecord = Record<string, unknown>;
 type ResourceKind = "configmaps" | "secrets";
 
 const runFile = promisify(execFile);
+const diskUsageMetadataConcurrency = 8;
 
 function decodedMountPoint(line: string): string | undefined {
   const before = line.split(" - ")[0];
@@ -1115,8 +1116,20 @@ export class PodVolumeManager {
         if (isErrno(error, "ENOENT")) return used;
         throw error;
       }
-      for (const entry of entries) {
-        used += await this.measureDiskUsageWithin(join(path, entry.name), device, dedupedInodes);
+      for (let offset = 0; offset < entries.length; offset += diskUsageMetadataConcurrency) {
+        const paths = entries.slice(offset, offset + diskUsageMetadataConcurrency).map((entry) => join(path, entry.name));
+        const metadata = await Promise.all(paths.map(async (child) => {
+          try {
+            return await lstat(child, { bigint: true });
+          } catch (error) {
+            if (isErrno(error, "ENOENT")) return undefined;
+            throw error;
+          }
+        }));
+        for (let index = 0; index < paths.length; index++) {
+          const child = metadata[index];
+          if (child !== undefined) used += await this.measureDiskUsageWithin(paths[index]!, device, dedupedInodes, child);
+        }
       }
     }
     return used;

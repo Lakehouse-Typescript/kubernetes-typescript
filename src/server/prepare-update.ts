@@ -7,6 +7,7 @@ import { statusUpdateMetadata } from "../api/status-strategy.js";
 import { preparePersistentVolumeStatus } from "../api/persistent-volume-status.js";
 import { mergePodResizeFields, replacePodEphemeralContainers } from "./pod-update-validation.js";
 import type { ParsedRoute } from "./request-route.js";
+import { clonePlainObject } from "../util/clone.js";
 
 interface PrepareUpdateOptions {
   value: unknown;
@@ -78,14 +79,16 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
         throw new ApiError("BadRequest", "metadata.name must match the request path");
       }
       prepared = normalizeObject({
-        ...structuredClone(currentForRequest),
+        ...currentForRequest,
         metadata,
-        status: isRecord(inputRecord.status) ? structuredClone(inputRecord.status) : {},
+        // Normalization copies the input before applying defaults and validation.
+        status: isRecord(inputRecord.status) ? inputRecord.status : {},
       }, resource, route.namespace, {
         fieldValidation, warnings, duplicateFields, previous: currentForRequest, statusOnly: true, deferNetworkingValidation: true, deferRbacValidation: true, deferServiceValidation: true, deferSecretValidation: true, deferMetadataValidation: true,
       });
-      if (Array.isArray(inputMetadata.managedFields)) {
-        prepared.metadata.managedFields = structuredClone(inputMetadata.managedFields) as KubernetesObject["metadata"]["managedFields"];
+      // Non-apply subresource updates restore live ownership below.
+      if ((apply || route.subresource === undefined) && Array.isArray(inputMetadata.managedFields)) {
+        prepared.metadata.managedFields = clonePlainObject(inputMetadata.managedFields) as KubernetesObject["metadata"]["managedFields"];
       }
       prepared.metadata.resourceVersion = current.metadata.resourceVersion;
     } else {
@@ -156,7 +159,7 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
     const live = currentForRequest.metadata.managedFields;
     if (route.subresource !== undefined || (!isManagedFieldsReset(requested) && !canDecodeManagedFields(requested))) {
       if (live === undefined) delete prepared.metadata.managedFields;
-      else prepared.metadata.managedFields = structuredClone(live);
+      else prepared.metadata.managedFields = clonePlainObject(live);
     }
   }
   if (statusOnly && resource.group === "" && resource.kind === "PersistentVolume") {

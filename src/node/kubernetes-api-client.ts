@@ -1,16 +1,9 @@
 import { isRecord } from "../api/types.js";
 import type { KubernetesObject } from "../api/types.js";
+import { KubernetesApiError } from '../error-definitions.js';
 
-export class KubernetesApiError extends Error {
-  constructor(
-    readonly statusCode: number,
-    readonly reason: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "KubernetesApiError";
-  }
-}
+
+export { KubernetesApiError } from '../error-definitions.js';
 
 export interface KubernetesList<T = KubernetesObject> {
   apiVersion?: string;
@@ -151,12 +144,23 @@ export class KubernetesApiClient {
     path: string,
     query: Record<string, string>,
     signal: AbortSignal,
-    options: { restartOnExpired?: boolean } = {},
+    options: { restartOnExpired?: boolean; replayLastRevision?: boolean } = {},
   ): AsyncGenerator<KubernetesWatchEvent> {
     let resourceVersion: string | undefined = query.resourceVersion;
+    if (options.replayLastRevision && !resourceVersion) throw new Error("Replaying watch revisions requires a starting resource version");
     let retryDelayMs = 250;
 
     while (!signal.aborted) {
+      let observedVersion = resourceVersion;
+      const observe = (event: KubernetesWatchEvent): void => {
+        const next = watchResourceVersion(event.object);
+        if (next === undefined) return;
+        if (!options.replayLastRevision || event.type === "BOOKMARK") resourceVersion = next;
+        // Several objects can share a revision. Replay the last revision on
+        // reconnect until a later revision or bookmark confirms it is complete.
+        else if (next !== observedVersion) resourceVersion = observedVersion;
+        observedVersion = next;
+      };
       const parameters = new URLSearchParams(query);
       parameters.set("watch", "true");
       parameters.set("allowWatchBookmarks", "true");
@@ -193,8 +197,7 @@ export class KubernetesApiClient {
             buffer = buffer.slice(newline + 1);
             if (line !== "") {
               const event = JSON.parse(line) as KubernetesWatchEvent;
-              const nextResourceVersion = watchResourceVersion(event.object);
-              if (nextResourceVersion !== undefined) resourceVersion = nextResourceVersion;
+              observe(event);
               if (event.type === "ERROR") {
                 const error = watchStatusError(event.object);
                 if (error.statusCode === 410) {
@@ -212,8 +215,7 @@ export class KubernetesApiClient {
         buffer += decoder.decode();
         if (buffer.trim() !== "") {
           const event = JSON.parse(buffer) as KubernetesWatchEvent;
-          const nextResourceVersion = watchResourceVersion(event.object);
-          if (nextResourceVersion !== undefined) resourceVersion = nextResourceVersion;
+          observe(event);
           if (event.type === "ERROR") {
             const error = watchStatusError(event.object);
             throw error;

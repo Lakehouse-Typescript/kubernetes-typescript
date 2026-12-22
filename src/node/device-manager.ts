@@ -92,7 +92,7 @@ function requestCount(value: unknown): number {
   const ratio = parseQuantityRatio(value);
   if (ratio === undefined || ratio.numerator % ratio.denominator !== 0n) throw new Error("Invalid device resource quantity");
   const count = Number(ratio.numerator / ratio.denominator);
-  if (!Number.isSafeInteger(count) || count < 0) throw new Error("Device resource quantity is out of range");
+  if (!Number.isSafeInteger(count)) throw new Error("Device resource quantity is out of range");
   return count;
 }
 

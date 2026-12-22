@@ -4,10 +4,10 @@ import { isRecord, type KubernetesObject, type StatusCause } from "./types.js";
 function qualifiedName(value: unknown): boolean {
   if (typeof value !== "string" || value.length === 0 || value.length > 317) return false;
   const parts = value.split("/");
-  const name = parts.at(-1) ?? "";
+  const name = parts.at(-1)!;
   if (parts.length > 2 || name.length > 63 || !/^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(name)) return false;
   if (parts.length === 1) return true;
-  const prefix = parts[0] ?? "";
+  const prefix = parts[0]!;
   return prefix.length <= 253 && prefix.split(".").every((part) =>
     part.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(part));
 }

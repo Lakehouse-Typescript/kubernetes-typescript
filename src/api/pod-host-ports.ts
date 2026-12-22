@@ -37,7 +37,9 @@ export function hostPortsForPod(pod: KubernetesObject): HostPortReservation[] {
   return result;
 }
 
-export function hostPortReservationsConflict(requested: HostPortReservation[], used: HostPortReservation[]): boolean {
+export function hostPortReservationsConflict(
+  requested: readonly HostPortReservation[], used: readonly HostPortReservation[],
+): boolean {
   const bindAll = "0.0.0.0";
   return requested.some((port) => {
     const hostIP = port.hostIP || bindAll;

@@ -34,7 +34,7 @@ function filename(value: string): string {
 }
 
 function repository(image: string): string {
-  const withoutDigest = image.split("@", 1)[0] ?? "";
+  const withoutDigest = image.split("@", 1)[0]!;
   const colon = withoutDigest.lastIndexOf(":");
   return colon > withoutDigest.lastIndexOf("/") ? withoutDigest.slice(0, colon) : withoutDigest;
 }
@@ -57,12 +57,10 @@ function validSource(value: unknown): value is ImageCredentialSource {
 
 function sameIdentity(left: ImageCredentialSource, right: ImageCredentialSource): boolean {
   if ((left.kind !== "Secret" && left.kind !== "ServiceAccount") || left.kind !== right.kind) return false;
-  if (right.kind !== "Secret" && right.kind !== "ServiceAccount") return false;
   return left.uid === right.uid && left.name === right.name && left.namespace === right.namespace;
 }
 
 function matches(left: ImageCredentialSource, right: ImageCredentialSource): boolean {
-  if (left.kind === "Node") return right.kind === "Node";
   if (left.kind === "Secret" && right.kind === "Secret") return left.hash === right.hash || sameIdentity(left, right);
   return left.kind === "ServiceAccount" && sameIdentity(left, right);
 }

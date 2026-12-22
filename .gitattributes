@@ -1,0 +1,6 @@
+upstream/v1.36/swagger.json text eol=lf
+upstream/v1.37/swagger.json text eol=lf
+upstream/v1.36/openapi-v3/*_openapi.json text eol=lf
+upstream/v1.37/openapi-v3/*_openapi.json text eol=lf
+upstream/v1.36/openapi-v3-schema-offsets.jsonl text eol=lf
+upstream/v1.37/openapi-v3-schema-offsets.jsonl text eol=lf

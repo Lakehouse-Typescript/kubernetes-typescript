@@ -1337,7 +1337,9 @@ export class DynamicResourceAllocator {
   ): DynamicResourceClaimPlan[] | undefined {
     const references = array(record(pod.spec)?.resourceClaims).map(record)
       .filter((reference): reference is RecordValue => reference !== undefined);
-    const extendedClasses = nodeExtendedResourceClasses(pod, node, state);
+    if (references.length === 0 && state.deviceClassesByExtendedResourceName.size === 0) return [];
+    const extendedClasses = state.deviceClassesByExtendedResourceName.size === 0
+      ? new Map<string, KubernetesObject>() : nodeExtendedResourceClasses(pod, node, state);
     if (references.length === 0 && extendedClasses.size === 0) return [];
     const claimResource = this.claimResource;
     if (claimResource === undefined) return undefined;

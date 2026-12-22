@@ -102,7 +102,10 @@ export async function saveEtcdSnapshot(options: EtcdSnapshotOptions): Promise<Sn
     created = true;
     stream = client.makeServerStreamRequest(
       "/etcdserverpb.Maintenance/Snapshot", () => Buffer.alloc(0),
-      (bytes: Buffer) => snapshotResponse.decode(bytes) as unknown as SnapshotChunk,
+      (bytes: Buffer) => {
+        const response = snapshotResponse.decode(bytes) as unknown as SnapshotChunk;
+        return response.blob === undefined ? response : { ...response, blob: Buffer.from(response.blob) };
+      },
       {}, metadata, { deadline: Date.now() + timeout },
     );
     options.signal?.addEventListener("abort", cancel, { once: true });

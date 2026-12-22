@@ -6,7 +6,7 @@ import type { KubernetesObject } from "../api/types.js";
 import { getPodQosClass } from "../api/pod-qos.js";
 import type { StoreChange, ObjectStore } from "../storage/object-store.js";
 import { storageResourceKey as storageKey, storageKeyGroup, storageKeyVersion } from "../storage/resource-key.js";
-import { runWatchLoop } from "../storage/watch-loop.js";
+import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 import { getDefaultStorageClassName, persistentVolumeClaimStorageClass } from "../storage/persistent-volume-matching.js";
 import { podLimits, podRequests } from "../scheduler/default-scheduler.js";
@@ -457,11 +457,14 @@ function podContainerResourceVector(
   mode: PodQuotaContainerResourceMode,
   resizeInfeasible: boolean,
 ): ResourceVector {
-  const effective = structuredClone(pod);
-  const spec = record(effective.spec);
-  if (spec === undefined) return new Map();
+  const originalSpec = record(pod.spec);
+  if (originalSpec === undefined) return new Map();
+  // Only the spec fields and container entries below are replaced. Other Pod
+  // data stays read-only while calculating resource vectors.
+  const spec = { ...originalSpec };
+  const effective = { ...pod, spec };
   delete spec.resources;
-  const status = record(effective.status) ?? {};
+  const status = record(pod.status) ?? {};
   for (const [containerField, statusField] of [
     ["containers", "containerStatuses"],
     ["initContainers", "initContainerStatuses"],
@@ -575,30 +578,46 @@ function podResourceVectorForQuota(
   return result;
 }
 
+interface PodQuotaVectorCache {
+  requests?: ResourceVector;
+  limits?: ResourceVector;
+}
+
+function podQuotaVector(
+  pod: KubernetesObject,
+  field: PodQuotaResourceField,
+  options: PodQuotaResourceOptions,
+  cache?: PodQuotaVectorCache,
+): ResourceVector {
+  if (cache === undefined) return podResourceVectorForQuota(pod, field, options);
+  return cache[field] ??= podResourceVectorForQuota(pod, field, options);
+}
+
 function podUsageForResource(
   object: KubernetesObject,
   quotaResource: string,
   options: PodQuotaResourceOptions = defaultPodQuotaResourceOptions,
+  cache?: PodQuotaVectorCache,
 ): bigint {
   if (quotaResource === "count/pods") return resourceQuantityScale;
   const countsAgainstQuota = podCountsAgainstQuota(object);
   if (quotaResource === "pods") return countsAgainstQuota ? resourceQuantityScale : 0n;
   if (!countsAgainstQuota) return 0n;
-  const requests = podResourceVectorForQuota(object, "requests", options);
-  const limits = podResourceVectorForQuota(object, "limits", options);
-  if (quotaResource === "cpu" || quotaResource === "requests.cpu") return requests.get("cpu") ?? 0n;
-  if (quotaResource === "memory" || quotaResource === "requests.memory") return requests.get("memory") ?? 0n;
-  if (quotaResource === "ephemeral-storage" || quotaResource === "requests.ephemeral-storage") return requests.get("ephemeral-storage") ?? 0n;
-  if (quotaResource === "limits.cpu") return limits.get("cpu") ?? 0n;
-  if (quotaResource === "limits.memory") return limits.get("memory") ?? 0n;
-  if (quotaResource === "limits.ephemeral-storage") return limits.get("ephemeral-storage") ?? 0n;
+  if (quotaResource === "cpu" || quotaResource === "requests.cpu") return podQuotaVector(object, "requests", options, cache).get("cpu") ?? 0n;
+  if (quotaResource === "memory" || quotaResource === "requests.memory") return podQuotaVector(object, "requests", options, cache).get("memory") ?? 0n;
+  if (quotaResource === "ephemeral-storage" || quotaResource === "requests.ephemeral-storage") {
+    return podQuotaVector(object, "requests", options, cache).get("ephemeral-storage") ?? 0n;
+  }
+  if (quotaResource === "limits.cpu") return podQuotaVector(object, "limits", options, cache).get("cpu") ?? 0n;
+  if (quotaResource === "limits.memory") return podQuotaVector(object, "limits", options, cache).get("memory") ?? 0n;
+  if (quotaResource === "limits.ephemeral-storage") return podQuotaVector(object, "limits", options, cache).get("ephemeral-storage") ?? 0n;
   if (quotaResource.startsWith("requests.")) {
     const resourceName = quotaResource.slice("requests.".length);
     return resourceName.startsWith("hugepages-") || resourceName.includes("/")
-      ? requests.get(resourceName) ?? 0n
+      ? podQuotaVector(object, "requests", options, cache).get(resourceName) ?? 0n
       : 0n;
   }
-  if (quotaResource.startsWith("hugepages-")) return requests.get(quotaResource) ?? 0n;
+  if (quotaResource.startsWith("hugepages-")) return podQuotaVector(object, "requests", options, cache).get(quotaResource) ?? 0n;
   return 0n;
 }
 
@@ -633,10 +652,11 @@ function objectUsageForQuotaResource(
   quotaResource: string,
   defaultStorageClassName?: string,
   podResourceOptions: PodQuotaResourceOptions = defaultPodQuotaResourceOptions,
+  podCache?: PodQuotaVectorCache,
 ): bigint {
   if (quotaIgnoresResource(resource)) return 0n;
   if (quotaResource === objectCountQuotaResource(resource)) return resourceQuantityScale;
-  if (isCoreResource(resource, "pods")) return podUsageForResource(object, quotaResource, podResourceOptions);
+  if (isCoreResource(resource, "pods")) return podUsageForResource(object, quotaResource, podResourceOptions, podCache);
   if (legacyCountMatches(resource, quotaResource)) return resourceQuantityScale;
   const storageClassQuota = storageClassQuotaResource(quotaResource);
   if (isCoreResource(resource, "persistentvolumeclaims") && storageClassQuota !== undefined &&
@@ -681,12 +701,13 @@ function resourceObjectsForQuota(
   const used = new Map(hardResources.map((resource) => [resource, 0n]));
   for (const { resource, object } of resources) {
     if (!objectMatchesQuota(quota, resource, object, podResourceOptions)) continue;
+    const podCache: PodQuotaVectorCache | undefined = isCoreResource(resource, "pods") ? {} : undefined;
     const resourceClaimUsage = isResourceClaim(resource)
       ? resourceClaimQuotaUsage(object, resources, deviceClassExtendedResourceNames, podResourceOptions)
       : undefined;
     for (const quotaResource of hardResources) {
       const amount = resourceClaimUsage?.get(quotaResource) ??
-        objectUsageForQuotaResource(resource, object, quotaResource, defaultStorageClassName, podResourceOptions);
+        objectUsageForQuotaResource(resource, object, quotaResource, defaultStorageClassName, podResourceOptions, podCache);
       if (amount !== 0n) used.set(quotaResource, (used.get(quotaResource) ?? 0n) + amount);
     }
   }
@@ -735,10 +756,12 @@ function quotaUsageMayChange(
       !isDeepStrictEqual([before.spec, before.status, before.metadata.ownerReferences, before.metadata.annotations],
         [after.spec, after.status, after.metadata.ownerReferences, after.metadata.annotations])) return true;
   }
-  const usage = (object: KubernetesObject | undefined, name: string): bigint =>
+  const beforeCache: PodQuotaVectorCache | undefined = isCoreResource(resource, "pods") ? {} : undefined;
+  const afterCache: PodQuotaVectorCache | undefined = isCoreResource(resource, "pods") ? {} : undefined;
+  const usage = (object: KubernetesObject | undefined, name: string, cache?: PodQuotaVectorCache): bigint =>
     object !== undefined && objectMatchesQuota(quota, resource, object, options)
-      ? objectUsageForQuotaResource(resource, object, name, defaultStorageClassName, options) : 0n;
-  return hard.some((name) => usage(before, name) !== usage(after, name));
+      ? objectUsageForQuotaResource(resource, object, name, defaultStorageClassName, options, cache) : 0n;
+  return hard.some((name) => usage(before, name, beforeCache) !== usage(after, name, afterCache));
 }
 
 function hasDraExtendedResourceQuota(quota: KubernetesObject): boolean {
@@ -773,6 +796,7 @@ function applyMutationUsageDelta(
 ): void {
   const apply = (object: KubernetesObject, sign: bigint): void => {
     if (!objectMatchesQuota(quota, mutation.resource, object, podResourceOptions)) return;
+    const podCache: PodQuotaVectorCache | undefined = isCoreResource(mutation.resource, "pods") ? {} : undefined;
     for (const resource of hardResources) {
       const amount = objectUsageForQuotaResource(
         mutation.resource,
@@ -780,6 +804,7 @@ function applyMutationUsageDelta(
         resource,
         defaultStorageClassName,
         podResourceOptions,
+        podCache,
       );
       if (amount !== 0n) usage.set(resource, (usage.get(resource) ?? 0n) + amount * sign);
     }
@@ -951,7 +976,7 @@ export class ResourceQuotaController {
         let currentUsage: Map<string, bigint>;
         let used: Map<string, bigint>;
         if (requiresSnapshot) {
-          currentObjects ??= await this.namespaceObjects(namespace);
+          currentObjects ??= await this.namespaceObjects(namespace, finalQuotaObjects);
           projectedObjects ??= projectResourceObjects(currentObjects, namespaceMutations);
           if (hasStorageClassQuota(quota)) {
             if (!defaultStorageClassLoaded) {
@@ -1046,10 +1071,14 @@ export class ResourceQuotaController {
     }, (error) => this.reportError(error));
     const monitors = new Map<string, AbortController>();
     const tasks = new Set<Promise<void>>();
-    const syncMonitors = (): void => {
-      if (signal.aborted) return;
+    const monitorStop = new AbortController();
+    const monitorSignal = AbortSignal.any([signal, monitorStop.signal]);
+    const syncMonitors = async (): Promise<void> => {
+      const quotas = (await this.store.list(quotasResource)).items.filter((quota) => quota.metadata.deletionTimestamp === undefined);
+      if (monitorSignal.aborted) return;
       const wanted = new Map(canonicalNamespacedResources(this.registry.list())
-        .filter((resource) => resource.verbs.includes("watch") && storageKey(resource) !== storageKey(quotasResource))
+        .filter((resource) => resource.verbs.includes("watch") && storageKey(resource) !== storageKey(quotasResource) &&
+          quotas.some((quota) => quotaTracksUsage(quota, resource)))
         .map((resource) => [storageKey(resource), resource]));
       for (const [key, controller] of monitors) {
         if (wanted.has(key)) continue;
@@ -1060,22 +1089,49 @@ export class ResourceQuotaController {
         if (monitors.has(key)) continue;
         const controller = new AbortController();
         monitors.set(key, controller);
-        const task = this.watchQuotaUsage(resource, quotasResource, queue, AbortSignal.any([signal, controller.signal]))
+        const task = this.watchQuotaUsage(resource, quotasResource, queue, AbortSignal.any([monitorSignal, controller.signal]))
           .catch((error: unknown) => this.reportError(error)).finally(() => { tasks.delete(task); });
         tasks.add(task);
       }
     };
+    let monitorSync: Promise<void> | undefined;
+    let monitorSyncRequested = false;
+    const requestMonitorSync = (): void => {
+      if (monitorSignal.aborted) return;
+      monitorSyncRequested = true;
+      if (monitorSync !== undefined) return;
+      monitorSync = (async () => {
+        let retryDelayMs = 250;
+        while (monitorSyncRequested && !monitorSignal.aborted) {
+          monitorSyncRequested = false;
+          try {
+            await syncMonitors();
+            retryDelayMs = 250;
+          } catch (error) {
+            this.reportError(error);
+            monitorSyncRequested = true;
+            await waitForAbort(monitorSignal, retryDelayMs);
+            retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
+          }
+        }
+      })().finally(() => {
+        monitorSync = undefined;
+        if (monitorSyncRequested && !monitorSignal.aborted) requestMonitorSync();
+      });
+    };
     const resync = setInterval(() => {
-      syncMonitors();
+      requestMonitorSync();
       void queue.request();
     }, this.resyncIntervalMs);
-    syncMonitors();
+    requestMonitorSync();
     void queue.request();
     try {
       await Promise.all(watchedResources.map((resource) =>
-        this.watchResource(resource, quotasResource, queue, signal)));
+        this.watchResource(resource, quotasResource, queue, signal, requestMonitorSync)));
     } finally {
       clearInterval(resync);
+      monitorStop.abort();
+      await monitorSync;
       for (const controller of monitors.values()) controller.abort();
       await Promise.allSettled(tasks);
     }
@@ -1130,6 +1186,7 @@ export class ResourceQuotaController {
     quotasResource: ResourceDefinition,
     queue: NamespacedReconcileQueue,
     signal: AbortSignal,
+    onQuotaChange?: () => void,
   ): Promise<void> {
     const watchingQuotas = storageKey(resource) === storageKey(quotasResource);
     const knownQuotaSpecs = new Map<string, unknown>();
@@ -1140,11 +1197,13 @@ export class ResourceQuotaController {
             const key = `${change.object.metadata.namespace ?? ""}/${change.object.metadata.name ?? ""}`;
             knownQuotaSpecs.set(key, structuredClone(change.object.spec));
           }
+          onQuotaChange?.();
         }
         queue.requestInitial(changes);
       },
       onChange: (change) => {
         if (watchingQuotas && !this.quotaSpecChanged(change, knownQuotaSpecs)) return;
+        if (watchingQuotas) onQuotaChange?.();
         queue.requestChange(change);
       },
       onReconnect: () => queue.request(),
@@ -1181,13 +1240,21 @@ export class ResourceQuotaController {
     const deviceClassExtendedResourceNames = quotas.some(hasDraExtendedResourceQuota)
       ? await this.deviceClassExtendedResourceNames()
       : new Map<string, string>();
+    const quotasByNamespace = new Map<string, KubernetesObject[]>();
+    for (const quota of quotas) {
+      const namespace = quota.metadata.namespace;
+      if (typeof namespace !== "string" || namespace === "" || quota.metadata.deletionTimestamp !== undefined) continue;
+      const group = quotasByNamespace.get(namespace) ?? [];
+      group.push(quota);
+      quotasByNamespace.set(namespace, group);
+    }
     const objectsByNamespace = new Map<string, StoredResourceObject[]>();
     for (const quota of quotas) {
       const namespace = quota.metadata.namespace;
       if (typeof namespace !== "string" || namespace === "" || quota.metadata.deletionTimestamp !== undefined) continue;
       let objects = objectsByNamespace.get(namespace);
       if (objects === undefined) {
-        objects = await this.namespaceObjects(namespace);
+        objects = await this.namespaceObjects(namespace, quotasByNamespace.get(namespace) ?? []);
         objectsByNamespace.set(namespace, objects);
       }
       const hard = parseHardLimits(quota);
@@ -1213,8 +1280,9 @@ export class ResourceQuotaController {
     }
   }
 
-  private async namespaceObjects(namespace: string): Promise<StoredResourceObject[]> {
-    const resources = canonicalNamespacedResources(this.registry.list());
+  private async namespaceObjects(namespace: string, quotas: readonly KubernetesObject[]): Promise<StoredResourceObject[]> {
+    const resources = canonicalNamespacedResources(this.registry.list())
+      .filter((resource) => quotas.some((quota) => quotaTracksUsage(quota, resource)));
     const snapshots = await Promise.all(resources.map(async (resource) => {
       const result = await this.store.list(resource, namespace);
       return result.items.map((object) => ({ resource, object }));

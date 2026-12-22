@@ -39,7 +39,7 @@ export class IndexIntervals {
     let high = this.ranges.length;
     while (low < high) {
       const middle = Math.floor((low + high) / 2);
-      if ((this.ranges[middle]?.last ?? -1) < index) low = middle + 1;
+      if (this.ranges[middle]!.last < index) low = middle + 1;
       else high = middle;
     }
     return low;
@@ -75,8 +75,7 @@ export class IndexIntervals {
       const a = this.ranges[left];
       const b = other.ranges[right];
       const takeLeft = b === undefined || (a !== undefined && a.first <= b.first);
-      const next = takeLeft ? this.ranges[left++] : other.ranges[right++];
-      if (next === undefined) break;
+      const next = (takeLeft ? this.ranges[left++] : other.ranges[right++])!;
       const previous = merged[merged.length - 1];
       if (previous !== undefined && next.first <= previous.last + 1) previous.last = Math.max(previous.last, next.last);
       else merged.push({ ...next });
@@ -89,7 +88,7 @@ export class IndexIntervals {
     let right = 0;
     for (const range of this.ranges) {
       let first = range.first;
-      while (right < other.ranges.length && (other.ranges[right]?.last ?? -1) < first) right += 1;
+      while (right < other.ranges.length && other.ranges[right]!.last < first) right += 1;
       let cursor = right;
       while (cursor < other.ranges.length) {
         const excluded = other.ranges[cursor];
@@ -110,9 +109,8 @@ export class IndexIntervals {
     let left = 0;
     let right = 0;
     while (left < this.ranges.length && right < other.ranges.length) {
-      const a = this.ranges[left];
-      const b = other.ranges[right];
-      if (a === undefined || b === undefined) break;
+      const a = this.ranges[left]!;
+      const b = other.ranges[right]!;
       count += Math.max(0, Math.min(a.last, b.last) - Math.max(a.first, b.first) + 1);
       if (a.last < b.last) left += 1;
       else right += 1;

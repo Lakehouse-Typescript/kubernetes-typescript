@@ -68,8 +68,8 @@ export function podSecurityContextCauses(
       invalid(`${field}.runAsUserName`, "must be a valid Windows user name");
       return;
     }
-    const domain = parts.length === 2 ? parts[0] ?? "" : undefined;
-    const user = parts.at(-1) ?? "";
+    const domain = parts.length === 2 ? parts[0]! : undefined;
+    const user = parts.at(-1)!;
     const netBios = domain !== undefined && Buffer.byteLength(domain) < 256 && domain.length > 0 && domain.length <= 15 &&
       !/[\\/:*?"<>|]/.test(domain) && !domain.startsWith(".");
     const dns = domain !== undefined && Buffer.byteLength(domain) < 256 && domain.split(".").every((part) =>

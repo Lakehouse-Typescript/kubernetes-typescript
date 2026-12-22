@@ -10,7 +10,7 @@ export function recordJsonDuplicates(source: string, value: unknown): void {
   if (!isRecord(value) && !Array.isArray(value)) return;
   let position = 0;
   const found: string[] = [];
-  const space = (): void => { while (/\s/.test(source[position] ?? "") && position < source.length) position++; };
+  const space = (): void => { while (position < source.length && /\s/.test(source[position]!)) position++; };
   const string = (): string => {
     const start = position++;
     while (position < source.length) {

@@ -228,6 +228,12 @@ if (concurrentServiceEndpointSyncs > 50) {
 const configuredEventTtlSeconds = validateEventTtlSeconds(readOptionalNonNegativeInteger(
   process.env.KUBERNETES_API_EVENT_TTL_SECONDS, "KUBERNETES_API_EVENT_TTL_SECONDS",
 ));
+const shutdownDelayMs = readOptionalNonNegativeInteger(
+  process.env.KUBERNETES_SHUTDOWN_DELAY_MS, "KUBERNETES_SHUTDOWN_DELAY_MS",
+) ?? 0;
+const shutdownGracePeriodMs = readOptionalNonNegativeInteger(
+  process.env.KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS, "KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS",
+) ?? 30_000;
 const terminatedPodGcThreshold = readOptionalNonNegativeInteger(
   process.env.KUBERNETES_TERMINATED_POD_GC_THRESHOLD, "KUBERNETES_TERMINATED_POD_GC_THRESHOLD",
 ) ?? 12_500;
@@ -325,7 +331,9 @@ const server = await startApiServer({
   serviceAccountNodeAudienceRestriction: featureGates.ServiceAccountNodeAudienceRestriction === true,
   strictIPCIDRValidation: featureGates.StrictIPCIDRValidation === true,
   host: process.env.KUBERNETES_API_BIND ?? "127.0.0.1",
+  embeddedServiceAccountController: false,
   port: readPort(process.env.KUBERNETES_API_PORT),
+  corsAllowedOrigins: readList(process.env.KUBERNETES_API_CORS_ALLOWED_ORIGINS),
   advertiseAddress: process.env.KUBERNETES_API_ADVERTISE_ADDRESS || undefined,
   advertisePort: readOptionalInteger(process.env.KUBERNETES_API_ADVERTISE_PORT, "KUBERNETES_API_ADVERTISE_PORT"),
   bearerToken: process.env.KUBERNETES_API_TOKEN,
@@ -414,14 +422,8 @@ const server = await startApiServer({
     process.env.KUBERNETES_APF_QUEUE_WAIT_MS,
     "KUBERNETES_APF_QUEUE_WAIT_MS",
   ),
-  shutdownDelayMs: readOptionalNonNegativeInteger(
-    process.env.KUBERNETES_SHUTDOWN_DELAY_MS,
-    "KUBERNETES_SHUTDOWN_DELAY_MS",
-  ),
-  shutdownGracePeriodMs: readOptionalNonNegativeInteger(
-    process.env.KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS,
-    "KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS",
-  ),
+  shutdownDelayMs,
+  shutdownGracePeriodMs,
   shutdownWatchTerminationGracePeriodMs: readOptionalNonNegativeInteger(
     process.env.KUBERNETES_SHUTDOWN_WATCH_TERMINATION_GRACE_PERIOD_MS,
     "KUBERNETES_SHUTDOWN_WATCH_TERMINATION_GRACE_PERIOD_MS",
@@ -434,8 +436,7 @@ const server = await startApiServer({
   store: createStore(configuredEventTtlSeconds),
 });
 
-const rootCaPublisher = rootCaBundle === undefined
-  ? undefined : new RootCaPublisher(server.controllerStore, server.registry, rootCaBundle);
+const rootCaPublisher = new RootCaPublisher(server.controllerStore, server.registry, rootCaBundle);
 
 const shutdownAbort = new AbortController();
 const leaderElectionEnabled = readBoolean(process.env.KUBERNETES_LEADER_ELECTION, "KUBERNETES_LEADER_ELECTION", true);
@@ -601,6 +602,8 @@ const controllerManagerTask = runWithLeadership("kube-controller-manager", async
       (resource, object) => server.updateObjectFromGarbageCollector(resource, object)).run(signal) },
     { name: "Taint eviction controller", run: () => new TaintEvictionController(server.controllerStore, server.registry, {
       evict: (pod, node) => server.evictPodForTaint(pod, node),
+      evictReadsCurrentObjects: true,
+      evictionConcurrency: 16,
     }).run(signal) },
     ...(nodeCidrController === undefined ? [] : [{ name: "Node CIDR controller", run: () => nodeCidrController.run(signal) }]),
     ...(genericWorkloadEnabled ? [{ name: "workload protection controller",
@@ -615,7 +618,7 @@ const controllerManagerTask = runWithLeadership("kube-controller-manager", async
     }] : []),
     { name: "cluster role aggregation controller", run: () => new ClusterRoleAggregationController(server.controllerStore, server.registry).run(signal) },
     { name: "service account controller", run: () => new ServiceAccountController(server.controllerStore, server.registry).run(signal) },
-    ...(rootCaPublisher === undefined ? [] : [{ name: "root CA publisher", run: () => rootCaPublisher.run(signal) }]),
+    ...(rootCaBundle === undefined ? [] : [{ name: "root CA publisher", run: () => rootCaPublisher.run(signal) }]),
     ...(server.serviceAccountTokens === undefined ? [] : [{
       name: "service account token controller",
       run: () => new ServiceAccountTokenController(server.controllerStore, server.registry, server.serviceAccountTokens!,
@@ -723,12 +726,28 @@ const controllerManagerTask = runWithLeadership("kube-controller-manager", async
 });
 
 console.log("Kubernetes TypeScript API server listening on " + server.host + ":" + server.port);
+if (server.serviceAccountTokens === undefined) {
+  console.warn("ServiceAccount token issuance is disabled. Set KUBERNETES_SERVICE_ACCOUNT_SIGNING_KEY_FILE and " +
+    "KUBERNETES_SERVICE_ACCOUNT_ISSUER to run Pods with default token mounts.");
+}
 
 let shuttingDown = false;
 const shutdown = (): void => {
   if (shuttingDown) return;
   shuttingDown = true;
   shutdownAbort.abort();
+  let storeClose: Promise<void> | undefined;
+  const closeStore = (): Promise<void> => storeClose ??= Promise.resolve().then(() => server.store.close?.());
+  let forceExit: ReturnType<typeof setTimeout> | undefined;
+  const shutdownDeadline = setTimeout(() => {
+    process.exitCode = 1;
+    console.error("Shutdown exceeded its grace period. Closing storage.");
+    void closeStore().catch((error: unknown) => console.error("Storage shutdown failed", error));
+    forceExit = setTimeout(() => {
+      console.error("Shutdown cleanup did not finish.");
+      process.exit(1);
+    }, 5_000);
+  }, Math.min(2_147_483_647, shutdownDelayMs + shutdownGracePeriodMs + 5_000));
   void (async () => {
     try {
       await Promise.all([
@@ -740,7 +759,11 @@ const shutdown = (): void => {
         coordinatedElectionTask,
       ]);
     } finally {
-      await server.store.close?.();
+      try { await closeStore(); }
+      finally {
+        clearTimeout(shutdownDeadline);
+        if (forceExit !== undefined) clearTimeout(forceExit);
+      }
     }
   })().catch((error: unknown) => {
     console.error("Kubernetes TypeScript cluster shutdown failed", error);

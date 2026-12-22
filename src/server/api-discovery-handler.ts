@@ -43,6 +43,7 @@ interface ApiDiscoveryHandlerOptions {
 const openApiProtobufType = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
 const openApiProtobufResponseType = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
 const aggregatedDiscoveryType = aggregatedDiscoveryMediaType;
+const storageReadinessTimeoutMs = 1_000;
 
 function acceptsAggregatedDiscovery(accept: string | undefined): boolean {
   if (accept === undefined) return false;
@@ -205,10 +206,20 @@ export class ApiDiscoveryHandler {
       this.requireReadMethod(request);
       if (segments[0] === "readyz") {
         if (this.options.isShuttingDown()) throw new ApiError("ServiceUnavailable", "the API server is terminating");
+        const controller = new AbortController();
+        let timeout: ReturnType<typeof setTimeout> | undefined;
         try {
-          await this.options.store.currentRevision();
+          const deadline = new Promise<never>((_resolve, reject) => {
+            timeout = setTimeout(() => {
+              controller.abort();
+              reject(new Error("storage readiness check timed out"));
+            }, storageReadinessTimeoutMs);
+          });
+          await Promise.race([this.options.store.currentRevision(controller.signal), deadline]);
         } catch {
           throw new ApiError("ServiceUnavailable", "the storage backend is not ready");
+        } finally {
+          if (timeout !== undefined) clearTimeout(timeout);
         }
       }
       response.statusCode = 200;

@@ -1,6 +1,7 @@
 import { record } from "./json.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { indexedOpenApiV3Schemas } from "./openapi-schema-index.js";
 import type { ResourceDefinition, ResourceRegistry } from "./resources.js";
 import type { EmulationVersion } from "../config/effective-version.js";
 
@@ -11,8 +12,49 @@ export interface OpenApiV3Payload {
   hash: string;
 }
 
-const staticSpecifications = new Map<string, OpenApiObject | null>();
-const coreSchemaSpecification = new Map<string, OpenApiObject | null>();
+// Cache weights use the number of UTF-16 characters in the serialized source.
+const specificationCacheLimit = 4 * 1024 * 1024;
+const documentCacheLimit = 4 * 1024 * 1024;
+const cacheEntryLimit = 128;
+
+class LruCache<T> {
+  private readonly entries = new Map<string, { value: T; size: number }>();
+  private size = 0;
+
+  constructor(private readonly limit: number) {}
+
+  get(key: string): T | undefined {
+    const entry = this.entries.get(key);
+    if (entry === undefined) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T, size: number): void {
+    const previous = this.entries.get(key);
+    if (previous !== undefined) {
+      this.size -= previous.size;
+      this.entries.delete(key);
+    }
+    if (size > this.limit) return;
+    while (this.size + size > this.limit || this.entries.size >= cacheEntryLimit) {
+      const oldest = this.entries.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.size -= this.entries.get(oldest)!.size;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, { value, size });
+    this.size += size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.size = 0;
+  }
+}
+
+const staticSpecifications = new LruCache<OpenApiObject | null>(specificationCacheLimit);
 const staticDiscoveryPaths = new Set([
   "api",
   "apis",
@@ -22,8 +64,7 @@ const staticDiscoveryPaths = new Set([
 ]);
 
 export function openApiV3SchemaAtPath(resource: ResourceDefinition, path: string[]): OpenApiObject | undefined {
-  const document = loadStaticSpecification(staticSpecificationPath(resource.group, resource.version), resource.schemaVersion);
-  const schemas = record(record(document?.components)?.schemas);
+  const schemas = indexedOpenApiV3Schemas(resource.schemaVersion ?? "1.37", staticSpecificationPath(resource.group, resource.version));
   let schema: unknown = resource.openApiSchema ?? (resource.schemaName === undefined ? undefined : schemas?.[resource.schemaName]);
   const resolve = (value: unknown): OpenApiObject | undefined => {
     const object = record(value);
@@ -64,14 +105,15 @@ function loadStaticSpecification(path: string, version: EmulationVersion = "1.37
   if (cached !== undefined) return cached ?? undefined;
   const filename = path.replaceAll("/", "__") + "_openapi.json";
   try {
-    const parsed = JSON.parse(readFileSync(new URL(`../../upstream/v${version}/openapi-v3/${filename}`, import.meta.url), "utf8")) as unknown;
+    const source = readFileSync(new URL(`../../upstream/v${version}/openapi-v3/${filename}`, import.meta.url), "utf8");
+    const parsed = JSON.parse(source) as unknown;
     const specification = record(parsed);
     if (specification === undefined) throw new Error("upstream OpenAPI v3 document is not an object: " + filename);
-    staticSpecifications.set(key, specification);
+    staticSpecifications.set(key, specification, source.length);
     return specification;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      staticSpecifications.set(key, null);
+      staticSpecifications.set(key, null, key.length + 1);
       return undefined;
     }
     throw error;
@@ -79,13 +121,7 @@ function loadStaticSpecification(path: string, version: EmulationVersion = "1.37
 }
 
 function coreSchemas(version: EmulationVersion): OpenApiObject {
-  const cached = coreSchemaSpecification.get(version);
-  if (cached !== undefined) return cached?.schemas as OpenApiObject ?? {};
-  const specification = loadStaticSpecification("api/v1", version);
-  const components = record(specification?.components);
-  const schemas = record(components?.schemas);
-  coreSchemaSpecification.set(version, schemas === undefined ? null : { schemas });
-  return schemas ?? {};
+  return indexedOpenApiV3Schemas(version, "api/v1") ?? {};
 }
 
 function rewriteReferences(value: unknown): unknown {
@@ -438,7 +474,8 @@ function groupVersionFromPath(path: string): { group: string; version: string } 
 
 export class OpenApiV3Service {
   private registryRevision = -1;
-  private readonly documentCache = new Map<string, OpenApiV3Payload>();
+  private readonly documentCache = new LruCache<OpenApiV3Payload>(documentCacheLimit);
+  private readonly documentHashes = new Map<string, string>();
   private discoveryCache: { pathsKey: string; payload: OpenApiV3Payload } | undefined;
 
   constructor(private readonly registry: ResourceRegistry) {}
@@ -447,6 +484,7 @@ export class OpenApiV3Service {
     if (this.registryRevision === this.registry.openApiV3Revision) return;
     this.registryRevision = this.registry.openApiV3Revision;
     this.documentCache.clear();
+    this.documentHashes.clear();
     this.discoveryCache = undefined;
   }
 
@@ -454,6 +492,24 @@ export class OpenApiV3Service {
     this.refresh();
     const cached = this.documentCache.get(path);
     if (cached !== undefined) return cached;
+    const result = this.createDocument(path);
+    if (result !== undefined) {
+      this.documentCache.set(path, result, result.body.length);
+      this.documentHashes.set(path, result.hash);
+    }
+    return result;
+  }
+
+  // Discovery needs only hashes, so it can release each document after hashing it.
+  private documentHash(path: string): string | undefined {
+    const cached = this.documentHashes.get(path);
+    if (cached !== undefined) return cached;
+    const result = this.createDocument(path);
+    if (result !== undefined) this.documentHashes.set(path, result.hash);
+    return result?.hash;
+  }
+
+  private createDocument(path: string): OpenApiV3Payload | undefined {
     const groupVersion = groupVersionFromPath(path);
     const discoverySegments = path.split("/");
     if (
@@ -466,9 +522,7 @@ export class OpenApiV3Service {
       ? buildOpenApiV3DiscoveryDocument(path)
       : this.registry.openApiV3(groupVersion.group, groupVersion.version);
     if (specification === undefined) return undefined;
-    const result = payload(JSON.stringify(specification));
-    this.documentCache.set(path, result);
-    return result;
+    return payload(JSON.stringify(specification));
   }
 
   discovery(
@@ -489,9 +543,9 @@ export class OpenApiV3Service {
     if (this.discoveryCache?.pathsKey === pathsKey) return this.discoveryCache.payload;
     const paths: Record<string, { serverRelativeURL: string }> = {};
     for (const path of localPathsKey.split("\n").filter(Boolean)) {
-      const document = this.document(path);
-      if (document === undefined) continue;
-      paths[path] = { serverRelativeURL: "/openapi/v3/" + path + "?hash=" + document.hash };
+      const hash = this.documentHash(path);
+      if (hash === undefined) continue;
+      paths[path] = { serverRelativeURL: "/openapi/v3/" + path + "?hash=" + hash };
     }
     for (const [path, entry] of Object.entries(remotePaths)) {
       if (paths[path] === undefined) paths[path] = entry;

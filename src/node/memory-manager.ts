@@ -8,6 +8,8 @@ import { discoverNumaMemory, memoryQuantity, memoryResource, type MemoryReservat
 import { formatCpuSet } from "./cpu-topology.js";
 import { checkpointDigest, writeResourceCheckpoint } from "./resource-checkpoint.js";
 import { numaMasks, type TopologyHint, type TopologyManager } from "./topology-manager.js";
+import { MemoryManagerAdmissionError } from '../error-definitions.js';
+
 
 export interface MemoryManagerConfiguration {
   policy?: "None" | "Static";
@@ -50,12 +52,7 @@ interface MemoryNode {
 
 type Machine = Map<number, MemoryNode>;
 
-export class MemoryManagerAdmissionError extends Error {
-  constructor(message: string, readonly reason = "UnexpectedAdmissionError") {
-    super(message);
-    this.name = "MemoryManagerAdmissionError";
-  }
-}
+export { MemoryManagerAdmissionError } from '../error-definitions.js';
 
 function amounts(value: unknown): Amounts {
   const result: Amounts = new Map();

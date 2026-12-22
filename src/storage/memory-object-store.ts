@@ -1,66 +1,98 @@
 import { ApiError, notFound, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
+import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
 import { cloneObject, type KubernetesObject } from "../api/types.js";
+import { cloneStoredObject } from "./clone-stored-object.js";
 import { storageResourceKey } from "./resource-key.js";
-import { averageSerializedObjectSize, objectSizeSampleLimit } from "./object-size.js";
+import { averageSerializedObjectSize, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
+import { createWatchQueue } from "./watch-queue.js";
+import type { AsyncQueue } from "./async-queue.js";
 import { defaultEventTtlSeconds, eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
-import { compareListKeys, compareListObjects, parseStorageRevision, validateListPage } from "./object-store.js";
+import { EventExpirationQueue } from "./event-expiration-queue.js";
+import { compareListKeys, compareListObjects, encodedListKey, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, updatePodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
 import type {
   ObjectStore,
   StoreChange,
   StoreGetOptions,
   StoreList,
+  StoreListOptions,
   StoreListPage,
   StoreListPageOptions,
+  StoreListSnapshot,
+  StoreListSnapshotOptions,
+  StoreListProjection,
   StoreTransactionOperation,
   StoreWatchEvent,
   WatchOptions,
   WatchSubscription,
 } from "./object-store.js";
 
-class AsyncQueue<T> implements AsyncIterable<T> {
-  private static readonly maxBufferedEvents = 4_096;
-  private readonly values: T[] = [];
-  private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
-  private ended = false;
-  private failure: unknown;
+class ChangeHistory {
+  private readonly entries: Array<{ change: StoreChange; bytes: number } | undefined> = [];
+  private first = 0;
+  private count = 0;
+  private bytes = 0;
 
-  push(value: T): void {
-    if (this.ended) return;
-    const waiter = this.waiters.shift();
-    if (waiter !== undefined) waiter({ value, done: false });
-    else if (this.values.length >= AsyncQueue.maxBufferedEvents) this.fail(new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource"));
-    else this.values.push(value);
+  constructor(private readonly limit: number, private readonly byteLimit: number) {
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("history limit must be a nonnegative integer");
+    if (!Number.isSafeInteger(byteLimit) || byteLimit < 0) throw new RangeError("history byte limit must be a nonnegative integer");
   }
 
-  private fail(error: unknown): void {
-    if (this.ended) return;
-    this.ended = true;
-    this.failure = error;
+  get length(): number { return this.count; }
+
+  at(index: number): StoreChange | undefined {
+    if (index < 0 || index >= this.count) return undefined;
+    return this.entries[(this.first + index) % this.limit]?.change;
   }
 
-  close(): void {
-    if (this.ended) return;
-    this.ended = true;
-    for (const waiter of this.waiters.splice(0)) waiter({ value: undefined, done: true });
+  firstAfter(revision: bigint): number {
+    let start = 0, end = this.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      const change = this.at(middle);
+      if (change !== undefined && BigInt(change.revision) <= revision) start = middle + 1;
+      else end = middle;
+    }
+    return start;
   }
 
-  [Symbol.asyncIterator](): AsyncIterator<T> {
-    return {
-      next: async () => {
-        const value = this.values.shift();
-        if (value !== undefined) return { value, done: false };
-        if (this.failure !== undefined) throw this.failure;
-        if (this.ended) return { value: undefined, done: true };
-        return new Promise<IteratorResult<T>>((resolve) => this.waiters.push(resolve));
-      },
-    };
+  push(change: StoreChange): StoreChange | undefined {
+    if (this.limit === 0 || this.byteLimit === 0) return change;
+    const bytes = storedChangeByteSize(change);
+    let removed: StoreChange | undefined;
+    while (this.count > 0 && (this.count >= this.limit || this.bytes + bytes > this.byteLimit)) {
+      const entry = this.entries[this.first]!;
+      removed = entry.change;
+      this.bytes -= entry.bytes;
+      this.entries[this.first] = undefined;
+      this.first = (this.first + 1) % this.limit;
+      this.count--;
+    }
+    if (this.limit === 0 || bytes > this.byteLimit) return change;
+    this.entries[(this.first + this.count) % this.limit] = { change, bytes };
+    this.count++;
+    this.bytes += bytes;
+    return removed;
   }
+
+}
+
+interface MemoryCollection {
+  objects: Map<string, KubernetesObject>;
+  orderedKeys?: string[];
+  namespaceKeys?: Map<string, string[]>;
+  podNodeKeys?: Map<string, Set<string>>;
+  indexWrites?: number;
 }
 
 interface StoreWatcher {
   resourceKey: string;
   namespace?: string;
+  metadataFields?: readonly string[];
+  metadataChangesOnly?: boolean;
+  projectLiveChange?: WatchOptions["projectLiveChange"];
+  projectedObjectsOwned?: boolean;
+  podNodeName?: string;
   queue: AsyncQueue<StoreWatchEvent>;
   allowBookmarks: boolean;
 }
@@ -79,26 +111,35 @@ function sameScope(
 }
 
 export class MemoryObjectStore implements ObjectStore {
-  private readonly objects = new Map<string, KubernetesObject>();
-  private readonly objectCounts = new Map<string, number>();
+  private readonly collections = new Map<string, MemoryCollection>();
   private readonly watchers = new Set<StoreWatcher>();
-  private readonly history: StoreChange[] = [];
+  private readonly completionWatchers = new Set<StoreWatcher>();
+  private readonly watchersByResource = new Map<string, Set<StoreWatcher>>();
+  private readonly podWatchersByNode = new Map<string, Set<StoreWatcher>>();
+  private readonly history: ChangeHistory;
   private readonly historyResources = new WeakMap<StoreChange, string>();
-  private readonly eventExpirations = new Map<string, { deadline: number; timer?: NodeJS.Timeout }>();
+  private readonly eventExpirations = new EventExpirationQueue();
+  private eventExpirationTimer?: NodeJS.Timeout;
+  private eventExpirationDeadline?: number;
+  private eventExpirationTimerVersion = 0;
   private bookmarkTimer?: NodeJS.Timeout;
+  private bookmarkWatchers = 0;
   private revision = 0n;
   private compactedRevision = 0n;
 
-  constructor(private readonly historyLimit = 10_000, private readonly eventTtlSeconds = defaultEventTtlSeconds) {
+  constructor(historyLimit = 10_000, private readonly eventTtlSeconds = defaultEventTtlSeconds, historyByteLimit = 64 * 1024 * 1024) {
+    this.history = new ChangeHistory(historyLimit, historyByteLimit);
     validateEventTtlSeconds(eventTtlSeconds);
   }
 
   async close(): Promise<void> {
-    for (const key of this.eventExpirations.keys()) this.cancelEventExpiration(key);
+    this.clearEventExpirationTimer();
+    this.eventExpirations.clear();
     for (const watcher of this.watchers) this.closeWatcher(watcher);
   }
 
-  async currentRevision(): Promise<string> {
+  async currentRevision(signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     return this.revision.toString();
   }
 
@@ -113,62 +154,155 @@ export class MemoryObjectStore implements ObjectStore {
       const minimum = parseStorageRevision(options.minimumRevision);
       if (minimum > this.revision) throw tooLargeResourceVersion(minimum, this.revision);
     }
-    const object = this.objects.get(objectKey(resource, namespace, name));
-    return object === undefined ? undefined : cloneObject(object);
+    const object = this.collection(resource)?.objects.get(objectKey(resource, namespace, name));
+    if (object === undefined) return undefined;
+    return options?.projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, options.projection);
   }
 
-  async list(resource: ResourceDefinition, namespace?: string): Promise<StoreList> {
-    const items: KubernetesObject[] = [];
-    for (const [key, object] of this.objects) {
-      if (!key.startsWith(resourceKey(resource) + "\u0000")) continue;
-      if (sameScope(object, namespace)) items.push(cloneObject(object));
+  async list(resource: ResourceDefinition, namespace?: string, projection?: StoreListProjection, options?: StoreListOptions): Promise<StoreList> {
+    options?.signal?.throwIfAborted();
+    validatePodNodeSelector(resource, options?.podNodeName);
+    if (options?.podNodeName !== undefined) {
+      const items = this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)
+        .map((object) => projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
+      return { revision: this.revision.toString(), items };
     }
-    items.sort(compareListObjects);
+    const items: KubernetesObject[] = [];
+    const collection = this.collection(resource);
+    if (collection !== undefined) {
+      for (const key of this.orderedKeys(collection, namespace)) {
+        const object = collection.objects.get(key);
+        if (object !== undefined && sameScope(object, namespace)) {
+          items.push(projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
+        }
+      }
+    }
     return { revision: this.revision.toString(), items };
   }
 
-  async listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string): Promise<StoreList> {
+  async listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string, options?: StoreListOptions): Promise<StoreList> {
+    options?.signal?.throwIfAborted();
+    validatePodNodeSelector(resource, options?.podNodeName);
     const requested = parseStorageRevision(revision);
     if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
     if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
-    const prefix = resourceKey(resource) + "\u0000";
-    const objects = new Map<string, KubernetesObject>();
-    for (const [key, object] of this.objects) {
-      if (key.startsWith(prefix) && sameScope(object, namespace)) objects.set(key, object);
-    }
-    for (let index = this.history.length - 1; index >= 0; index--) {
-      const change = this.history[index];
-      if (change === undefined || BigInt(change.revision) <= requested) break;
-      if (this.historyResources.get(change) !== resourceKey(resource) || !sameScope(change.object, namespace)) continue;
-      const name = change.object.metadata.name;
-      if (name === undefined) continue;
-      const key = objectKey(resource, resource.namespaced ? change.object.metadata.namespace : undefined, name);
-      if (change.type === "ADDED") objects.delete(key);
-      else if (change.previous !== undefined) objects.set(key, change.previous);
-    }
-    return { revision: requested.toString(), items: [...objects.values()].sort(compareListObjects).map(cloneObject) };
+    if (requested === this.revision) return this.list(resource, namespace, undefined, options);
+    const objects = this.objectsAtRevision(resource, namespace, requested);
+    const items = [...objects.values()].filter((object) => options?.podNodeName === undefined || podNodeNameFor(object) === options.podNodeName);
+    return { revision: requested.toString(), items: items.sort(compareListObjects).map(cloneStoredObject) };
   }
 
   async listPage(resource: ResourceDefinition, namespace: string | undefined, options: StoreListPageOptions): Promise<StoreListPage> {
+    options.signal?.throwIfAborted();
     validateListPage(resource, namespace, options);
-    const snapshot = options.revision === undefined
-      ? await this.list(resource, namespace) : await this.listAtRevision(resource, namespace, options.revision);
+    const requested = options.revision === undefined ? this.revision : parseStorageRevision(options.revision);
+    if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
+    if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
     const after = options.after;
-    const remaining = after === undefined ? snapshot.items : snapshot.items.filter((object) =>
-      compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) > 0);
-    return { revision: snapshot.revision, items: remaining.slice(0, options.limit),
-      more: remaining.length > options.limit, totalCount: remaining.length };
+    if (options.podNodeName !== undefined) {
+      const objects = requested === this.revision
+        ? this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)
+        : [...this.objectsAtRevision(resource, namespace, requested).values()]
+          .filter((object) => podNodeNameFor(object) === options.podNodeName).sort(compareListObjects);
+      let start = 0, end = objects.length;
+      if (after !== undefined) {
+        while (start < end) {
+          const middle = Math.floor((start + end) / 2);
+          const object = objects[middle]!;
+          if (compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) start = middle + 1;
+          else end = middle;
+        }
+      }
+      const totalCount = objects.length - start;
+      return { revision: requested.toString(), items: objects.slice(start, start + options.limit).map(cloneStoredObject),
+        more: totalCount > options.limit, totalCount };
+    }
+    if (requested !== this.revision) return this.historicalPage(resource, namespace, requested, options);
+
+    const collection = this.collection(resource);
+    const items: KubernetesObject[] = [];
+    let totalCount = 0;
+    if (collection !== undefined) {
+      const keys = this.orderedKeys(collection, namespace);
+      const start = this.pageStart(collection, keys, after);
+      totalCount = keys.length - start;
+      for (let index = start; index < Math.min(keys.length, start + options.limit); index++) {
+        const object = collection.objects.get(keys[index] ?? "");
+        if (object !== undefined) items.push(cloneStoredObject(object));
+      }
+    }
+    return { revision: requested.toString(), items, more: totalCount > options.limit, totalCount };
+  }
+
+  async openListSnapshot(resource: ResourceDefinition, namespace: string | undefined, options: StoreListSnapshotOptions): Promise<StoreListSnapshot> {
+    options.signal?.throwIfAborted();
+    validateListPage(resource, namespace, options);
+    const requested = options.revision === undefined ? this.revision : parseStorageRevision(options.revision);
+    if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
+    if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
+    const objects: Array<KubernetesObject | undefined> = [];
+    let labels = options.labelSelector === undefined ? undefined : parseLabelSelector(options.labelSelector);
+    let labelChecks = 0, labelMisses = 0;
+    const append = (object: KubernetesObject): void => {
+      if (options.podNodeName !== undefined && podNodeNameFor(object) !== options.podNodeName) return;
+      const after = options.after;
+      if (after !== undefined && compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) return;
+      if (labels !== undefined) {
+        const matches = matchesLabels(object, labels);
+        if (labelChecks < 32) {
+          labelChecks++;
+          if (!matches) labelMisses++;
+          // The API also checks labels. Skip duplicate checks when all sampled objects match.
+          if (labelChecks === 32 && labelMisses === 0) labels = undefined;
+        }
+        if (!matches) return;
+      }
+      objects.push(object);
+    };
+    if (requested !== this.revision) {
+      for (const object of [...this.objectsAtRevision(resource, namespace, requested).values()].sort(compareListObjects)) append(object);
+    } else {
+      const collection = this.collection(resource);
+      if (collection !== undefined) {
+        if (options.podNodeName === undefined) {
+          for (const key of this.orderedKeys(collection, namespace)) {
+            const object = collection.objects.get(key);
+            if (object !== undefined) append(object);
+          }
+        } else {
+          for (const object of this.podNodeObjects(collection, namespace, options.podNodeName)) append(object);
+        }
+      }
+    }
+    // Stored versions are immutable. Retain references while copying only the requested page.
+    const limit = options.limit;
+    const metadataOnly = options.metadataOnly === true;
+    const pages = (async function* (): AsyncGenerator<KubernetesObject[]> {
+      try {
+        for (let offset = 0; offset < objects.length; offset += limit) {
+          options.signal?.throwIfAborted();
+          const items: KubernetesObject[] = [];
+          for (let index = offset; index < Math.min(objects.length, offset + limit); index++) {
+            const object = objects[index];
+            if (object !== undefined) items.push(metadataOnly && !(object.kind === "Status" && object.apiVersion === "v1")
+              ? { apiVersion: object.apiVersion, kind: object.kind, metadata: cloneStoredObject(object.metadata) }
+              : cloneStoredObject(object));
+            objects[index] = undefined;
+          }
+          yield items;
+        }
+      } finally { objects.length = 0; }
+    })();
+    return { revision: requested.toString(), pages };
   }
 
   async count(resource: ResourceDefinition): Promise<number> {
-    return this.objectCounts.get(resourceKey(resource)) ?? 0;
+    return this.collection(resource)?.objects.size ?? 0;
   }
 
   async estimatedAverageObjectSize(resource: ResourceDefinition): Promise<number> {
-    const prefix = resourceKey(resource) + "\u0000";
     const sample: KubernetesObject[] = [];
-    for (const [key, object] of this.objects) {
-      if (!key.startsWith(prefix)) continue;
+    for (const object of this.collection(resource)?.objects.values() ?? []) {
       sample.push(object);
       if (sample.length >= objectSizeSampleLimit) break;
     }
@@ -182,7 +316,7 @@ export class MemoryObjectStore implements ObjectStore {
     }
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
     const key = objectKey(resource, namespace, name);
-    if (this.objects.has(key)) {
+    if (this.collection(resource)?.objects.has(key)) {
       throw new ApiError("AlreadyExists", resource.kind + " " + name + " already exists", {
         name,
         kind: resource.kind,
@@ -191,12 +325,10 @@ export class MemoryObjectStore implements ObjectStore {
     const stored = cloneObject(object);
     const change = this.nextChange("ADDED", stored);
     stored.metadata.resourceVersion = change.revision;
-    this.objects.set(key, stored);
-    this.adjustObjectCount(resource, 1);
-    change.object = cloneObject(stored);
+    this.setObject(resource, key, stored);
     this.publish(resource, change);
     this.scheduleEventExpiration(resource, namespace, name, stored);
-    return cloneObject(stored);
+    return cloneStoredObject(stored);
   }
 
   async update(
@@ -210,7 +342,7 @@ export class MemoryObjectStore implements ObjectStore {
     }
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
     const key = objectKey(resource, namespace, name);
-    const current = this.objects.get(key);
+    const current = this.collection(resource)?.objects.get(key);
     if (current === undefined) throw notFound(resource.kind, name, namespace);
     const expected = expectedResourceVersion ?? object.metadata.resourceVersion;
     if (expected !== undefined && expected !== current.metadata.resourceVersion) {
@@ -221,15 +353,12 @@ export class MemoryObjectStore implements ObjectStore {
     }
 
     const stored = cloneObject(object);
-    const previous = cloneObject(current);
-    const change = this.nextChange("MODIFIED", stored, previous);
+    const change = this.nextChange("MODIFIED", stored, current);
     stored.metadata.resourceVersion = change.revision;
-    this.objects.set(key, stored);
-    change.object = cloneObject(stored);
-    change.previous = previous;
+    this.setObject(resource, key, stored);
     this.publish(resource, change);
     this.scheduleEventExpiration(resource, namespace, name, stored);
-    return cloneObject(stored);
+    return cloneStoredObject(stored);
   }
 
   async delete(
@@ -239,7 +368,7 @@ export class MemoryObjectStore implements ObjectStore {
     expectedResourceVersion?: string,
   ): Promise<KubernetesObject> {
     const key = objectKey(resource, resource.namespaced ? namespace : undefined, name);
-    const current = this.objects.get(key);
+    const current = this.collection(resource)?.objects.get(key);
     if (current === undefined) throw notFound(resource.kind, name, namespace);
     if (expectedResourceVersion !== undefined && expectedResourceVersion !== current.metadata.resourceVersion) {
       throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
@@ -247,14 +376,13 @@ export class MemoryObjectStore implements ObjectStore {
         kind: resource.kind,
       });
     }
-    const previous = cloneObject(current);
-    const change = this.nextChange("DELETED", previous, previous);
-    change.object.metadata.resourceVersion = change.revision;
-    this.objects.delete(key);
+    const deleted = cloneStoredObject(current);
+    const change = this.nextChange("DELETED", deleted, current);
+    deleted.metadata.resourceVersion = change.revision;
+    this.deleteObject(resource, key);
     this.cancelEventExpiration(key);
-    this.adjustObjectCount(resource, -1);
     this.publish(resource, change);
-    return cloneObject(change.object);
+    return cloneStoredObject(change.object);
   }
 
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
@@ -273,7 +401,7 @@ export class MemoryObjectStore implements ObjectStore {
       if (keys.has(key)) throw new ApiError("Invalid", "a storage transaction cannot modify the same object more than once");
       keys.add(key);
 
-      const current = this.objects.get(key);
+      const current = this.collection(operation.resource)?.objects.get(key);
       if (operation.type === "create") {
         if (current !== undefined) {
           throw new ApiError("AlreadyExists", operation.resource.kind + " " + name + " already exists", {
@@ -303,72 +431,100 @@ export class MemoryObjectStore implements ObjectStore {
         const stored = cloneObject(operation.object);
         const change = this.nextChange("ADDED", stored, undefined, transactionRevision);
         stored.metadata.resourceVersion = change.revision;
-        this.objects.set(key, stored);
-        this.adjustObjectCount(operation.resource, 1);
-        change.object = cloneObject(stored);
-        this.publish(operation.resource, change);
+        this.setObject(operation.resource, key, stored);
+        this.publish(operation.resource, change, false);
         this.scheduleEventExpiration(operation.resource, namespace, name, stored);
-        results.push(cloneObject(stored));
+        results.push(cloneStoredObject(stored));
         continue;
       }
 
-      const current = this.objects.get(key);
+      const current = this.collection(operation.resource)?.objects.get(key);
       if (current === undefined) throw new Error("storage transaction precondition changed during synchronous commit");
       if (operation.type === "update") {
         const stored = cloneObject(operation.object);
-        const previous = cloneObject(current);
-        const change = this.nextChange("MODIFIED", stored, previous, transactionRevision);
+        const change = this.nextChange("MODIFIED", stored, current, transactionRevision);
         stored.metadata.resourceVersion = change.revision;
-        this.objects.set(key, stored);
-        change.object = cloneObject(stored);
-        change.previous = previous;
-        this.publish(operation.resource, change);
+        this.setObject(operation.resource, key, stored);
+        this.publish(operation.resource, change, false);
         this.scheduleEventExpiration(operation.resource, namespace, name, stored);
-        results.push(cloneObject(stored));
+        results.push(cloneStoredObject(stored));
         continue;
       }
 
-      const previous = cloneObject(current);
-      const change = this.nextChange("DELETED", previous, previous, transactionRevision);
-      change.object.metadata.resourceVersion = change.revision;
-      this.objects.delete(key);
+      const deleted = cloneStoredObject(current);
+      const change = this.nextChange("DELETED", deleted, current, transactionRevision);
+      deleted.metadata.resourceVersion = change.revision;
+      this.deleteObject(operation.resource, key);
       this.cancelEventExpiration(key);
-      this.adjustObjectCount(operation.resource, -1);
-      this.publish(operation.resource, change);
-      results.push(cloneObject(change.object));
+      this.publish(operation.resource, change, false);
+      results.push(cloneStoredObject(change.object));
+    }
+    if (this.completionWatchers.size > 0) {
+      for (const key of new Set(operations.map((operation) => resourceKey(operation.resource)))) this.publishCompleted(key, transactionRevision);
     }
     return results;
   }
 
   async watch(options: WatchOptions): Promise<WatchSubscription> {
-    const queue = new AsyncQueue<StoreWatchEvent>();
+    options.signal?.throwIfAborted();
+    validatePodNodeSelector(options.resource, options.podNodeName);
+    validateWatchProjection(options);
+    const fields = options.metadataFields === undefined ? undefined : [...options.metadataFields];
+    const queue = createWatchQueue(fields === undefined && options.projectLiveChange === undefined);
     const watcher: StoreWatcher = {
       resourceKey: resourceKey(options.resource),
       namespace: options.namespace,
+      metadataFields: fields,
+      metadataChangesOnly: options.metadataChangesOnly,
+      projectLiveChange: options.projectLiveChange,
+      projectedObjectsOwned: options.projectedObjectsOwned,
+      podNodeName: options.podNodeName,
       queue,
       allowBookmarks: options.allowBookmarks === true,
     };
     this.watchers.add(watcher);
-    if (watcher.allowBookmarks && this.bookmarkTimer === undefined) {
-      this.bookmarkTimer = setInterval(() => {
-        if (this.revision === 0n) return;
-        const revision = this.revision.toString();
-        for (const active of this.watchers) if (active.allowBookmarks) active.queue.push({ type: "BOOKMARK", revision });
-      }, 60_000);
-      this.bookmarkTimer.unref();
+    if (watcher.allowBookmarks && options.bookmarkCompleteRevisions) this.completionWatchers.add(watcher);
+    const watchers = watcher.podNodeName === undefined ? this.watchersByResource : this.podWatchersByNode;
+    const key = watcher.podNodeName ?? watcher.resourceKey;
+    let matchingWatchers = watchers.get(key);
+    if (matchingWatchers === undefined) { matchingWatchers = new Set(); watchers.set(key, matchingWatchers); }
+    matchingWatchers.add(watcher);
+    if (watcher.allowBookmarks) {
+      this.bookmarkWatchers++;
+      if (this.bookmarkTimer === undefined) {
+        this.bookmarkTimer = setInterval(() => {
+          if (this.revision === 0n) return;
+          const revision = this.revision.toString();
+          for (const active of this.watchers) if (active.allowBookmarks) this.enqueueEvent(active, { type: "BOOKMARK", revision });
+        }, 60_000);
+        this.bookmarkTimer.unref();
+      }
     }
     const initial: StoreChange[] = [];
     let watchResourceVersion = this.revision.toString();
 
     if (options.includeInitialState) {
-      const snapshot = await this.list(options.resource, options.namespace);
-      watchResourceVersion = snapshot.revision;
-      for (const object of snapshot.items) {
-        initial.push({
-          type: "ADDED",
-          revision: snapshot.revision,
-          object,
-        });
+      try {
+        if (options.projectInitialObject !== undefined) {
+          const snapshot = await this.openListSnapshot(options.resource, options.namespace, {
+            limit: 256, podNodeName: options.podNodeName, signal: options.signal,
+          });
+          watchResourceVersion = snapshot.revision;
+          for await (const page of snapshot.pages) {
+            for (const object of page) initial.push({ type: "ADDED", revision: snapshot.revision,
+              object: options.projectInitialObject(fields === undefined ? object : projectObjectMetadata(object, fields)) });
+          }
+        } else {
+          const snapshot = options.podNodeName !== undefined
+            ? this.podNodeList(options.resource, options.namespace, options.podNodeName, fields)
+            : fields === undefined ? await this.list(options.resource, options.namespace) :
+              this.metadataList(options.resource, options.namespace, fields);
+          watchResourceVersion = snapshot.revision;
+          for (const object of snapshot.items) initial.push({ type: "ADDED", revision: snapshot.revision, object });
+        }
+      } catch (error) {
+        this.closeWatcher(watcher);
+        throw error;
       }
     } else if (options.resourceVersion !== undefined) {
       let requested: bigint;
@@ -387,13 +543,14 @@ export class MemoryObjectStore implements ObjectStore {
         this.closeWatcher(watcher);
         throw resourceExpired("requested resourceVersion is older than the retained watch history");
       }
-      for (const change of this.history) {
+      for (let index = this.history.firstAfter(requested); index < this.history.length; index++) {
+        const change = this.history.at(index);
+        if (change === undefined) continue;
         if (
-          BigInt(change.revision) > requested &&
-          this.historyResources.get(change) === resourceKey(options.resource) &&
+          this.historyResources.get(change) === watcher.resourceKey &&
           sameScope(change.object, options.namespace)
         ) {
-          queue.push(cloneObject(change));
+          this.enqueueChange(watcher, change);
         }
       }
     }
@@ -416,29 +573,72 @@ export class MemoryObjectStore implements ObjectStore {
     const change: StoreChange = {
       type,
       revision: transactionRevision ?? this.revision.toString(),
-      object: cloneObject(object),
-      previous: previous === undefined ? undefined : cloneObject(previous),
+      // Stored versions are immutable after publication. History and watch queues
+      // share them; callers receive copies at the store boundary.
+      object,
+      previous,
     };
-    this.history.push(change);
-    while (this.history.length > this.historyLimit) {
-      const removed = this.history.shift();
-      if (removed !== undefined) this.compactedRevision = BigInt(removed.revision);
-    }
+    const removed = this.history.push(change);
+    if (removed !== undefined) this.compactedRevision = BigInt(removed.revision);
     return change;
   }
 
-  private publish(resource: ResourceDefinition, change: StoreChange): void {
-    this.historyResources.set(change, resourceKey(resource));
-    for (const watcher of this.watchers) {
-      if (watcher.resourceKey !== resourceKey(resource) || !sameScope(change.object, watcher.namespace)) continue;
-      watcher.queue.push(cloneObject(change));
+  private publish(resource: ResourceDefinition, change: StoreChange, complete = true): void {
+    const key = resourceKey(resource);
+    this.historyResources.set(change, key);
+    this.publishToWatchers(this.watchersByResource.get(key), change);
+    if (this.podWatchersByNode.size > 0 && isCorePodResource(resource)) {
+      const node = podNodeNameFor(change.object);
+      this.publishToWatchers(this.podWatchersByNode.get(node), change);
+      if (change.previous !== undefined) {
+        const previousNode = podNodeNameFor(change.previous);
+        if (previousNode !== node) this.publishToWatchers(this.podWatchersByNode.get(previousNode), change);
+      }
+    }
+    if (complete) this.publishCompleted(key, change.revision);
+  }
+
+  private publishCompleted(key: string, revision: string): void {
+    for (const watcher of this.completionWatchers) {
+      if (watcher.resourceKey === key) this.enqueueEvent(watcher, { type: "BOOKMARK", revision });
     }
   }
 
+  private publishToWatchers(watchers: Set<StoreWatcher> | undefined, change: StoreChange): void {
+    if (watchers === undefined) return;
+    for (const watcher of watchers) if (sameScope(change.object, watcher.namespace)) this.enqueueChange(watcher, change);
+  }
+
+  private enqueueChange(watcher: StoreWatcher, change: StoreChange): void {
+    if (!watchMatchesPodNode(change, watcher.podNodeName)) return;
+    if (watcher.projectLiveChange !== undefined) {
+      try {
+        const projected = projectWatchChange(change, watcher.projectLiveChange, watcher.projectedObjectsOwned === true, watcher.podNodeName);
+        if (projected !== undefined) this.enqueueEvent(watcher, projected);
+      } catch (error) { watcher.queue.fail(error); this.closeWatcher(watcher); }
+      return;
+    }
+    const fields = watcher.metadataFields;
+    if (watcher.metadataChangesOnly && !watchMetadataChanged(change, fields)) return;
+    if (fields === undefined) {
+      this.enqueueEvent(watcher, change);
+      return;
+    }
+    // Keep only projected data in slow watch queues.
+    this.enqueueEvent(watcher, {
+      type: change.type, revision: change.revision, object: projectObjectMetadata(change.object, fields),
+      ...(change.previous === undefined ? {} : { previous: projectObjectMetadata(change.previous, fields) }),
+    });
+  }
+
+  private enqueueEvent(watcher: StoreWatcher, event: StoreWatchEvent): void {
+    if (watcher.queue.push(event)) return;
+    watcher.queue.fail(new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource"));
+    this.closeWatcher(watcher);
+  }
+
   private cancelEventExpiration(key: string): void {
-    const expiration = this.eventExpirations.get(key);
-    if (expiration?.timer !== undefined) clearTimeout(expiration.timer);
-    this.eventExpirations.delete(key);
+    if (this.eventExpirations.delete(key)) this.armEventExpiration();
   }
 
   private scheduleEventExpiration(
@@ -449,36 +649,300 @@ export class MemoryObjectStore implements ObjectStore {
   ): void {
     if (!isExpiringEvent(resource) || this.eventTtlSeconds === 0) return;
     const key = objectKey(resource, namespace, name);
-    this.cancelEventExpiration(key);
-    const expiration = { deadline: Date.now() + this.eventTtlSeconds * 1000, timer: undefined as NodeJS.Timeout | undefined };
-    this.eventExpirations.set(key, expiration);
-    const check = (): void => {
-      if (this.eventExpirations.get(key) !== expiration) return;
-      const remaining = expiration.deadline - Date.now();
-      if (remaining > 0) {
-        expiration.timer = setTimeout(check, Math.min(remaining, 2_147_483_647));
-        expiration.timer.unref();
-        return;
-      }
-      this.eventExpirations.delete(key);
-      const current = this.objects.get(key);
-      if (current?.metadata.resourceVersion !== object.metadata.resourceVersion) return;
-      void this.delete(resource, namespace, name, object.metadata.resourceVersion).catch((error: unknown) => {
-        console.error("Event expiration failed", error);
-      });
-    };
-    check();
+    this.eventExpirations.set({ key, deadline: Date.now() + this.eventTtlSeconds * 1000, resource, namespace, name,
+      resourceVersion: object.metadata.resourceVersion });
+    this.armEventExpiration();
   }
 
-  private adjustObjectCount(resource: ResourceDefinition, delta: number): void {
-    const key = resourceKey(resource);
-    this.objectCounts.set(key, Math.max(0, (this.objectCounts.get(key) ?? 0) + delta));
+  private clearEventExpirationTimer(): void {
+    if (this.eventExpirationTimer !== undefined) clearTimeout(this.eventExpirationTimer);
+    this.eventExpirationTimer = undefined;
+    this.eventExpirationDeadline = undefined;
+    this.eventExpirationTimerVersion++;
+  }
+
+  private armEventExpiration(): void {
+    const next = this.eventExpirations.peek();
+    if (next === undefined) {
+      if (this.eventExpirationTimer !== undefined) this.clearEventExpirationTimer();
+      return;
+    }
+    if (this.eventExpirationTimer !== undefined && this.eventExpirationDeadline === next.deadline) return;
+    this.clearEventExpirationTimer();
+    const version = this.eventExpirationTimerVersion;
+    this.eventExpirationDeadline = next.deadline;
+    this.eventExpirationTimer = setTimeout(() => {
+      if (version !== this.eventExpirationTimerVersion) return;
+      this.eventExpirationTimer = undefined;
+      this.eventExpirationDeadline = undefined;
+      this.eventExpirationTimerVersion++;
+      this.expireEvents();
+    }, Math.min(Math.max(0, next.deadline - Date.now()), 2_147_483_647));
+    this.eventExpirationTimer.unref();
+  }
+
+  private expireEvents(): void {
+    const now = Date.now();
+    for (let count = 0; count < 256; count++) {
+      const expiration = this.eventExpirations.peek();
+      if (expiration === undefined || expiration.deadline > now) break;
+      this.eventExpirations.delete(expiration.key);
+      const current = this.collection(expiration.resource)?.objects.get(expiration.key);
+      if (current === undefined || current.metadata.resourceVersion !== expiration.resourceVersion) continue;
+      void this.delete(expiration.resource, expiration.namespace, expiration.name, expiration.resourceVersion).catch((error: unknown) => {
+        console.error("Event expiration failed", error);
+      });
+    }
+    this.armEventExpiration();
+  }
+
+  private collection(resource: ResourceDefinition): MemoryCollection | undefined {
+    return this.collections.get(resourceKey(resource));
+  }
+
+  private metadataList(resource: ResourceDefinition, namespace: string | undefined, fields: readonly string[]): StoreList {
+    const collection = this.collection(resource);
+    const items: KubernetesObject[] = [];
+    if (collection !== undefined) {
+      for (const key of this.orderedKeys(collection, namespace)) {
+        const object = collection.objects.get(key);
+        if (object !== undefined) items.push(projectObjectMetadata(object, fields));
+      }
+    }
+    return { revision: this.revision.toString(), items };
+  }
+
+  private podNodeList(resource: ResourceDefinition, namespace: string | undefined, nodeName: string, fields?: readonly string[]): StoreList {
+    const items = this.podNodeObjects(this.collection(resource), namespace, nodeName)
+      .map((object) => fields === undefined ? cloneStoredObject(object) : projectObjectMetadata(object, fields));
+    return { revision: this.revision.toString(), items };
+  }
+
+  private podNodeObjects(collection: MemoryCollection | undefined, namespace: string | undefined, nodeName: string): KubernetesObject[] {
+    const items: KubernetesObject[] = [];
+    if (collection !== undefined) {
+      if (collection.podNodeKeys === undefined) {
+        collection.podNodeKeys = new Map();
+        for (const [key, object] of collection.objects) updatePodNodeIndex(collection.podNodeKeys, key, undefined, object);
+      }
+      for (const key of collection.podNodeKeys.get(nodeName) ?? []) {
+        const object = collection.objects.get(key);
+        if (object !== undefined && sameScope(object, namespace)) items.push(object);
+      }
+      items.sort(compareListObjects);
+    }
+    return items;
+  }
+
+  private setObject(resource: ResourceDefinition, key: string, object: KubernetesObject): void {
+    const collectionKey = resourceKey(resource);
+    let collection = this.collections.get(collectionKey);
+    if (collection === undefined) {
+      collection = { objects: new Map() };
+      this.collections.set(collectionKey, collection);
+    }
+    const previous = collection.objects.get(key);
+    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, previous, object);
+    const orderChanged = previous === undefined ||
+      (previous.metadata.namespace ?? "") !== (object.metadata.namespace ?? "") ||
+      previous.metadata.namespace !== object.metadata.namespace ||
+      (previous.metadata.name ?? "") !== (object.metadata.name ?? "");
+    const updateIndexes = orderChanged && this.prepareIndexWrite(collection);
+    if (updateIndexes && previous !== undefined) {
+      this.removeOrderedKey(collection, collection.orderedKeys, key, previous);
+      const namespace = previous.metadata.namespace;
+      if (namespace !== undefined) {
+        const keys = collection.namespaceKeys?.get(namespace);
+        this.removeOrderedKey(collection, keys, key, previous);
+        if (keys?.length === 0) collection.namespaceKeys?.delete(namespace);
+      }
+    }
+    collection.objects.set(key, object);
+    if (updateIndexes) {
+      this.insertOrderedKey(collection, collection.orderedKeys, key, object);
+      const namespace = object.metadata.namespace;
+      if (namespace !== undefined && collection.namespaceKeys !== undefined) {
+        let keys = collection.namespaceKeys.get(namespace);
+        if (keys === undefined) {
+          keys = [];
+          collection.namespaceKeys.set(namespace, keys);
+        }
+        this.insertOrderedKey(collection, keys, key, object);
+      }
+    }
+  }
+
+  private deleteObject(resource: ResourceDefinition, key: string): void {
+    const collectionKey = resourceKey(resource);
+    const collection = this.collections.get(collectionKey);
+    const previous = collection?.objects.get(key);
+    if (collection === undefined || previous === undefined) return;
+    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, previous, undefined);
+    const updateIndexes = this.prepareIndexWrite(collection);
+    if (updateIndexes) this.removeOrderedKey(collection, collection.orderedKeys, key, previous);
+    const namespace = previous.metadata.namespace;
+    if (updateIndexes && namespace !== undefined) {
+      const keys = collection.namespaceKeys?.get(namespace);
+      this.removeOrderedKey(collection, keys, key, previous);
+      if (keys?.length === 0) collection.namespaceKeys?.delete(namespace);
+    }
+    collection.objects.delete(key);
+    if (collection.objects.size === 0) this.collections.delete(collectionKey);
+  }
+
+  private orderedKeys(collection: MemoryCollection, namespace?: string): string[] {
+    collection.indexWrites = 0;
+    if (namespace !== undefined) {
+      if (collection.namespaceKeys === undefined) {
+        // Build all scopes together so listing many namespaces scans the collection once.
+        const groups = new Map<string, Array<{ key: string; order: string }>>();
+        for (const [key, object] of collection.objects) {
+          const scope = object.metadata.namespace;
+          if (scope === undefined) continue;
+          const entries = groups.get(scope) ?? [];
+          entries.push({ key, order: encodedListKey(scope, object.metadata.name ?? "") });
+          groups.set(scope, entries);
+        }
+        collection.namespaceKeys = new Map();
+        for (const [scope, entries] of groups) {
+          entries.sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
+          collection.namespaceKeys.set(scope, entries.map((entry) => entry.key));
+        }
+      }
+      return collection.namespaceKeys.get(namespace) ?? [];
+    }
+    if (collection.orderedKeys !== undefined) return collection.orderedKeys;
+    const keys = [...collection.objects].map(([key, object]) => ({
+      key, order: encodedListKey(object.metadata.namespace ?? "", object.metadata.name ?? ""),
+    })).sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0)
+      .map((entry) => entry.key);
+    collection.orderedKeys = keys;
+    return keys;
+  }
+
+  private prepareIndexWrite(collection: MemoryCollection): boolean {
+    if (collection.orderedKeys === undefined && collection.namespaceKeys === undefined) return false;
+    collection.indexWrites = (collection.indexWrites ?? 0) + 1;
+    if (collection.indexWrites <= orderedIndexWriteLimit) return true;
+    delete collection.orderedKeys;
+    delete collection.namespaceKeys;
+    collection.indexWrites = 0;
+    return false;
+  }
+
+  private insertOrderedKey(
+    collection: MemoryCollection, keys: string[] | undefined, key: string, object: KubernetesObject,
+  ): void {
+    if (keys === undefined) return;
+    keys.splice(orderedListKeyIndex(keys, collection.objects, object), 0, key);
+  }
+
+  private removeOrderedKey(collection: MemoryCollection, keys: string[] | undefined, key: string, object: KubernetesObject): void {
+    if (keys === undefined) return;
+    const position = orderedListKeyIndex(keys, collection.objects, object);
+    const index = keys[position] === key ? position : keys.indexOf(key);
+    if (index >= 0) keys.splice(index, 1);
+  }
+
+  private objectsAtRevision(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint,
+  ): Map<string, KubernetesObject> {
+    const objects = new Map<string, KubernetesObject>();
+    for (const [key, object] of this.collection(resource)?.objects ?? []) {
+      if (sameScope(object, namespace)) objects.set(key, object);
+    }
+    for (const [key, object] of this.changesAfter(resource, namespace, requested)) {
+      if (object === undefined) objects.delete(key);
+      else objects.set(key, object);
+    }
+    return objects;
+  }
+
+  private changesAfter(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint,
+  ): Map<string, KubernetesObject | undefined> {
+    const changes = new Map<string, KubernetesObject | undefined>();
+    const collectionKey = resourceKey(resource);
+    const first = this.history.firstAfter(requested);
+    // Rewinding in reverse leaves each key at its version at the requested revision.
+    for (let index = this.history.length - 1; index >= first; index--) {
+      const change = this.history.at(index);
+      if (change === undefined) continue;
+      if (this.historyResources.get(change) !== collectionKey || !sameScope(change.object, namespace)) continue;
+      const name = change.object.metadata.name;
+      if (name === undefined) continue;
+      const key = objectKey(resource, resource.namespaced ? change.object.metadata.namespace : undefined, name);
+      if (change.type === "ADDED") changes.set(key, undefined);
+      else if (change.previous !== undefined) changes.set(key, change.previous);
+    }
+    return changes;
+  }
+
+  private pageStart(collection: MemoryCollection, keys: string[], after: StoreListPageOptions["after"]): number {
+    if (after === undefined) return 0;
+    let start = 0, end = keys.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      const object = collection.objects.get(keys[middle] ?? "");
+      if (object !== undefined && compareListKeys(
+        object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name,
+      ) <= 0) start = middle + 1;
+      else end = middle;
+    }
+    return start;
+  }
+
+  private historicalPage(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint, options: StoreListPageOptions,
+  ): StoreListPage {
+    const collection = this.collection(resource);
+    const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace);
+    let index = collection === undefined ? 0 : this.pageStart(collection, keys, options.after);
+    // Merge the changed keys into the current index instead of sorting the whole collection.
+    const changes = this.changesAfter(resource, namespace, requested);
+    const previous: KubernetesObject[] = [];
+    const afterCursor = (object: KubernetesObject): boolean => options.after === undefined || compareListKeys(
+      object.metadata.namespace ?? "", object.metadata.name ?? "", options.after.namespace, options.after.name,
+    ) > 0;
+    let totalCount = keys.length - index;
+    for (const [key, object] of changes) {
+      const current = collection?.objects.get(key);
+      if (current !== undefined && sameScope(current, namespace) && afterCursor(current)) totalCount--;
+      if (object !== undefined && sameScope(object, namespace) && afterCursor(object)) {
+        totalCount++;
+        previous.push(object);
+      }
+    }
+    previous.sort(compareListObjects);
+    const items: KubernetesObject[] = [];
+    let previousIndex = 0;
+    while (items.length < options.limit) {
+      while (index < keys.length && changes.has(keys[index] ?? "")) index++;
+      const current = index < keys.length ? collection?.objects.get(keys[index] ?? "") : undefined;
+      const old = previous[previousIndex];
+      if (current === undefined && old === undefined) break;
+      if (old !== undefined && (current === undefined || compareListObjects(old, current) < 0)) {
+        items.push(cloneStoredObject(old));
+        previousIndex++;
+      } else if (current !== undefined) {
+        items.push(cloneStoredObject(current));
+        index++;
+      }
+    }
+    return { revision: requested.toString(), items, more: totalCount > options.limit, totalCount };
   }
 
   private closeWatcher(watcher: StoreWatcher): void {
-    this.watchers.delete(watcher);
+    if (!this.watchers.delete(watcher)) return;
+    this.completionWatchers.delete(watcher);
+    const watchers = watcher.podNodeName === undefined ? this.watchersByResource : this.podWatchersByNode;
+    const key = watcher.podNodeName ?? watcher.resourceKey;
+    const matchingWatchers = watchers.get(key);
+    matchingWatchers?.delete(watcher);
+    if (matchingWatchers?.size === 0) watchers.delete(key);
     watcher.queue.close();
-    if (this.bookmarkTimer !== undefined && ![...this.watchers].some((active) => active.allowBookmarks)) {
+    if (watcher.allowBookmarks) this.bookmarkWatchers--;
+    if (this.bookmarkTimer !== undefined && this.bookmarkWatchers === 0) {
       clearInterval(this.bookmarkTimer);
       this.bookmarkTimer = undefined;
     }

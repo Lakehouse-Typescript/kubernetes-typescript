@@ -16,11 +16,11 @@ export function parseImageReference(input: string): ImageReference {
   if (input === "" || /^[a-f0-9]{64}$/.test(input) || /[\s?#]/.test(input)) return invalid();
   const segments = input.split("@");
   if (segments.length > 2) return invalid();
-  const named = segments[0] ?? "";
+  const named = segments[0]!;
   const digest = segments[1];
   if (digest !== undefined) {
     const match = /^(sha256|sha384|sha512):([a-f0-9]+)$/.exec(digest);
-    if (match === null || match[2]?.length !== digestLengths[match[1] ?? ""]) return invalid();
+    if (match === null || match[2]!.length !== digestLengths[match[1]!]) return invalid();
   }
   const colon = named.lastIndexOf(":");
   const hasTag = colon > named.lastIndexOf("/");
@@ -28,7 +28,7 @@ export function parseImageReference(input: string): ImageReference {
   const repository = hasTag ? named.slice(0, colon) : named;
   if (tag !== undefined && !tagPattern.test(tag)) return invalid();
   const components = repository.split("/");
-  const first = components[0] ?? "";
+  const first = components[0]!;
   const hasRegistry = components.length > 1 &&
     (first === "localhost" || /[.:]/.test(first) || first !== first.toLowerCase() || first.startsWith("["));
   let registry = hasRegistry ? first : "docker.io";

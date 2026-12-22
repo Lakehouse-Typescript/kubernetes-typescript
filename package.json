@@ -12,6 +12,20 @@
   "engines": {
     "node": ">=22.13.0"
   },
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "import": "./dist/storage/index.js"
+    }
+  },
   "bin": {
     "kubernetes-typescript": "bin/kubernetes-typescript.js",
     "kubernetes-typescript-node": "bin/kubernetes-typescript-node.js",
@@ -33,11 +47,11 @@
   "scripts": {
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "start": "node dist/main.js",
+    "start": "node dist/cli.js",
     "start:node": "node dist/node/main.js",
     "start:proxy": "node dist/node/service-proxy-main.js",
     "backup": "node dist/backup-main.js",
-    "dev": "tsx watch src/main.ts",
+    "dev": "tsx watch src/cli.ts",
     "dev:node": "tsx watch src/node/main.ts",
     "dev:proxy": "tsx watch src/node/service-proxy-main.ts",
     "test": "tsx --test tests/*.test.ts",
@@ -45,38 +59,41 @@
     "test:conformance": "tsx --test tests/cluster-conformance.test.ts",
     "test:live": "tsx --test tests/live-cluster-conformance.test.ts",
     "test:cri": "tsx --test tests/real-cri-conformance.test.ts",
+    "test:public-api": "npm run build && node --test tests/public-api.test.mjs",
     "test:cri:isolated": "bash scripts/real-cri-smoke.sh",
     "test:cluster:isolated": "KUBERNETES_SMOKE_CLUSTER=true bash scripts/real-cri-smoke.sh",
     "test:cluster:multinode": "KUBERNETES_SMOKE_CLUSTER=true KUBERNETES_SMOKE_MULTINODE=true bash scripts/real-cri-smoke.sh",
     "conformance:report": "python3 scripts/conformance-report.py",
-    "lint": "eslint .",
+    "lint": "eslint . && npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "generate:cri-types": "proto-loader-gen-types --keepCase --longs=String --enums=String --defaults --arrays --objects --oneofs --grpcLib=@grpc/grpc-js --importFileExtension=.js --outDir=src/runtime/generated upstream/v1.37/cri-api/runtime/v1/api.proto",
+    "generate:resource-catalog": "node --import tsx scripts/generate-resource-catalog.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
-    "@eslint/js": ">=10.0.1",
-    "@types/node": ">=24.0.0",
-    "@types/ws": ">=8.18.2",
-    "c8": ">=12.0.0",
-    "eslint": ">=10.17.0",
-    "globals": ">=17.15.0",
-    "tsx": ">=4.20.0",
-    "typescript": ">=5.9.0",
-    "typescript-eslint": ">=8.76.0"
+    "@babel/parser": "^7.29.21",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.2",
+    "c8": "^12.0.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.76.0"
   },
   "dependencies": {
-    "@grpc/grpc-js": ">=1.14.7",
-    "@grpc/proto-loader": ">=0.8.1",
-    "@marcbachmann/cel-js": ">=8.0.0",
-    "@peculiar/x509": ">=3.1.0",
-    "cross-spawn": ">=8.0.0",
-    "parse5-sax-parser": ">=8.0.1",
-    "protobufjs": ">=7.6.6",
-    "re2-wasm": ">=1.0.2",
-    "reflect-metadata": ">=0.2.2",
-    "spdy-transport": ">=3.0.0",
-    "undici": ">=7.30.5",
-    "ws": ">=8.23.2",
-    "yaml": ">=2.9.1"
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
+    "@marcbachmann/cel-js": "^8.0.0",
+    "@peculiar/x509": "^3.1.0",
+    "cross-spawn": "^8.0.0",
+    "parse5-sax-parser": "^8.0.1",
+    "protobufjs": "^7.6.6",
+    "re2-wasm": "^1.0.2",
+    "reflect-metadata": "^0.2.2",
+    "spdy-transport": "^3.0.0",
+    "ws": "^8.23.2",
+    "yaml": "^2.9.1"
   }
 }

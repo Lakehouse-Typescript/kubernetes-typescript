@@ -3,11 +3,14 @@ import { ApiError } from "../api/errors.js";
 import { foregroundDeletionFinalizer, orphanDependentsFinalizer } from "../api/finalizers.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
-import type { ObjectStore, StoreChange } from "../storage/object-store.js";
+import type { ObjectStore, StoreChange, StoreListProjection } from "../storage/object-store.js";
 import { storageResourceKey as storageKey, storageKeyGroup, storageKeyVersion } from "../storage/resource-key.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
 
 const resyncIntervalMs = 30_000;
+const ownershipFields = ["name", "namespace", "uid", "deletionTimestamp", "ownerReferences", "finalizers"] as const;
+const ownershipProjection: StoreListProjection = { metadataFields: [...ownershipFields, "resourceVersion"] };
+const ownerStateProjection: StoreListProjection = { metadataFields: ["uid", "deletionTimestamp", "finalizers"] };
 
 type DeletionPropagationPolicy = "Background" | "Foreground" | "Orphan";
 
@@ -21,7 +24,7 @@ interface ResourceWatcher {
 }
 
 type OwnerResolution =
-  | { state: "solid" | "waiting"; owner: StoredObject }
+  | { state: "solid" | "waiting" }
   | { state: "dangling" }
   | { state: "unknown" };
 
@@ -262,7 +265,9 @@ export class GarbageCollectorController {
           const watcher: GraphWatcher = { controller: new AbortController(), resource, synced: false };
           watchers.set(key, watcher);
           const active = (): boolean => watchers.get(key) === watcher && !watcher.controller.signal.aborted;
-          const task = runWatchLoop(this.store, { resource, includeInitialState: true }, watcher.controller.signal, {
+          const task = runWatchLoop(this.store, {
+            resource, includeInitialState: true, metadataFields: ownershipFields, metadataChangesOnly: true,
+          }, watcher.controller.signal, {
             onInitial: (changes) => {
               if (!active()) return;
               this.graph.replace(resource, changes);
@@ -312,12 +317,18 @@ export class GarbageCollectorController {
   private enqueueAll(): void {
     const keys: string[] = [];
     for (const entry of this.graph.values()) {
-      if (references(entry.object).length > 0 || isForegroundDeleting(entry.object) ||
-        entry.object.metadata.deletionTimestamp !== undefined && finalizers(entry.object).includes(orphanDependentsFinalizer)) {
-        keys.push(entryKey(entry.resource, entry.object));
-      }
+      if (this.needsReconciliation(entry)) keys.push(entryKey(entry.resource, entry.object));
     }
     this.enqueue(keys);
+  }
+
+  private needsReconciliation(snapshot: StoredObject): boolean {
+    const deleting = snapshot.object.metadata.deletionTimestamp !== undefined;
+    if (deleting && (finalizers(snapshot.object).includes(orphanDependentsFinalizer) || isForegroundDeleting(snapshot.object))) return true;
+    return references(snapshot.object).some((reference) => {
+      const owner = this.graph.owner(reference, snapshot, this.registry);
+      return owner === undefined || isForegroundDeleting(owner.object);
+    });
   }
 
   private enqueue(keys: Iterable<string>): void {
@@ -365,13 +376,7 @@ export class GarbageCollectorController {
   }
 
   private async reconcile(snapshot: StoredObject): Promise<void> {
-    const ownerReferences = references(snapshot.object);
-    const deleting = snapshot.object.metadata.deletionTimestamp !== undefined;
-    const special = deleting && (finalizers(snapshot.object).includes(orphanDependentsFinalizer) || isForegroundDeleting(snapshot.object));
-    if (!special && (ownerReferences.length === 0 || ownerReferences.every((reference) => {
-      const owner = this.graph.owner(reference, snapshot, this.registry);
-      return owner !== undefined && !isForegroundDeleting(owner.object);
-    }))) return;
+    if (!this.needsReconciliation(snapshot)) return;
 
     const entry = await this.current(snapshot);
     if (entry === undefined || !this.graphIsCurrent()) return;
@@ -382,7 +387,7 @@ export class GarbageCollectorController {
         }
       }
       for (const child of this.graph.children(entry)) {
-        const current = await this.current(child);
+        const current = await this.current(child, ownershipProjection);
         if (current !== undefined && references(current.object).some((reference) => hasReferenceTo(reference, current, entry, this.registry))) {
           throw new Error("orphaned owner reference is still present");
         }
@@ -412,14 +417,14 @@ export class GarbageCollectorController {
         }
       }
       for (const child of this.graph.children(entry)) {
-        const current = await this.current(child);
+        const current = await this.current(child, ownershipProjection);
         if (current !== undefined && references(current.object).some((reference) =>
           reference.blockOwnerDeletion === true && hasReferenceTo(reference, current, entry, this.registry))) return;
       }
       await this.removeFinalizer(entry, foregroundDeletionFinalizer);
     }
 
-    const current = await this.current(entry);
+    const current = isForegroundDeleting(entry.object) ? await this.current(entry) : entry;
     if (current === undefined || !this.graphIsCurrent()) return;
     const refs = references(current.object);
     if (refs.length === 0) return;
@@ -464,10 +469,9 @@ export class GarbageCollectorController {
     if (resource === undefined || resource.namespaced && !dependent.resource.namespaced) return { state: "unknown" };
     const namespace = resource.namespaced ? dependent.object.metadata.namespace : undefined;
     if (resource.namespaced && (typeof namespace !== "string" || namespace === "")) return { state: "unknown" };
-    const object = await this.store.get(resource, namespace, reference.name);
+    const object = await this.store.get(resource, namespace, reference.name, { projection: ownerStateProjection });
     if (object === undefined || object.metadata.uid !== reference.uid) return { state: "dangling" };
-    const owner = { resource, object };
-    return { state: isForegroundDeleting(object) ? "waiting" : "solid", owner };
+    return { state: isForegroundDeleting(object) ? "waiting" : "solid" };
   }
 
   private hasOwnerPath(start: StoredObject, target: StoredObject): boolean {
@@ -492,11 +496,11 @@ export class GarbageCollectorController {
     return "Background";
   }
 
-  private async current(entry: StoredObject): Promise<StoredObject | undefined> {
+  private async current(entry: StoredObject, projection?: StoreListProjection): Promise<StoredObject | undefined> {
     const name = entry.object.metadata.name;
     if (typeof name !== "string") return undefined;
     const namespace = entry.resource.namespaced ? entry.object.metadata.namespace : undefined;
-    const object = await this.store.get(entry.resource, namespace, name);
+    const object = await this.store.get(entry.resource, namespace, name, projection === undefined ? undefined : { projection });
     if (object === undefined || object.metadata.uid !== entry.object.metadata.uid) return undefined;
     return { resource: entry.resource, object };
   }

@@ -13,6 +13,13 @@ The OpenAPI v3 group/version documents in `openapi-v3/` are sourced from:
 
 https://github.com/kubernetes/kubernetes/tree/release-1.37/api/openapi-spec/v3
 
+The resource catalog and versioned schema indexes are generated from the bundled
+OpenAPI documents. The indexes provide compact startup lookups and allow individual
+v2 and v3 schemas to be loaded on demand. The v3 index contains a directory and
+an offset file covering the bundled group documents.
+Regenerate them with `npm run generate:resource-catalog` or check them with
+`node --import tsx scripts/generate-resource-catalog.mjs --check`.
+
 OpenAPI v2 protobuf responses use the gnostic-models v0.7.0 contract in
 `../gnostic/openapi-v2.proto`:
 
@@ -38,6 +45,14 @@ The Kubernetes Protobuf catalog combines the generated protocol definitions and
 JSON field tags from the v0.37.0 Go modules for `api`, `apimachinery`,
 `apiextensions-apiserver`, `kube-aggregator`, and `metrics`. The catalog includes
 the resource kinds from the versioned OpenAPI definitions.
+
+The JSON timestamp catalog is derived from the Protobuf message graph and JSON
+field names. It retains reachable plans using numeric references. The Protobuf
+generator updates it alongside the wire catalog. Run
+`node scripts/generate-kubernetes-json-times.mjs --check` to verify it.
+The capability index provides supported kinds and streamable lists through a
+compact lookup. Verify it with
+`node scripts/generate-kubernetes-protobuf-index.mjs --check`.
 
 The table column catalog follows the Kubernetes v1.37 server printers and
 uses descriptions from the vendored OpenAPI document. Regenerate it with

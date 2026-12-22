@@ -1,4 +1,10 @@
 import type { ObjectStore, StoreChange, WatchOptions } from "./object-store.js";
+import { withAbortSignal } from "./abortable.js";
+
+export function openWatch(store: ObjectStore, options: WatchOptions, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return withAbortSignal(store.watch({ ...options, signal }), signal, (subscription) => subscription.close());
+}
 
 export interface WatchLoopCallbacks {
   onChange(change: StoreChange): Promise<void> | void;
@@ -18,7 +24,7 @@ export async function runWatchLoop(
   while (!signal.aborted) {
     let subscription: Awaited<ReturnType<ObjectStore["watch"]>> | undefined;
     try {
-      subscription = await store.watch(options);
+      subscription = await openWatch(store, options, signal);
       if (signal.aborted) {
         subscription.close();
         return;
@@ -26,20 +32,22 @@ export async function runWatchLoop(
       const closeOnAbort = (): void => subscription?.close();
       signal.addEventListener("abort", closeOnAbort, { once: true });
       try {
-        if (connected) await callbacks.onReconnect?.();
+        if (connected && callbacks.onReconnect !== undefined) await withAbortSignal(Promise.resolve(callbacks.onReconnect()), signal);
         connected = true;
         if (callbacks.onInitial !== undefined) {
-          await callbacks.onInitial(subscription.initial);
+          await withAbortSignal(Promise.resolve(callbacks.onInitial(subscription.initial)), signal);
         } else {
           for (const change of subscription.initial) {
             if (signal.aborted) return;
-            await callbacks.onChange(change);
+            await withAbortSignal(Promise.resolve(callbacks.onChange(change)), signal);
           }
         }
+        // The watch may stay open for hours. Release the snapshot once delivered.
+        subscription.initial = [];
         for await (const change of subscription.events) {
           if (signal.aborted) return;
           if (change.type === "BOOKMARK") continue;
-          await callbacks.onChange(change);
+          await withAbortSignal(Promise.resolve(callbacks.onChange(change)), signal);
           retryDelayMs = 250;
         }
       } finally {
@@ -49,7 +57,7 @@ export async function runWatchLoop(
     } catch (error) {
       if (signal.aborted) return;
       try {
-        await callbacks.onError(error);
+        await withAbortSignal(Promise.resolve(callbacks.onError(error)), signal);
       } catch (reportingError) {
         console.error("watch loop error handler failed", reportingError);
       }

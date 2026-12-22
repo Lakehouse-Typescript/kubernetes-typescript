@@ -36,11 +36,11 @@ async function aggregatedAuthorizationAttributes(
   let subresource: string | undefined;
   if (tail[0] === "namespaces" && tail.length >= 3) {
     namespace = tail[1];
-    resource = tail[2] ?? "";
+    resource = tail[2]!;
     name = tail[3];
     subresource = tail.slice(4).join("/") || undefined;
   } else {
-    resource = tail[0] ?? "";
+    resource = tail[0]!;
     name = tail[1];
     subresource = tail.slice(2).join("/") || undefined;
   }
@@ -102,13 +102,12 @@ export async function requestAuthorizationAttributes(
     }
     throw error;
   }
-  const resource = route.resource;
-  if (resource === undefined) throw new ApiError("NotFound", "resource not found");
+  const resource = route.resource!;
   let verb: string;
   if (route.legacyProxy === true) {
     return { verb: "proxy", group: resource.group, resource: resource.plural,
       ...(route.namespace === undefined ? {} : { namespace: route.namespace }),
-      ...(route.name === undefined ? {} : { name: route.name }) };
+      name: route.name! };
   }
   if (resource.plural === "pods" &&
       (route.subresource === "exec" || route.subresource === "attach" || route.subresource === "portforward")) {

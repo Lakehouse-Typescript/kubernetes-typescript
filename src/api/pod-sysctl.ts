@@ -14,7 +14,7 @@ export function normalizeSysctlName(name: string): string {
 }
 
 export function sysctlNamespace(name: string): "IPC" | "Net" | "UTS" | "User" | undefined {
-  const normalized = normalizeSysctlName(name).split("*", 1)[0] ?? "";
+  const normalized = normalizeSysctlName(name).split("*", 1)[0]!;
   if (ipcSysctls.has(normalized) || normalized.startsWith("fs.mqueue.")) return "IPC";
   if (normalized.startsWith("net.")) return "Net";
   if (normalized.startsWith("user.")) return "User";
@@ -38,7 +38,7 @@ export function podSysctlCauses(
   if (!Array.isArray(security.sysctls)) return [];
   const previousSecurity = isRecord(previous?.securityContext) ? previous.securityContext : {};
   const allowHostConflict = Array.isArray(previousSecurity.sysctls) && previousSecurity.sysctls.some((entry) =>
-    isRecord(entry) && typeof entry.name === "string" && hostConflict(entry.name, previous ?? {}) !== undefined);
+    isRecord(entry) && typeof entry.name === "string" && hostConflict(entry.name, previous!) !== undefined);
   const causes: StatusCause[] = [];
   const names = new Set<string>();
   security.sysctls.forEach((entry, index) => {

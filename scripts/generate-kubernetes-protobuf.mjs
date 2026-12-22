@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import protobuf from "protobufjs";
+import { createKubernetesJsonTimeCatalog } from "./kubernetes-json-time-catalog.mjs";
+import { createKubernetesProtobufIndex } from "./kubernetes-protobuf-index.mjs";
 
 const cache = execFileSync("go", ["env", "GOMODCACHE"], { encoding: "utf8" }).trim();
 const modules = ["api", "apimachinery", "apiextensions-apiserver", "kube-aggregator", "metrics"];
@@ -45,4 +47,6 @@ for (const version of ["v1", "v1beta1"]) {
   }
 }
 writeFileSync("upstream/v1.37/kubernetes-protobuf.json", JSON.stringify({ schema: root.toJSON(), types, fields }) + "\n");
+writeFileSync("upstream/v1.37/kubernetes-json-times.json", JSON.stringify(createKubernetesJsonTimeCatalog(root, types, fields)) + "\n");
+writeFileSync("upstream/v1.37/kubernetes-protobuf-index.json", JSON.stringify(createKubernetesProtobufIndex(root, types)) + "\n");
 console.log("Generated Kubernetes Protobuf schemas for " + Object.keys(types).length + " kinds");

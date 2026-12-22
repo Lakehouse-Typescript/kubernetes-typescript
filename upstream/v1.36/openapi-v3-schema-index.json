@@ -1,0 +1,230 @@
+{
+  "api/v1": [
+    0,
+    13584
+  ],
+  "api": [
+    13585,
+    255
+  ],
+  "apis/admissionregistration.k8s.io/v1": [
+    13841,
+    3996
+  ],
+  "apis/admissionregistration.k8s.io/v1alpha1": [
+    17838,
+    2483
+  ],
+  "apis/admissionregistration.k8s.io/v1beta1": [
+    20322,
+    2469
+  ],
+  "apis/admissionregistration.k8s.io": [
+    22792,
+    327
+  ],
+  "apis/apiextensions.k8s.io/v1": [
+    23120,
+    3489
+  ],
+  "apis/apiextensions.k8s.io": [
+    26610,
+    327
+  ],
+  "apis/apiregistration.k8s.io/v1": [
+    26938,
+    1674
+  ],
+  "apis/apiregistration.k8s.io": [
+    28613,
+    327
+  ],
+  "apis/apps/v1": [
+    28941,
+    9007
+  ],
+  "apis/apps": [
+    37949,
+    327
+  ],
+  "apis/authentication.k8s.io/v1": [
+    38277,
+    918
+  ],
+  "apis/authentication.k8s.io": [
+    39196,
+    327
+  ],
+  "apis/authorization.k8s.io/v1": [
+    39524,
+    1695
+  ],
+  "apis/authorization.k8s.io": [
+    41220,
+    327
+  ],
+  "apis/autoscaling/v1": [
+    41548,
+    1526
+  ],
+  "apis/autoscaling/v2": [
+    43075,
+    2888
+  ],
+  "apis/autoscaling": [
+    45964,
+    327
+  ],
+  "apis/batch/v1": [
+    46292,
+    7940
+  ],
+  "apis/batch": [
+    54233,
+    327
+  ],
+  "apis/certificates.k8s.io/v1": [
+    54561,
+    1548
+  ],
+  "apis/certificates.k8s.io/v1beta1": [
+    56110,
+    1742
+  ],
+  "apis/certificates.k8s.io": [
+    57853,
+    327
+  ],
+  "apis/coordination.k8s.io/v1": [
+    58181,
+    1397
+  ],
+  "apis/coordination.k8s.io/v1alpha2": [
+    59579,
+    1443
+  ],
+  "apis/coordination.k8s.io/v1beta1": [
+    61023,
+    1440
+  ],
+  "apis/coordination.k8s.io": [
+    62464,
+    327
+  ],
+  "apis/discovery.k8s.io/v1": [
+    62792,
+    1647
+  ],
+  "apis/discovery.k8s.io": [
+    64440,
+    327
+  ],
+  "apis/events.k8s.io/v1": [
+    64768,
+    1476
+  ],
+  "apis/events.k8s.io": [
+    66245,
+    327
+  ],
+  "apis/flowcontrol.apiserver.k8s.io/v1": [
+    66573,
+    2638
+  ],
+  "apis/flowcontrol.apiserver.k8s.io": [
+    69212,
+    327
+  ],
+  "apis/internal.apiserver.k8s.io/v1alpha1": [
+    69540,
+    1618
+  ],
+  "apis/internal.apiserver.k8s.io": [
+    71159,
+    327
+  ],
+  "apis/networking.k8s.io/v1": [
+    71487,
+    3428
+  ],
+  "apis/networking.k8s.io": [
+    74916,
+    327
+  ],
+  "apis/node.k8s.io/v1": [
+    75244,
+    1474
+  ],
+  "apis/node.k8s.io": [
+    76719,
+    327
+  ],
+  "apis/policy/v1": [
+    77047,
+    1690
+  ],
+  "apis/policy": [
+    78738,
+    327
+  ],
+  "apis/rbac.authorization.k8s.io/v1": [
+    79066,
+    1886
+  ],
+  "apis/rbac.authorization.k8s.io": [
+    80953,
+    327
+  ],
+  "apis/resource.k8s.io/v1": [
+    81281,
+    3929
+  ],
+  "apis/resource.k8s.io/v1alpha3": [
+    85211,
+    1967
+  ],
+  "apis/resource.k8s.io/v1beta1": [
+    87179,
+    4137
+  ],
+  "apis/resource.k8s.io/v1beta2": [
+    91317,
+    4459
+  ],
+  "apis/resource.k8s.io": [
+    95777,
+    327
+  ],
+  "apis/scheduling.k8s.io/v1": [
+    96105,
+    1297
+  ],
+  "apis/scheduling.k8s.io": [
+    97403,
+    327
+  ],
+  "apis/storage.k8s.io/v1": [
+    97731,
+    4340
+  ],
+  "apis/storage.k8s.io": [
+    102072,
+    327
+  ],
+  "apis/storagemigration.k8s.io/v1beta1": [
+    102400,
+    1624
+  ],
+  "apis/storagemigration.k8s.io": [
+    104025,
+    327
+  ],
+  "apis": [
+    104353,
+    391
+  ],
+  "version": [
+    104745,
+    167
+  ]
+}

@@ -2,11 +2,18 @@ import { ApiError } from "../api/errors.js";
 import { records } from "../api/json.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
-import type { ObjectStore } from "../storage/object-store.js";
+import type { ObjectStore, StoreListProjection } from "../storage/object-store.js";
 import { waitForAbort } from "../storage/watch-loop.js";
 
 type Reason = "terminated" | "out-of-service" | "orphaned" | "unscheduled";
 type DeletePod = (resource: ResourceDefinition, pod: KubernetesObject) => Promise<void>;
+
+const podSelection: StoreListProjection = {
+  metadataFields: ["name", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp", "deletionTimestamp"],
+  specFields: ["nodeName"], statusFields: ["phase", "reason"],
+};
+const nodeSelection: StoreListProjection = { metadataFields: ["name"], specFields: ["taints"], statusFields: ["conditions"] };
+const existenceProjection: StoreListProjection = { metadataFields: [] };
 
 export interface PodGarbageCollectorOptions {
   terminatedPodThreshold?: number;
@@ -32,11 +39,54 @@ function creationTime(pod: KubernetesObject): number {
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function deletionOrder(left: KubernetesObject, right: KubernetesObject): number {
-  if (evicted(left) !== evicted(right)) return evicted(left) ? -1 : 1;
-  const a = creationTime(left), b = creationTime(right);
-  if (a !== b) return a < b ? -1 : 1;
-  return (left.metadata.name ?? "").localeCompare(right.metadata.name ?? "");
+interface RankedPod {
+  pod: KubernetesObject;
+  evicted: boolean;
+  created: number;
+  position: number;
+}
+
+function rankPod(pod: KubernetesObject, position: number): RankedPod {
+  return { pod, evicted: evicted(pod), created: creationTime(pod), position };
+}
+
+function rankedDeletionOrder(left: RankedPod, right: RankedPod): number {
+  if (left.evicted !== right.evicted) return left.evicted ? -1 : 1;
+  if (left.created !== right.created) return left.created < right.created ? -1 : 1;
+  return (left.pod.metadata.name ?? "").localeCompare(right.pod.metadata.name ?? "") || left.position - right.position;
+}
+
+function oldestTerminated(pods: KubernetesObject[], count: number): KubernetesObject[] {
+  if (count > 256 || count * 4 > pods.length) {
+    return pods.map(rankPod).sort(rankedDeletionOrder).slice(0, count).map((entry) => entry.pod);
+  }
+  const heap: RankedPod[] = [];
+  const swap = (left: number, right: number): void => { [heap[left], heap[right]] = [heap[right]!, heap[left]!]; };
+  for (let position = 0; position < pods.length; position++) {
+    const pod = pods[position]!;
+    const candidate = rankPod(pod, position);
+    if (heap.length < count) {
+      heap.push(candidate);
+      let index = heap.length - 1;
+      while (index > 0) {
+        const parent = Math.floor((index - 1) / 2);
+        if (rankedDeletionOrder(heap[index]!, heap[parent]!) <= 0) break;
+        swap(index, parent);
+        index = parent;
+      }
+    } else if (rankedDeletionOrder(candidate, heap[0]!) < 0) {
+      heap[0] = candidate;
+      let index = 0;
+      while (index * 2 + 1 < heap.length) {
+        let child = index * 2 + 1;
+        if (child + 1 < heap.length && rankedDeletionOrder(heap[child + 1]!, heap[child]!) > 0) child++;
+        if (rankedDeletionOrder(heap[index]!, heap[child]!) >= 0) break;
+        swap(index, child);
+        index = child;
+      }
+    }
+  }
+  return heap.sort(rankedDeletionOrder).map((entry) => entry.pod);
 }
 
 function outOfService(node: KubernetesObject): boolean {
@@ -101,7 +151,9 @@ export class PodGarbageCollector {
     const pods = this.registry.getByPlural("pods");
     const nodes = this.registry.getByPlural("nodes");
     if (pods === undefined || nodes === undefined) throw new Error("Pod GC requires the Pod and Node APIs");
-    const [podList, nodeList] = await Promise.all([this.store.list(pods), this.store.list(nodes)]);
+    const [podList, nodeList] = await Promise.all([
+      this.store.list(pods, undefined, podSelection), this.store.list(nodes, undefined, nodeSelection),
+    ]);
     const byNode = new Map(nodeList.items.flatMap((node) =>
       typeof node.metadata.name === "string" ? [[node.metadata.name, node] as const] : []));
     const now = Date.now();
@@ -115,7 +167,7 @@ export class PodGarbageCollector {
         this.missingSince.set(name, now);
       } else if (now - since >= 40_000) {
         try {
-          if (await this.store.get(nodes, undefined, name) === undefined) confirmedMissing.add(name);
+          if (await this.store.get(nodes, undefined, name, { projection: existenceProjection }) === undefined) confirmedMissing.add(name);
           else this.missingSince.delete(name);
         } catch (error) {
           this.onError(error);
@@ -133,7 +185,7 @@ export class PodGarbageCollector {
     if (this.threshold > 0) {
       const finished = podList.items.filter(terminated);
       const excess = finished.length - this.threshold;
-      if (excess > 0) for (const pod of finished.sort(deletionOrder).slice(0, excess)) select(pod, "terminated");
+      if (excess > 0) for (const pod of oldestTerminated(finished, excess)) select(pod, "terminated");
     }
     for (const pod of podList.items) {
       const node = byNode.get(nodeName(pod));

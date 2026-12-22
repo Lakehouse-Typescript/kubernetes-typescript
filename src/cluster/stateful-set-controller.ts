@@ -408,6 +408,75 @@ function withRevisionControllerReference(revision: KubernetesObject, context: St
   return updated;
 }
 
+type NamespacedObjects = Map<string, Map<string, KubernetesObject[]>>;
+
+function groupObject(groups: NamespacedObjects, namespace: string, key: string, object: KubernetesObject): void {
+  let names = groups.get(namespace);
+  if (names === undefined) { names = new Map(); groups.set(namespace, names); }
+  let objects = names.get(key);
+  if (objects === undefined) { objects = []; names.set(key, objects); }
+  objects.push(object);
+}
+
+function ordinalPrefix(object: KubernetesObject): string | undefined {
+  const name = objectName(object);
+  const separator = name?.lastIndexOf("-") ?? -1;
+  if (name === undefined || separator < 1) return undefined;
+  const ordinal = name.slice(separator + 1);
+  return /^\d+$/.test(ordinal) && Number.isSafeInteger(Number(ordinal)) ? name.slice(0, separator) : undefined;
+}
+
+// Stable Pod and claim names identify their set. Revisions also support orphan adoption.
+class StatefulSetResourceIndex {
+  private readonly pods: NamespacedObjects = new Map();
+  private readonly claims: NamespacedObjects = new Map();
+  private readonly revisions: NamespacedObjects = new Map();
+  private readonly orphanRevisions = new Map<string, KubernetesObject[]>();
+  private readonly revisionOrder = new Map<KubernetesObject, number>();
+
+  constructor(pods: KubernetesObject[], claims: KubernetesObject[], revisions: KubernetesObject[]) {
+    for (const [objects, groups] of [[pods, this.pods], [claims, this.claims]] as const) {
+      for (const object of objects) {
+        const namespace = objectNamespace(object), prefix = ordinalPrefix(object);
+        if (namespace !== undefined && prefix !== undefined) groupObject(groups, namespace, prefix, object);
+      }
+    }
+    for (const [position, revision] of revisions.entries()) {
+      const namespace = objectNamespace(revision);
+      if (namespace === undefined) continue;
+      const owner = controllerReference(revision);
+      if (owner === undefined) {
+        let orphans = this.orphanRevisions.get(namespace);
+        if (orphans === undefined) { orphans = []; this.orphanRevisions.set(namespace, orphans); }
+        orphans.push(revision);
+      } else if (owner.kind === "StatefulSet" && typeof owner.uid === "string") {
+        groupObject(this.revisions, namespace, owner.uid, revision);
+      } else continue;
+      this.revisionOrder.set(revision, position);
+    }
+  }
+
+  forContext(context: StatefulSetContext): { pods: KubernetesObject[]; claims: KubernetesObject[]; revisions: KubernetesObject[] } {
+    const pods = this.pods.get(context.namespace)?.get(context.name) ?? [];
+    const claims: KubernetesObject[] = [];
+    const prefixes = new Set<string>();
+    for (const template of context.claimTemplates) {
+      const name = claimTemplateName(template);
+      if (name === undefined) continue;
+      const prefix = `${name}-${context.name}`;
+      if (prefixes.has(prefix)) continue;
+      prefixes.add(prefix);
+      for (const claim of this.claims.get(context.namespace)?.get(prefix) ?? []) claims.push(claim);
+    }
+    const owned = this.revisions.get(context.namespace)?.get(context.uid) ?? [];
+    const orphans = context.object.metadata.deletionTimestamp !== undefined ? [] : (this.orphanRevisions.get(context.namespace) ?? [])
+      .filter((revision) => context.selectorMatches(stringMap(revision.metadata.labels)));
+    const revisions = owned.length === 0 ? orphans : orphans.length === 0 ? owned :
+      [...owned, ...orphans].sort((left, right) => this.revisionOrder.get(left)! - this.revisionOrder.get(right)!);
+    return { pods, claims, revisions };
+  }
+}
+
 export interface StatefulSetControllerOptions {
   onError?: (error: unknown) => void;
   resyncIntervalMs?: number;
@@ -419,6 +488,7 @@ export class StatefulSetController {
   private readonly resyncIntervalMs: number;
   private readonly deletePodRequest: StatefulSetControllerOptions["deletePod"];
   private readonly reportedUnsupportedRecreateSets = new Set<string>();
+  private resourceWrites = 0;
 
   constructor(
     private readonly store: ObjectStore,
@@ -457,6 +527,21 @@ export class StatefulSetController {
     });
   }
 
+  private createResource(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject> {
+    if (resource.plural !== "statefulsets") this.resourceWrites++;
+    return this.store.create(resource, object);
+  }
+
+  private updateResource(resource: ResourceDefinition, object: KubernetesObject, version?: string): Promise<KubernetesObject> {
+    if (resource.plural !== "statefulsets") this.resourceWrites++;
+    return this.store.update(resource, object, version);
+  }
+
+  private deleteResource(resource: ResourceDefinition, namespace: string | undefined, name: string, version?: string): Promise<KubernetesObject> {
+    if (resource.plural !== "statefulsets") this.resourceWrites++;
+    return this.store.delete(resource, namespace, name, version);
+  }
+
   private async reconcile(signal: AbortSignal, resources: StatefulSetResources, namespace?: string): Promise<void> {
     const [setSnapshot, podSnapshot, claimSnapshot, revisionSnapshot] = await Promise.all([
       this.store.list(resources.statefulSets, namespace),
@@ -465,10 +550,12 @@ export class StatefulSetController {
       this.store.list(resources.revisions, namespace),
     ]);
     const sets = setSnapshot.items.filter((item) => typeof item.metadata.uid === "string");
+    const index = sets.length >= 4 ? new StatefulSetResourceIndex(podSnapshot.items, claimSnapshot.items, revisionSnapshot.items) : undefined;
+    const snapshotWrites = this.resourceWrites;
     for (const listed of sets) {
       if (signal.aborted) return;
       try {
-        await this.reconcileStatefulSet(listed, podSnapshot.items, claimSnapshot.items, revisionSnapshot.items, resources);
+        await this.reconcileStatefulSet(listed, podSnapshot.items, claimSnapshot.items, revisionSnapshot.items, resources, index, snapshotWrites);
       } catch (error) {
         if (isNamespaceTerminating(error)) continue;
         if (error instanceof ApiError && error.reason === "Conflict") throw error;
@@ -483,12 +570,15 @@ export class StatefulSetController {
     allClaims: KubernetesObject[],
     allRevisions: KubernetesObject[],
     resources: StatefulSetResources,
+    index?: StatefulSetResourceIndex,
+    snapshotWrites?: number,
   ): Promise<void> {
     const name = objectName(listed);
     const namespace = objectNamespace(listed);
     if (name === undefined || namespace === undefined) return;
     let current = await this.store.get(resources.statefulSets, namespace, name);
     if (current === undefined || current.metadata.uid !== listed.metadata.uid) return;
+    const writes = snapshotWrites ?? this.resourceWrites;
     let context = contextFor(current, this.registry.maxUnavailableStatefulSet);
     if (current.metadata.deletionTimestamp === undefined && context.strategy === "Recreate" &&
         !this.registry.statefulSetRecreateStrategy) {
@@ -507,9 +597,10 @@ export class StatefulSetController {
       context = contextFor(current, this.registry.maxUnavailableStatefulSet);
     }
 
-    let pods = await this.claimPods(context, allPods, resources.pods);
-    let claims = allClaims.filter((claim) => isClaimForSet(claim, context));
-    let revisions = await this.claimRevisions(context, allRevisions, resources.revisions);
+    const selected = index?.forContext(context);
+    let pods = await this.claimPods(context, selected?.pods ?? allPods, resources.pods);
+    let claims = (selected?.claims ?? allClaims).filter((claim) => isClaimForSet(claim, context));
+    let revisions = await this.claimRevisions(context, selected?.revisions ?? allRevisions, resources.revisions);
     if (current.metadata.deletionTimestamp !== undefined) {
       await this.finalizeStatefulSet(context, pods, claims, resources);
       return;
@@ -524,35 +615,47 @@ export class StatefulSetController {
       if (ordinal !== undefined) podByOrdinal.set(ordinal, pod);
     }
 
+    const claimsByName = new Map<string, KubernetesObject>();
+    for (const claim of claims) {
+      const claimName = objectName(claim);
+      if (claimName !== undefined) claimsByName.set(claimName, claim);
+    }
     for (let ordinal = firstOrdinal; ordinal < lastOrdinal; ordinal += 1) {
-      await this.ensureClaimsForOrdinal(context, ordinal, resources.claims);
+      await this.ensureClaimsForOrdinal(context, ordinal, resources.claims, claimsByName, writes);
     }
 
     const currentRevisionName = stringValue(record(context.object.status)?.currentRevision);
     const currentRevision = revisions.find((revision) => objectName(revision) === currentRevisionName) ?? revisionResult.revision;
     await this.reconcilePods(context, pods, podByOrdinal, currentRevision, revisionResult.revision, resources);
 
-    const [freshSet, freshPods, freshClaims, freshRevisions] = await Promise.all([
-      this.store.get(resources.statefulSets, namespace, name),
-      this.store.list(resources.pods, namespace),
-      this.store.list(resources.claims, namespace),
-      this.store.list(resources.revisions, namespace),
-    ]);
+    const freshSet = await this.store.get(resources.statefulSets, namespace, name);
     if (freshSet === undefined || freshSet.metadata.uid !== context.uid || freshSet.metadata.deletionTimestamp !== undefined) return;
+    const refresh = this.resourceWrites !== writes || freshSet.metadata.resourceVersion !== current.metadata.resourceVersion;
     current = freshSet;
     context = contextFor(current, this.registry.maxUnavailableStatefulSet);
-    pods = freshPods.items.filter((pod) => ownedBy(pod, context) && isPodForSet(pod, context));
-    claims = freshClaims.items.filter((claim) => isClaimForSet(claim, context));
-    revisions = freshRevisions.items.filter((revision) => revisionOwnedBy(revision, context));
+    if (refresh) {
+      const [freshPods, freshClaims, freshRevisions] = await Promise.all([
+        this.store.list(resources.pods, namespace), this.store.list(resources.claims, namespace),
+        this.store.list(resources.revisions, namespace),
+      ]);
+      pods = freshPods.items.filter((pod) => ownedBy(pod, context) && isPodForSet(pod, context));
+      claims = freshClaims.items.filter((claim) => isClaimForSet(claim, context));
+      revisions = freshRevisions.items.filter((revision) => revisionOwnedBy(revision, context));
+    }
 
+    const currentPodsByOrdinal = new Map<number, KubernetesObject>();
+    for (const pod of pods) {
+      const ordinal = podOrdinal(pod, context);
+      if (ordinal !== undefined && !currentPodsByOrdinal.has(ordinal)) currentPodsByOrdinal.set(ordinal, pod);
+    }
     for (const claim of claims) {
       const parsed = claimTemplateForName(objectName(claim), context);
       if (parsed === undefined) continue;
-      const pod = pods.find((item) => podOrdinal(item, context) === parsed.ordinal);
-      await this.updateClaimOwners(claim, context, resources.claims, pod);
+      const pod = currentPodsByOrdinal.get(parsed.ordinal);
+      await this.updateClaimOwners(claim, context, resources.claims, pod, true);
     }
 
-    await this.updateStatus(context, pods, revisionResult.revision, revisionResult.collisionCount, resources.statefulSets);
+    await this.updateStatus(context, pods, revisions, revisionResult.revision, revisionResult.collisionCount, resources.statefulSets);
     await this.truncateHistory(context, pods, revisions, revisionResult.revision, resources.revisions);
   }
 
@@ -571,7 +674,7 @@ export class StatefulSetController {
         const current = await this.store.get(resource, context.namespace, name);
         if (current === undefined || current.metadata.uid !== pod.metadata.uid || !ownedBy(current, context) ||
             context.selectorMatches(stringMap(current.metadata.labels))) continue;
-        await this.store.update(resource, withoutPodControllerReference(current, context), current.metadata.resourceVersion);
+        await this.updateResource(resource, withoutPodControllerReference(current, context), current.metadata.resourceVersion);
         continue;
       }
       if (!isPodForSet(pod, context)) continue;
@@ -582,7 +685,7 @@ export class StatefulSetController {
         const current = await this.store.get(resource, context.namespace, name);
         if (current === undefined || current.metadata.uid !== pod.metadata.uid || current.metadata.deletionTimestamp !== undefined ||
             controllerReference(current) !== undefined || !isPodForSet(current, context)) continue;
-        const adopted = await this.store.update(resource, withPodControllerReference(current, context), current.metadata.resourceVersion);
+        const adopted = await this.updateResource(resource, withPodControllerReference(current, context), current.metadata.resourceVersion);
         result.push(adopted);
       } else {
         result.push(pod);
@@ -608,8 +711,9 @@ export class StatefulSetController {
       const name = objectName(revision);
       if (name === undefined) continue;
       const current = await this.store.get(resource, context.namespace, name);
-      if (current === undefined || current.metadata.uid !== revision.metadata.uid) continue;
-      result.push(await this.store.update(resource, withRevisionControllerReference(current, context), current.metadata.resourceVersion));
+      if (current === undefined || current.metadata.uid !== revision.metadata.uid || controllerReference(current) !== undefined ||
+        !context.selectorMatches(stringMap(current.metadata.labels))) continue;
+      result.push(await this.updateResource(resource, withRevisionControllerReference(current, context), current.metadata.resourceVersion));
     }
     return result;
   }
@@ -628,7 +732,7 @@ export class StatefulSetController {
       if (revisionNumber(matching) < maximumRevision) {
         const updated = structuredClone(matching);
         updated.revision = maximumRevision + 1;
-        const saved = await this.store.update(resource, updated, matching.metadata.resourceVersion);
+        const saved = await this.updateResource(resource, updated, matching.metadata.resourceVersion);
         const count = record(context.object.status)?.collisionCount;
         return { revision: saved, collisionCount: typeof count === "number" ? count : undefined };
       }
@@ -663,7 +767,7 @@ export class StatefulSetController {
         revision: maximumRevision + 1,
       };
       try {
-        return { revision: await this.store.create(resource, revision), collisionCount };
+        return { revision: await this.createResource(resource, revision), collisionCount };
       } catch (error) {
         if (!(error instanceof ApiError) || error.reason !== "AlreadyExists") throw error;
         collisionCount = (collisionCount ?? 0) + 1;
@@ -676,11 +780,14 @@ export class StatefulSetController {
     context: StatefulSetContext,
     ordinal: number,
     resource: ResourceDefinition,
+    claimsByName?: Map<string, KubernetesObject>,
+    snapshotWrites?: number,
   ): Promise<void> {
     for (const template of context.claimTemplates) {
       const name = claimName(template, context, ordinal);
       if (name === undefined) continue;
-      let claim = await this.store.get(resource, context.namespace, name);
+      const snapshotClaim = snapshotWrites === this.resourceWrites ? claimsByName?.get(name) : undefined;
+      let claim = snapshotClaim ?? await this.store.get(resource, context.namespace, name);
       if (claim === undefined) {
         const created = structuredClone(template) as KubernetesObject;
         created.apiVersion = "v1";
@@ -698,14 +805,14 @@ export class StatefulSetController {
         const refs = claimOwnerReferences(created, provisional);
         created.metadata.ownerReferences = refs;
         try {
-          claim = await this.store.create(resource, created);
+          claim = await this.createResource(resource, created);
         } catch (error) {
           if (!(error instanceof ApiError) || error.reason !== "AlreadyExists") throw error;
           claim = await this.store.get(resource, context.namespace, name);
         }
       }
       if (claim !== undefined) {
-        await this.updateClaimOwners(claim, context, resource);
+        await this.updateClaimOwners(claim, context, resource, undefined, snapshotClaim !== undefined);
       }
     }
   }
@@ -715,9 +822,12 @@ export class StatefulSetController {
     context: StatefulSetContext,
     resource: ResourceDefinition,
     pod?: KubernetesObject,
+    fromSnapshot = false,
   ): Promise<KubernetesObject> {
     const name = objectName(claim);
     if (name === undefined) return claim;
+    if (fromSnapshot && claim.metadata.deletionTimestamp === undefined &&
+      isDeepStrictEqual(claim.metadata.ownerReferences ?? [], claimOwnerReferences(claim, context, pod))) return claim;
     const current = await this.store.get(resource, context.namespace, name);
     if (current === undefined || current.metadata.uid !== claim.metadata.uid || current.metadata.deletionTimestamp !== undefined) return claim;
     const expected = claimOwnerReferences(current, context, pod);
@@ -725,7 +835,7 @@ export class StatefulSetController {
     const updated = structuredClone(current);
     if (expected.length === 0) delete updated.metadata.ownerReferences;
     else updated.metadata.ownerReferences = expected;
-    return this.store.update(resource, updated, current.metadata.resourceVersion);
+    return this.updateResource(resource, updated, current.metadata.resourceVersion);
   }
 
   private async reconcilePods(
@@ -865,7 +975,7 @@ export class StatefulSetController {
       updated.spec = spec;
       validatePodSpecUpdate(updated, current);
     }
-    await this.store.update(resource, updated, current.metadata.resourceVersion);
+    await this.updateResource(resource, updated, current.metadata.resourceVersion);
   }
 
   private async createStatefulPod(
@@ -936,7 +1046,7 @@ export class StatefulSetController {
       },
       spec,
     };
-    await this.store.create(resources.pods, pod);
+    await this.createResource(resources.pods, pod);
   }
 
   private async prepareScaledClaims(
@@ -953,6 +1063,7 @@ export class StatefulSetController {
   private async updateStatus(
     context: StatefulSetContext,
     pods: KubernetesObject[],
+    revisions: KubernetesObject[],
     updateRevision: KubernetesObject,
     collisionCount: number | undefined,
     resource: ResourceDefinition,
@@ -968,8 +1079,8 @@ export class StatefulSetController {
     const updatedReplicas = activePods.filter((pod) => podRevision(pod) === updateRevisionName).length;
     const complete = updatedReplicas === context.replicas && readyReplicas === context.replicas && pods.length === context.replicas;
     let currentRevision = stringValue(previousStatus.currentRevision) ?? "";
-    const revisions = await this.store.list(this.registry.getByPlural("controllerrevisions", "apps", "v1") as ResourceDefinition, context.namespace);
-    const ownedRevisionNames = new Set(revisions.items.filter((revision) => revisionOwnedBy(revision, context)).map(objectName));
+    const ownedRevisionNames = new Set(revisions.filter((revision) => revisionOwnedBy(revision, context)).map(objectName));
+    if (revisionOwnedBy(updateRevision, context)) ownedRevisionNames.add(objectName(updateRevision));
     if (currentRevision === "" || !ownedRevisionNames.has(currentRevision)) {
       const counts = new Map<string, number>();
       for (const pod of desiredPods) {
@@ -1009,7 +1120,7 @@ export class StatefulSetController {
     if (current === undefined || current.metadata.uid !== context.uid) return;
     const updated = structuredClone(current);
     updated.status = status;
-    await this.store.update(resource, updated, current.metadata.resourceVersion);
+    await this.updateResource(resource, updated, current.metadata.resourceVersion);
   }
 
   private async truncateHistory(
@@ -1059,9 +1170,9 @@ export class StatefulSetController {
     const updated = structuredClone(current);
     if (remaining.length === 0) delete updated.metadata.finalizers;
     else updated.metadata.finalizers = remaining;
-    const saved = await this.store.update(resource, updated, current.metadata.resourceVersion);
+    const saved = await this.updateResource(resource, updated, current.metadata.resourceVersion);
     if (remaining.length === 0 && saved.metadata.deletionTimestamp !== undefined) {
-      await this.store.delete(resource, context.namespace, context.name, saved.metadata.resourceVersion);
+      await this.deleteResource(resource, context.namespace, context.name, saved.metadata.resourceVersion);
     }
   }
 
@@ -1077,15 +1188,16 @@ export class StatefulSetController {
         const deleting = structuredClone(current);
         deleting.metadata.deletionTimestamp = new Date().toISOString();
         deleting.metadata.deletionGracePeriodSeconds = 0;
-        await this.store.update(resource, deleting, current.metadata.resourceVersion);
+        await this.updateResource(resource, deleting, current.metadata.resourceVersion);
       }
       return false;
     }
-    await this.store.delete(resource, namespace, name, current.metadata.resourceVersion);
+    await this.deleteResource(resource, namespace, name, current.metadata.resourceVersion);
     return true;
   }
 
   private async deletePod(object: KubernetesObject, resource: ResourceDefinition): Promise<boolean> {
+    this.resourceWrites++;
     const result = await requestPodDeletion(this.store, this.deletePodRequest, resource, object);
     return result.handled ? result.deleted : this.deleteObject(object, resource);
   }

@@ -1,5 +1,6 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ControllerObjectIndex } from "./controller-object-index.js";
 import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseCronSchedule, nextCronOccurrence, previousCronOccurrence, validateTimeZone, type CronSchedule } from "../api/cron-schedule.js";
@@ -32,6 +33,14 @@ interface ScheduleCacheEntry {
   checkedMinute: number;
   blocked: boolean;
 }
+
+interface CronJobPassCache {
+  schedules: Map<string, CronSchedule>;
+  timeZones: Set<string>;
+  defaultTimeZone?: string;
+}
+
+const cronJobPassCacheLimit = 128;
 
 const cronJobFinalizer = "batch.kubernetes.io/cronjob-controller-cleanup";
 const scheduledTimestampAnnotation = "batch.kubernetes.io/cronjob-scheduled-timestamp";
@@ -103,7 +112,7 @@ function jobCreatedTime(job: KubernetesObject): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function cronJobContext(object: KubernetesObject): CronJobContext {
+function cronJobContext(object: KubernetesObject, cache: CronJobPassCache): CronJobContext {
   const name = objectName(object);
   const namespace = objectNamespace(object);
   const uid = stringValue(object.metadata.uid);
@@ -114,11 +123,19 @@ function cronJobContext(object: KubernetesObject): CronJobContext {
   if (name === undefined || namespace === undefined || uid === undefined || spec === undefined || schedule === undefined || jobTemplate === undefined || jobSpec === undefined) {
     throw new Error("CronJob must have a name, namespace, UID, schedule, and Job template");
   }
-  const timeZone = stringValue(spec.timeZone) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-  if (!validateTimeZone(timeZone)) throw new Error("CronJob has an invalid time zone " + timeZone);
+  const timeZone = stringValue(spec.timeZone) ?? (cache.defaultTimeZone ??= Intl.DateTimeFormat().resolvedOptions().timeZone);
+  if (!cache.timeZones.has(timeZone)) {
+    if (!validateTimeZone(timeZone)) throw new Error("CronJob has an invalid time zone " + timeZone);
+    if (cache.timeZones.size < cronJobPassCacheLimit) cache.timeZones.add(timeZone);
+  }
   const concurrencyPolicy = stringValue(spec.concurrencyPolicy) ?? "Allow";
   if (concurrencyPolicy !== "Allow" && concurrencyPolicy !== "Forbid" && concurrencyPolicy !== "Replace") {
     throw new Error("CronJob concurrencyPolicy must be Allow, Forbid, or Replace");
+  }
+  let parsedSchedule = cache.schedules.get(schedule);
+  if (parsedSchedule === undefined) {
+    parsedSchedule = parseCronSchedule(schedule);
+    if (cache.schedules.size < cronJobPassCacheLimit) cache.schedules.set(schedule, parsedSchedule);
   }
   return {
     object,
@@ -126,7 +143,7 @@ function cronJobContext(object: KubernetesObject): CronJobContext {
     namespace,
     uid,
     schedule,
-    parsedSchedule: parseCronSchedule(schedule),
+    parsedSchedule,
     timeZone,
     concurrencyPolicy,
     suspend: spec.suspend === true,
@@ -225,9 +242,11 @@ export class CronJobController {
       this.store.list(cronJobResource, namespace), this.store.list(jobResource, namespace),
     ]);
     const cronJobs = cronJobSnapshot.items.filter((cronJob) => typeof cronJob.metadata.uid === "string");
+    const cache: CronJobPassCache = { schedules: new Map(), timeZones: new Set() };
+    const jobs = cronJobs.length >= 4 ? new ControllerObjectIndex(jobSnapshot.items, { ownerKind: "CronJob", includeOrphans: false }) : undefined;
     for (const listed of cronJobs) {
       try {
-        await this.reconcileCronJob(listed, jobSnapshot.items, cronJobResource, jobResource);
+        await this.reconcileCronJob(listed, jobSnapshot.items, cronJobResource, jobResource, cache, jobs);
       } catch (error) {
         this.onError(error);
       }
@@ -239,6 +258,8 @@ export class CronJobController {
     allJobs: KubernetesObject[],
     cronJobResource: ResourceDefinition,
     jobResource: ResourceDefinition,
+    cache: CronJobPassCache,
+    jobs?: ControllerObjectIndex,
   ): Promise<void> {
     const name = objectName(listed);
     const namespace = objectNamespace(listed);
@@ -250,9 +271,10 @@ export class CronJobController {
       this.scheduleCache.delete(namespace + "/" + String(current.metadata.uid));
       return;
     }
-    const context = cronJobContext(current);
+    const context = cronJobContext(current, cache);
     const cacheKey = namespace + "/" + context.uid;
-    let children = allJobs.filter((job) => objectNamespace(job) === namespace && ownedByCronJob(job, context));
+    let children = (jobs?.owned(namespace, context.uid) ?? allJobs)
+      .filter((job) => objectNamespace(job) === namespace && ownedByCronJob(job, context));
     children = await this.pruneHistory(context, children, jobResource);
     const active = activeJobs(children);
     const lastSuccessfulTime = children

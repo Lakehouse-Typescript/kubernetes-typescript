@@ -33,7 +33,7 @@ function checkLabels(next: Record<string, string> = {}, previous: Record<string,
 }
 
 function mirrorReferencesAPI(pod: KubernetesObject): boolean {
-  const spec = pod.spec ?? {};
+  const spec = pod.spec!;
   if (spec.serviceAccountName || spec.serviceAccount || records(spec.imagePullSecrets).length || records(spec.resourceClaims).length) return true;
   for (const container of [...records(spec.containers), ...records(spec.initContainers), ...records(spec.ephemeralContainers)]) {
     if (records(container.envFrom).some((env) => env.secretRef != null || env.configMapRef != null) ||

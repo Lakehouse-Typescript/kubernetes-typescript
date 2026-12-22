@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { clonePlainObject } from "../util/clone.js";
+import { builtinDiscoveryNames } from "./builtin-discovery-names.js";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { parseCronSchedule, validateTimeZone } from "./cron-schedule.js";
@@ -11,6 +13,7 @@ import { defaultHorizontalPodAutoscaler } from "./hpa-defaults.js";
 import { defaultDraRequests } from "./dra-version-conversion.js";
 import { validateWorkloadConfiguration } from "./workload-validation.js";
 import { buildOpenApiV3Document } from "./openapi-v3.js";
+import { clearIndexedOpenApiDefinitions, hasIndexedOpenApiDefinition, indexedOpenApiDefinitions } from "./openapi-schema-index.js";
 import { isRecord, type KubernetesObject, type ObjectMeta, type StatusCause } from "./types.js";
 import { parseExactResourceQuantity, parseQuantityRatio, parseResourceQuantity } from "../scheduler/quantities.js";
 import { compileRE2 } from "../util/re2.js";
@@ -378,6 +381,58 @@ function hasEphemeralContainerFieldValue(value: unknown): boolean {
   return true;
 }
 
+function validatePodContainerNames(spec: Record<string, unknown>, causes: StatusCause[]): void {
+  const names = new Set<string>();
+  for (const containerField of ["containers", "initContainers", "ephemeralContainers"] as const) {
+    const containers = spec[containerField];
+    if (!Array.isArray(containers)) continue;
+    containers.forEach((container, index) => {
+      if (!isRecord(container) || typeof container.name !== "string" || container.name === "") return;
+      if (names.has(container.name)) {
+        causes.push({ reason: "FieldValueDuplicate", message: "must be unique across all container types",
+          field: `spec.${containerField}[${index}].name` });
+      }
+      names.add(container.name);
+    });
+  }
+}
+
+function validatePodContainerResources(spec: Record<string, unknown>, causes: StatusCause[]): void {
+  for (const containerField of ["containers", "initContainers", "ephemeralContainers"] as const) {
+    const containers = spec[containerField];
+    if (!Array.isArray(containers)) continue;
+    containers.forEach((container, index) => {
+      if (!isRecord(container) || !isRecord(container.resources)) return;
+      const requests = isRecord(container.resources.requests) ? container.resources.requests : {};
+      const limits = isRecord(container.resources.limits) ? container.resources.limits : {};
+      const parsedRequests = new Map<string, NonNullable<ReturnType<typeof parseQuantityRatio>>>();
+      for (const [name, rawRequest] of Object.entries(requests)) {
+        const request = parseQuantityRatio(rawRequest);
+        if (request === undefined) {
+          causes.push({ reason: "FieldValueInvalid", message: "must be a valid resource quantity",
+            field: `spec.${containerField}[${index}].resources.requests.${name}` });
+          continue;
+        }
+        parsedRequests.set(name, request);
+      }
+      for (const [name, rawLimit] of Object.entries(limits)) {
+        const limit = parseQuantityRatio(rawLimit);
+        if (limit === undefined) {
+          causes.push({ reason: "FieldValueInvalid", message: "must be a valid resource quantity",
+            field: `spec.${containerField}[${index}].resources.limits.${name}` });
+          continue;
+        }
+        const request = parsedRequests.get(name);
+        if (request === undefined) continue;
+        if (request.numerator * limit.denominator > limit.numerator * request.denominator) {
+          causes.push({ reason: "FieldValueInvalid", message: "request must not exceed limit",
+            field: `spec.${containerField}[${index}].resources.requests.${name}` });
+        }
+      }
+    });
+  }
+}
+
 function validatePodEphemeralContainers(spec: Record<string, unknown>, causes: StatusCause[]): void {
   const rawContainers = spec.ephemeralContainers;
   if (rawContainers === undefined || rawContainers === null) return;
@@ -391,7 +446,6 @@ function validatePodEphemeralContainers(spec: Record<string, unknown>, causes: S
   const targetNames = new Set([...regularContainers, ...initContainers]
     .map((container) => container.name)
     .filter((name): name is string => typeof name === "string"));
-  const allNames = new Set(targetNames);
   const forbiddenFields = [
     "ports",
     "resources",
@@ -417,10 +471,6 @@ function validatePodEphemeralContainers(spec: Record<string, unknown>, causes: S
       if (name.length > 63 || !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(name)) {
         causes.push({ reason: "FieldValueInvalid", message: "must be a valid DNS label", field: `${field}.name` });
       }
-      if (allNames.has(name)) {
-        causes.push({ reason: "FieldValueDuplicate", message: "must be unique across all container types", field: `${field}.name` });
-      }
-      allNames.add(name);
     }
     if (typeof rawContainer.image !== "string" || rawContainer.image === "") {
       causes.push({ reason: "FieldValueRequired", message: "image is required", field: `${field}.image` });
@@ -607,7 +657,11 @@ function validatePod(object: KubernetesObject): void {
     }
   }
   validatePodAffinity(spec, causes);
-  if (spec !== undefined) validatePodEphemeralContainers(spec, causes);
+  if (spec !== undefined) {
+    validatePodContainerNames(spec, causes);
+    validatePodContainerResources(spec, causes);
+    validatePodEphemeralContainers(spec, causes);
+  }
   if (causes.length > 0) throw invalid("Pod", object.metadata?.name, causes);
 }
 
@@ -776,9 +830,8 @@ function isIntegerQuotaResourceName(resourceName: string): boolean {
     validQualifiedName("requests." + resourceName);
 }
 
-function isIntegerQuotaQuantity(value: unknown): boolean {
-  const ratio = parseQuantityRatio(value);
-  if (ratio === undefined) return false;
+function isIntegerQuotaQuantity(value: string): boolean {
+  const ratio = parseQuantityRatio(value)!;
   const milliValue = (ratio.numerator * 1_000n + ratio.denominator - 1n) / ratio.denominator;
   return milliValue % 1_000n === 0n;
 }
@@ -810,9 +863,8 @@ function quotaResourceSupportsScope(scopeName: string, resourceName: string): bo
       return resourceName === "pods";
     case "VolumeAttributesClass":
       return resourceName === "persistentvolumeclaims" || resourceName === "requests.storage";
-    default:
-      return true;
   }
+  return true;
 }
 
 function validateQuotaResourceList(value: unknown, field: string, causes: StatusCause[]): void {
@@ -1364,9 +1416,9 @@ function validateTaintEntries(value: unknown, field: string, causes: StatusCause
 function validDraQualifiedName(value: string): boolean {
   if (value.length === 0 || value.length > 317) return false;
   const parts = value.split("/");
-  const name = parts[parts.length - 1] ?? "";
+  const name = parts[parts.length - 1]!;
   if (name.length === 0 || name.length > 63 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return false;
-  return parts.length === 1 || parts.length === 2 && validateDnsSubdomain(parts[0] ?? "");
+  return parts.length === 1 || parts.length === 2 && validateDnsSubdomain(parts[0]!);
 }
 
 type ParsedDraQuantity = NonNullable<ReturnType<typeof parseQuantityRatio>>;
@@ -1388,7 +1440,6 @@ function draQuantityStepAligned(
   minimum: ParsedDraQuantity,
   step: ParsedDraQuantity,
 ): boolean {
-  if (step.numerator <= 0n) return false;
   const differenceNumerator = value.numerator * minimum.denominator - minimum.numerator * value.denominator;
   const differenceDenominator = value.denominator * minimum.denominator;
   return differenceNumerator >= 0n &&
@@ -1729,6 +1780,49 @@ export function validateGenerateNameForCreate(object: KubernetesObject, resource
   }
 }
 
+function validateReplicaController(object: KubernetesObject): void {
+  const spec = isRecord(object.spec) ? object.spec : {};
+  const template = isRecord(spec.template) ? spec.template : undefined;
+  const podSpec = isRecord(template?.spec) ? template.spec : undefined;
+  const labels = isRecord(template?.metadata) && isRecord(template.metadata.labels) ? template.metadata.labels : {};
+  const causes: StatusCause[] = [];
+  if (template === undefined) causes.push({ reason: "FieldValueRequired", message: "template is required", field: "spec.template" });
+  else if (podSpec === undefined || !Array.isArray(podSpec.containers) || podSpec.containers.length === 0) {
+    causes.push({ reason: "FieldValueRequired", message: "at least one container is required", field: "spec.template.spec.containers" });
+  }
+  const selector = isRecord(spec.selector) ? spec.selector : undefined;
+  const replicaSet = object.kind === "ReplicaSet";
+  const matchLabels = replicaSet && isRecord(selector?.matchLabels) ? selector.matchLabels : replicaSet ? {} : selector ?? {};
+  const expressions = replicaSet && Array.isArray(selector?.matchExpressions) ? selector.matchExpressions : [];
+  if (selector === undefined || Object.keys(matchLabels).length === 0 && expressions.length === 0) {
+    causes.push({ reason: "FieldValueRequired", message: "a non-empty selector is required", field: "spec.selector" });
+  } else if (template !== undefined) {
+    const matchesLabels = Object.entries(matchLabels).every(([key, value]) => labels[key] === value);
+    const matchesExpressions = expressions.every((expression) => {
+      if (!isRecord(expression) || typeof expression.key !== "string") return false;
+      const actual = labels[expression.key];
+      const values = Array.isArray(expression.values) ? expression.values : [];
+      switch (expression.operator) {
+        case "In": return actual !== undefined && values.includes(actual);
+        case "NotIn": return actual === undefined || !values.includes(actual);
+        case "Exists": return actual !== undefined;
+        case "DoesNotExist": return actual === undefined;
+        default: return false;
+      }
+    });
+    if (!matchesLabels || !matchesExpressions) {
+      causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
+    }
+  }
+  if (podSpec?.restartPolicy !== undefined && podSpec.restartPolicy !== "Always") {
+    causes.push({ reason: "FieldValueNotSupported", message: "must be Always", field: "spec.template.spec.restartPolicy" });
+  }
+  if (podSpec?.activeDeadlineSeconds != null) {
+    causes.push({ reason: "FieldValueForbidden", message: "must not be specified", field: "spec.template.spec.activeDeadlineSeconds" });
+  }
+  if (causes.length > 0) throw invalid(object.kind, object.metadata.name, causes);
+}
+
 function validateDeployment(object: KubernetesObject): void {
   const causes = objectCauses(object);
   const spec = isRecord(object.spec) ? object.spec : undefined;
@@ -1817,15 +1911,15 @@ function validateDeployment(object: KubernetesObject): void {
     causes.push({ reason: "FieldValueNotSupported", message: "must be Always for a Deployment", field: "spec.template.spec.restartPolicy" });
   }
   if (spec !== undefined) {
-    const strategy = isRecord(spec.strategy) ? spec.strategy : undefined;
-    const strategyType = strategy?.type;
+    const strategy = spec.strategy as Record<string, unknown>;
+    const strategyType = strategy.type;
     if (strategyType !== undefined && strategyType !== "RollingUpdate" && strategyType !== "Recreate") {
       causes.push({ reason: "FieldValueNotSupported", message: "must be RollingUpdate or Recreate", field: "spec.strategy.type" });
     }
-    if (strategyType === "Recreate" && strategy?.rollingUpdate !== undefined) {
+    if (strategyType === "Recreate" && strategy.rollingUpdate !== undefined) {
       causes.push({ reason: "FieldValueForbidden", message: "rollingUpdate is only valid for the RollingUpdate strategy", field: "spec.strategy.rollingUpdate" });
     }
-    const rolling = isRecord(strategy?.rollingUpdate) ? strategy.rollingUpdate : undefined;
+    const rolling = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : undefined;
     const validateIntOrPercent = (value: unknown, field: string): boolean => {
       if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return true;
       if (typeof value === "string" && /^\d+%$/.test(value)) return true;
@@ -1836,7 +1930,7 @@ function validateDeployment(object: KubernetesObject): void {
     const unavailableValid = rolling?.maxUnavailable === undefined || validateIntOrPercent(rolling.maxUnavailable, "spec.strategy.rollingUpdate.maxUnavailable");
     const bothZero = (value: unknown): boolean => value === 0 || value === "0%";
     if (rolling !== undefined && surgeValid && unavailableValid &&
-      bothZero(rolling.maxSurge ?? "25%") && bothZero(rolling.maxUnavailable ?? "25%")) {
+      bothZero(rolling.maxSurge) && bothZero(rolling.maxUnavailable)) {
       causes.push({ reason: "FieldValueInvalid", message: "maxSurge and maxUnavailable cannot both be zero", field: "spec.strategy.rollingUpdate" });
     }
   }
@@ -1860,10 +1954,6 @@ function defaultDeployment(object: KubernetesObject): void {
     strategy.rollingUpdate = rollingUpdate;
   }
   spec.strategy = strategy;
-  if (isRecord(spec.template) && isRecord(spec.template.spec)) {
-    const templateSpec = spec.template.spec;
-    if (templateSpec.restartPolicy === undefined || templateSpec.restartPolicy === null) templateSpec.restartPolicy = "Always";
-  }
 }
 
 function validateDaemonSet(object: KubernetesObject): void {
@@ -1947,15 +2037,15 @@ function validateDaemonSet(object: KubernetesObject): void {
     causes.push({ reason: "FieldValueNotSupported", message: "must be Always for a DaemonSet", field: "spec.template.spec.restartPolicy" });
   }
   if (spec !== undefined) {
-    const strategy = isRecord(spec.updateStrategy) ? spec.updateStrategy : undefined;
-    const strategyType = strategy?.type;
+    const strategy = spec.updateStrategy as Record<string, unknown>;
+    const strategyType = strategy.type;
     if (strategyType !== undefined && strategyType !== "RollingUpdate" && strategyType !== "OnDelete") {
       causes.push({ reason: "FieldValueNotSupported", message: "must be RollingUpdate or OnDelete", field: "spec.updateStrategy.type" });
     }
-    if (strategyType === "OnDelete" && strategy?.rollingUpdate !== undefined) {
+    if (strategyType === "OnDelete" && strategy.rollingUpdate !== undefined) {
       causes.push({ reason: "FieldValueForbidden", message: "rollingUpdate is only valid for the RollingUpdate strategy", field: "spec.updateStrategy.rollingUpdate" });
     }
-    const rolling = isRecord(strategy?.rollingUpdate) ? strategy.rollingUpdate : undefined;
+    const rolling = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : undefined;
     const validateIntOrPercent = (value: unknown, field: string): boolean => {
       if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return true;
       if (typeof value === "string" && /^\d+%$/.test(value)) return true;
@@ -1966,7 +2056,7 @@ function validateDaemonSet(object: KubernetesObject): void {
     const surgeValid = rolling?.maxSurge === undefined || validateIntOrPercent(rolling.maxSurge, "spec.updateStrategy.rollingUpdate.maxSurge");
     const bothZero = (value: unknown): boolean => value === 0 || value === "0%";
     if (rolling !== undefined && unavailableValid && surgeValid &&
-      bothZero(rolling.maxUnavailable ?? 1) && bothZero(rolling.maxSurge ?? 0)) {
+      bothZero(rolling.maxUnavailable) && bothZero(rolling.maxSurge)) {
       causes.push({ reason: "FieldValueInvalid", message: "maxUnavailable and maxSurge cannot both be zero", field: "spec.updateStrategy.rollingUpdate" });
     }
   }
@@ -1987,11 +2077,6 @@ function defaultDaemonSet(object: KubernetesObject): void {
     strategy.rollingUpdate = rolling;
   }
   spec.updateStrategy = strategy;
-  if (isRecord(spec.template) && isRecord(spec.template.spec)) {
-    if (spec.template.spec.restartPolicy === undefined || spec.template.spec.restartPolicy === null) {
-      spec.template.spec.restartPolicy = "Always";
-    }
-  }
 }
 
 function defaultStatefulSet(object: KubernetesObject, maxUnavailableEnabled: boolean): void {
@@ -2021,11 +2106,6 @@ function defaultStatefulSet(object: KubernetesObject, maxUnavailableEnabled: boo
     if (maxUnavailableEnabled && (rolling.maxUnavailable === undefined || rolling.maxUnavailable === null)) rolling.maxUnavailable = 1;
   }
   spec.updateStrategy = strategy;
-  if (isRecord(spec.template) && isRecord(spec.template.spec)) {
-    if (spec.template.spec.restartPolicy === undefined || spec.template.spec.restartPolicy === null) {
-      spec.template.spec.restartPolicy = "Always";
-    }
-  }
 }
 
 function validateStatefulSet(object: KubernetesObject, allowRecreateStrategy: boolean): void {
@@ -2048,25 +2128,25 @@ function validateStatefulSet(object: KubernetesObject, allowRecreateStrategy: bo
     if (policy !== undefined && policy !== "OrderedReady" && policy !== "Parallel") {
       causes.push({ reason: "FieldValueNotSupported", message: "must be OrderedReady or Parallel", field: "spec.podManagementPolicy" });
     }
-    const ordinals = isRecord(spec.ordinals) ? spec.ordinals : undefined;
-    if (ordinals?.start !== undefined && (typeof ordinals.start !== "number" || !Number.isSafeInteger(ordinals.start) || ordinals.start < 0)) {
+    const ordinals = spec.ordinals as Record<string, unknown>;
+    if (ordinals.start !== undefined && (typeof ordinals.start !== "number" || !Number.isSafeInteger(ordinals.start) || ordinals.start < 0)) {
       causes.push({ reason: "FieldValueInvalid", message: "must be a non-negative integer", field: "spec.ordinals.start" });
     }
-    const retention = isRecord(spec.persistentVolumeClaimRetentionPolicy) ? spec.persistentVolumeClaimRetentionPolicy : undefined;
+    const retention = spec.persistentVolumeClaimRetentionPolicy as Record<string, unknown>;
     for (const field of ["whenDeleted", "whenScaled"] as const) {
-      const value = retention?.[field];
+      const value = retention[field];
       if (value !== undefined && value !== "Retain" && value !== "Delete") {
         causes.push({ reason: "FieldValueNotSupported", message: "must be Retain or Delete", field: "spec.persistentVolumeClaimRetentionPolicy." + field });
       }
     }
-    const strategy = isRecord(spec.updateStrategy) ? spec.updateStrategy : undefined;
-    const strategyType = strategy?.type;
+    const strategy = spec.updateStrategy as Record<string, unknown>;
+    const strategyType = strategy.type;
     if (strategyType !== undefined && strategyType !== "RollingUpdate" && strategyType !== "OnDelete" &&
         !(allowRecreateStrategy && strategyType === "Recreate")) {
       const allowed = allowRecreateStrategy ? "RollingUpdate, OnDelete, or Recreate" : "RollingUpdate or OnDelete";
       causes.push({ reason: "FieldValueNotSupported", message: "must be " + allowed, field: "spec.updateStrategy.type" });
     }
-    const rolling = isRecord(strategy?.rollingUpdate) ? strategy.rollingUpdate : undefined;
+    const rolling = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : undefined;
     if ((strategyType === "OnDelete" || (allowRecreateStrategy && strategyType === "Recreate")) && rolling !== undefined) {
       causes.push({ reason: "FieldValueForbidden", message: "rollingUpdate is only valid for the RollingUpdate strategy", field: "spec.updateStrategy.rollingUpdate" });
     }
@@ -2621,7 +2701,7 @@ export const CORE_V1_RESOURCES: ResourceDefinition[] = [
     subresources: ["scale", "status"],
   }),
   define("resourcequotas", "ResourceQuota", true, { shortNames: ["quota"], validate: validateResourceQuota }),
-  define("secrets", "Secret", true, { shortNames: ["secret"] }),
+  define("secrets", "Secret", true),
   define("serviceaccounts", "ServiceAccount", true, { shortNames: ["sa"], subresources: ["token"] }),
   define("services", "Service", true, {
     shortNames: ["svc"],
@@ -2792,11 +2872,20 @@ function loadOpenApiSpecification(version: EmulationVersion = "1.37"): OpenApiSp
   const source = readFileSync(new URL(`../../upstream/v${version}/swagger.json`, import.meta.url), "utf8");
   const specification = JSON.parse(source) as OpenApiSpecification;
   upstreamSpecifications.set(version, specification);
+  clearIndexedOpenApiDefinitions(version);
   return specification;
 }
 
+function openApiDefinitions(version: EmulationVersion = "1.37"): Record<string, unknown> {
+  return upstreamSpecifications.get(version)?.definitions ?? indexedOpenApiDefinitions(version);
+}
+
 export function hasBuiltinOpenApiSchema(resource: ResourceDefinition, version: EmulationVersion): boolean {
-  return resource.schemaName !== undefined && Object.hasOwn(loadOpenApiSpecification(version).definitions ?? {}, resource.schemaName);
+  if (resource.schemaName === undefined) return false;
+  const specification = upstreamSpecifications.get(version);
+  return specification?.definitions === undefined
+    ? hasIndexedOpenApiDefinition(resource.schemaName, version)
+    : Object.hasOwn(specification.definitions, resource.schemaName);
 }
 
 interface SchemaValidationState {
@@ -2805,6 +2894,43 @@ interface SchemaValidationState {
   unknownFields: string[];
   warnings: string[];
   definitions: Record<string, unknown>;
+  builtinSchema: boolean;
+}
+
+interface SchemaObjectFields {
+  properties: Record<string, unknown>;
+  required: string[];
+  defaults: Array<[string, Record<string, unknown>]>;
+  hasProperties: boolean;
+}
+
+// Bundled schemas are immutable. Custom schemas are evaluated on each request.
+const builtinSchemaObjectFields = new WeakMap<Record<string, unknown>, SchemaObjectFields>();
+
+function schemaObjectFields(schema: Record<string, unknown>): SchemaObjectFields {
+  const cached = builtinSchemaObjectFields.get(schema);
+  if (cached !== undefined) return cached;
+  const embedded = schema["x-kubernetes-embedded-resource"] === true;
+  const declared = isRecord(schema.properties) ? schema.properties : {};
+  const properties = embedded ? {
+    apiVersion: { type: "string" }, kind: { type: "string" },
+    metadata: { $ref: "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" },
+    ...declared,
+  } : declared;
+  const required = [...new Set([...(embedded ? ["apiVersion", "kind"] : []), ...(Array.isArray(schema.required)
+    ? schema.required.filter((entry): entry is string => typeof entry === "string") : [])])];
+  const entries = Object.entries(properties);
+  const defaults = entries.filter((entry): entry is [string, Record<string, unknown>] =>
+    isRecord(entry[1]) && Object.hasOwn(entry[1], "default"));
+  const fields = { properties, required, defaults, hasProperties: entries.length > 0 };
+  builtinSchemaObjectFields.set(schema, fields);
+  return fields;
+}
+
+function openApiDefinitionName(reference: string): string {
+  const name = reference.slice("#/definitions/".length);
+  return name.includes("~") || name.includes("%")
+    ? decodeURIComponent(name.replaceAll("~1", "/").replaceAll("~0", "~")) : name;
 }
 
 function fieldPath(parent: string, child: string): string {
@@ -2847,7 +2973,7 @@ function applyOpenApiSchema(
 
   const reference = schema.$ref;
   if (typeof reference === "string" && reference.startsWith("#/definitions/")) {
-    const name = decodeURIComponent(reference.slice("#/definitions/".length).replaceAll("~1", "/").replaceAll("~0", "~"));
+    const name = openApiDefinitionName(reference);
     if ((name === "io.k8s.apimachinery.pkg.apis.meta.v1.FieldsV1" ||
       name === "io.k8s.apimachinery.pkg.runtime.RawExtension") && isRecord(value)) return value;
     const definition = state.definitions[name];
@@ -2895,12 +3021,14 @@ function applyOpenApiSchema(
   }
 
   if (typeof value === "string") {
-    const length = [...value].length;
-    if (typeof schema.minLength === "number" && length < schema.minLength) {
-      addSchemaCause(state, path, "must be at least " + schema.minLength + " characters long");
-    }
-    if (typeof schema.maxLength === "number" && length > schema.maxLength) {
-      addSchemaCause(state, path, "must be at most " + schema.maxLength + " characters long");
+    if (typeof schema.minLength === "number" || typeof schema.maxLength === "number") {
+      const length = [...value].length;
+      if (typeof schema.minLength === "number" && length < schema.minLength) {
+        addSchemaCause(state, path, "must be at least " + schema.minLength + " characters long");
+      }
+      if (typeof schema.maxLength === "number" && length > schema.maxLength) {
+        addSchemaCause(state, path, "must be at most " + schema.maxLength + " characters long");
+      }
     }
     if (typeof schema.pattern === "string") {
       try {
@@ -2936,12 +3064,13 @@ function applyOpenApiSchema(
 
   if (!isRecord(value)) return value;
   const embedded = schema["x-kubernetes-embedded-resource"] === true;
-  const properties: Record<string, unknown> = {
+  const fields = state.builtinSchema ? schemaObjectFields(schema) : undefined;
+  const properties: Record<string, unknown> = fields?.properties ?? {
     ...(embedded ? { apiVersion: { type: "string" }, kind: { type: "string" },
       metadata: { $ref: "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta" } } : {}),
     ...(isRecord(schema.properties) ? schema.properties : {}),
   };
-  const required = [...new Set([...(embedded ? ["apiVersion", "kind"] : []), ...(Array.isArray(schema.required)
+  const required = fields?.required ?? [...new Set([...(embedded ? ["apiVersion", "kind"] : []), ...(Array.isArray(schema.required)
     ? schema.required.filter((entry): entry is string => typeof entry === "string")
     : [])])];
   for (const property of required) {
@@ -2969,22 +3098,24 @@ function applyOpenApiSchema(
   const output: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
     const childSchema = Object.hasOwn(properties, key) ? properties[key] : undefined;
-    const setField = (entry: unknown): void => {
-      Object.defineProperty(output, key, { value: entry, enumerable: true, configurable: true, writable: true });
-    };
+    let entry: unknown;
     if (isRecord(childSchema)) {
-      setField(applyOpenApiSchema(child, childSchema, fieldPath(path, key), state, depth + 1));
+      entry = applyOpenApiSchema(child, childSchema, fieldPath(path, key), state, depth + 1);
     } else if (isRecord(additionalProperties)) {
-      setField(applyOpenApiSchema(child, additionalProperties, fieldPath(path, key), state, depth + 1));
-    } else if (additionalProperties === true || preserveUnknown || Object.keys(properties).length === 0 && type === undefined) {
-      setField(child);
+      entry = applyOpenApiSchema(child, additionalProperties, fieldPath(path, key), state, depth + 1);
+    } else if (additionalProperties === true || preserveUnknown ||
+      (fields === undefined ? Object.keys(properties).length === 0 : !fields.hasProperties) && type === undefined) {
+      entry = child;
     } else {
       const unknownPath = fieldPath(path, key);
       if (state.unknownFields.length < 100) state.unknownFields.push(unknownPath);
       if (state.mode === "Warn" && state.warnings.length < 100) state.warnings.push(unknownPath);
+      continue;
     }
+    if (key in output) Object.defineProperty(output, key, { value: entry, enumerable: true, configurable: true, writable: true });
+    else output[key] = entry;
   }
-  for (const [key, childSchema] of Object.entries(properties)) {
+  for (const [key, childSchema] of fields?.defaults ?? Object.entries(properties)) {
     if (!Object.hasOwn(output, key) && !Object.hasOwn(value, key) && isRecord(childSchema) && Object.hasOwn(childSchema, "default")) {
       output[key] = applyOpenApiSchema(
         structuredClone(childSchema.default),
@@ -3003,7 +3134,7 @@ function validateAndPruneObject(
   resource: ResourceDefinition,
   options: NormalizeObjectOptions,
 ): { value: KubernetesObject; unknownFields: string[]; warnings: string[]; causes: StatusCause[] } {
-  const definitions = loadOpenApiSpecification(resource.schemaVersion).definitions ?? {};
+  const definitions = openApiDefinitions(resource.schemaVersion);
   const schema = resource.openApiSchema ?? (resource.schemaName === undefined ? undefined : definitions[resource.schemaName]);
   if (!isRecord(schema)) return { value, unknownFields: [], warnings: [], causes: [] };
   const state: SchemaValidationState = {
@@ -3012,6 +3143,7 @@ function validateAndPruneObject(
     unknownFields: [],
     warnings: [],
     definitions,
+    builtinSchema: resource.openApiSchema === undefined,
   };
   const normalized = applyOpenApiSchema(value, schema, "", state);
   return {
@@ -3027,13 +3159,13 @@ function openApiSchemaForPath(
   path: string[],
   resolveFinalReference: boolean,
 ): Record<string, unknown> | undefined {
-  const definitions = loadOpenApiSpecification(resource.schemaVersion).definitions ?? {};
+  const definitions = openApiDefinitions(resource.schemaVersion);
   let schema: unknown = resource.openApiSchema ?? (resource.schemaName === undefined ? undefined : definitions[resource.schemaName]);
   const resolve = (value: unknown): Record<string, unknown> | undefined => {
     if (!isRecord(value)) return undefined;
     const reference = value.$ref;
     if (typeof reference !== "string" || !reference.startsWith("#/definitions/")) return value;
-    const name = decodeURIComponent(reference.slice("#/definitions/".length).replaceAll("~1", "/").replaceAll("~0", "~"));
+    const name = openApiDefinitionName(reference);
     const definition = definitions[name];
     if (!isRecord(definition)) return value;
     const { $ref: _reference, ...overrides } = value;
@@ -3066,7 +3198,7 @@ export function openApiSemanticEqual(
   right: unknown,
 ): boolean {
   if (isDeepStrictEqual(left, right)) return true;
-  const definitions = loadOpenApiSpecification(resource.schemaVersion).definitions ?? {};
+  const definitions = openApiDefinitions(resource.schemaVersion);
   const quantity = (value: unknown): bigint | undefined => {
     const negative = typeof value === "string" ? value.startsWith("-") : typeof value === "number" && value < 0;
     const magnitude = negative && typeof value === "string" ? value.slice(1) :
@@ -3083,7 +3215,7 @@ export function openApiSemanticEqual(
       return first !== undefined && second !== undefined && first === second;
     }
     if (typeof reference === "string" && reference.startsWith("#/definitions/")) {
-      const name = decodeURIComponent(reference.slice("#/definitions/".length).replaceAll("~1", "/").replaceAll("~0", "~"));
+      const name = openApiDefinitionName(reference);
       const definition = definitions[name];
       if (!isRecord(definition)) return false;
       schema = { ...definition, ...schema };
@@ -3110,7 +3242,7 @@ export function openApiSemanticEqual(
   return equal(left, right, openApiSchemaForPath(resource, path, false));
 }
 
-function validateResourceSchema(
+export function validateResourceSchema(
   value: unknown,
   resource: ResourceDefinition,
   kind: string,
@@ -3328,7 +3460,8 @@ function schemaNamesByKind(definitions: Record<string, unknown>): Map<string, st
   return result;
 }
 
-function loadUpstreamResources(): ResourceDefinition[] {
+// Used to regenerate the compact catalog from the bundled OpenAPI specification.
+export function deriveUpstreamResourceCatalog(): ResourceDefinition[] {
   const specification = loadOpenApiSpecification();
   const paths = specification.paths ?? {};
   const schemaNames = schemaNamesByKind(specification.definitions ?? {});
@@ -3402,6 +3535,19 @@ function loadUpstreamResources(): ResourceDefinition[] {
         : []),
     ],
     schemaName: resource.schemaName,
+  }));
+}
+
+let resourceCatalogSource: string | undefined;
+
+function loadUpstreamResources(): ResourceDefinition[] {
+  resourceCatalogSource ??= readFileSync(new URL("../../upstream/v1.37/resource-catalog.json", import.meta.url), "utf8");
+  const catalog = JSON.parse(resourceCatalogSource) as Omit<ResourceDefinition, "validate">[];
+  return catalog.map((resource) => ({
+    ...builtinDiscoveryNames(resource.group, resource.plural),
+    ...resource,
+    schemaName: resource.schemaName,
+    validate: upstreamResourceValidator(resource.group, resource.kind),
   }));
 }
 
@@ -3831,7 +3977,7 @@ function customResourcesForDefinition(value: KubernetesObject): ResourceDefiniti
 
   const namespaceScoped = scope === "Namespaced";
   const listKind = typeof names?.listKind === "string" && names.listKind !== "" ? names.listKind : kind + "List";
-  const podSchema = loadOpenApiSpecification().definitions?.["io.k8s.api.core.v1.Pod"];
+  const podSchema = openApiDefinitions()["io.k8s.api.core.v1.Pod"];
   const standardProperties = isRecord(podSchema) && isRecord(podSchema.properties) ? podSchema.properties : {};
   return versionSchemas.map(({ version, schema, customScale, selectableFields }) => {
     const schemaProperties = isRecord(schema.properties) ? schema.properties : {};
@@ -4342,11 +4488,22 @@ export function normalizeObject(
   if (rawMetadata !== undefined && !isRecord(rawMetadata)) {
     throw new ApiError("BadRequest", "metadata must be an object");
   }
-  const metadata: ObjectMeta = isRecord(rawMetadata) ? structuredClone(rawMetadata) : {};
-  let object = structuredClone(input) as unknown as KubernetesObject;
+  const metadata: ObjectMeta = isRecord(rawMetadata) ? clonePlainObject(rawMetadata) : {};
+  // Metadata is cloned separately so it remains independent of the other fields.
+  const cloneInput = isRecord(rawMetadata) && Object.prototype.propertyIsEnumerable.call(input, "metadata")
+    ? { ...input, metadata: undefined }
+    : input;
+  let object = clonePlainObject(cloneInput) as unknown as KubernetesObject;
   object.apiVersion = typeof input.apiVersion === "string" ? input.apiVersion : resource.apiVersion;
   object.kind = typeof input.kind === "string" ? input.kind : resource.kind;
   object.metadata = metadata;
+  if (resource.group === "" && resource.version === "v1" && resource.kind === "Node" && object.spec === null) object.spec = {};
+  if (resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController" && isRecord(object.spec) &&
+      isRecord(object.spec.template) && isRecord(object.spec.template.metadata) && isRecord(object.spec.template.metadata.labels)) {
+    const labels = object.spec.template.metadata.labels;
+    if (!isRecord(object.spec.selector) || Object.keys(object.spec.selector).length === 0) object.spec.selector = structuredClone(labels);
+    if (metadata.labels === undefined || Object.keys(metadata.labels).length === 0) metadata.labels = structuredClone(labels) as Record<string, string>;
+  }
   if (resource.customResourceDefinition === undefined) {
     if (resource.h2cContainerProbe !== true) dropDisabledPodProbeProtocols(object, options.previous);
     dropDisabledContainerHandlerFields(object, options.previous, {
@@ -4596,6 +4753,10 @@ export function normalizeObject(
     const scheduling = isRecord(object.scheduling) ? object.scheduling : undefined;
     validateTaintEntries(scheduling?.tolerations, "scheduling.tolerations", causes, true, resource.taintTolerationComparisonOperators);
     if (causes.length > 0) throw invalid(resource.kind, metadata.name, causes);
+  }
+  if (!options.statusOnly && ((resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController") ||
+    (resource.group === "apps" && resource.version === "v1" && resource.kind === "ReplicaSet"))) {
+    validateReplicaController(object);
   }
   if (resource.group === "apps" && resource.version === "v1" && resource.kind === "Deployment") {
     defaultDeployment(object);

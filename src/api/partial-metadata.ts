@@ -45,18 +45,28 @@ export function negotiateResponseRepresentation(
   throw new ApiError("NotAcceptable", "the requested response representation is not available");
 }
 
-export function projectPartialMetadata(value: unknown, representation: ResponseRepresentation): unknown {
+function projectMetadata(value: unknown, representation: ResponseRepresentation, owned: boolean): unknown {
   if (representation.kind === undefined || representation.kind === "Table" || representation.version === undefined || !isRecord(value) ||
       !isRecord(value.metadata) || (value.kind === "Status" && value.apiVersion === "v1")) return value;
   const apiVersion = "meta.k8s.io/" + representation.version;
   if (representation.kind === "PartialObjectMetadataList" && Array.isArray(value.items)) {
+    const itemRepresentation = { ...representation, kind: "PartialObjectMetadata" } as const;
     return {
-      apiVersion, kind: representation.kind, metadata: structuredClone(value.metadata),
-      items: value.items.map((item: unknown) => projectPartialMetadata(item, { ...representation, kind: "PartialObjectMetadata" })),
+      apiVersion, kind: representation.kind, metadata: owned ? value.metadata : structuredClone(value.metadata),
+      items: value.items.map((item: unknown) => projectMetadata(item, itemRepresentation, owned)),
     };
   }
   if (representation.kind === "PartialObjectMetadata") {
-    return { apiVersion, kind: representation.kind, metadata: structuredClone(value.metadata) };
+    return { apiVersion, kind: representation.kind, metadata: owned ? value.metadata : structuredClone(value.metadata) };
   }
   return value;
+}
+
+export function projectPartialMetadata(value: unknown, representation: ResponseRepresentation): unknown {
+  return projectMetadata(value, representation, false);
+}
+
+// The caller transfers ownership of the input and may consume the result.
+export function projectOwnedPartialMetadata(value: unknown, representation: ResponseRepresentation): unknown {
+  return projectMetadata(value, representation, true);
 }

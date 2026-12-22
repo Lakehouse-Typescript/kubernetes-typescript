@@ -7,6 +7,8 @@ import type { KubernetesObject } from "../api/types.js";
 import type { UserInfo } from "../auth/authentication.js";
 import type { AuthorizationAttributes } from "../auth/rbac-authorizer.js";
 import type { ObjectStore, StoreChange, WatchSubscription } from "../storage/object-store.js";
+import { withAbortSignal } from "../storage/abortable.js";
+import { openWatch, waitForAbort } from "../storage/watch-loop.js";
 import { isTruthy } from "./request-route.js";
 
 const flowControlGroup = "flowcontrol.apiserver.k8s.io";
@@ -22,7 +24,6 @@ const maximumLegacyListSeats = 10;
 const maximumSizeBasedListSeats = 100;
 const maximumMutatingSeats = 10;
 const bytesPerSeat = 100_000;
-const maximumCachedListBytes = 1_000_000;
 const maximumObjectBytes = 1_500_000;
 const objectsPerSeat = 100;
 const estimatedRequestServiceDurationMs = 3;
@@ -706,6 +707,7 @@ export class ApiPriorityAndFairness {
   private nominalSeatsSum = 0;
   private dispatchSequence = 0;
   private closing = false;
+  private readonly shutdown = new AbortController();
 
   constructor(
     private readonly store: ObjectStore,
@@ -754,13 +756,17 @@ export class ApiPriorityAndFairness {
     const name = objectName(priorityLevel);
     const state = this.levelState(name, priorityLevel);
     this.dispatchPending();
-    const work = await this.estimateWork(state, priorityLevel, attributes, requestUrl);
+    // Exempt traffic must remain available when storage-backed estimates are slow.
+    if (isExempt(priorityLevel)) return this.grant(state, classification.schema, priorityLevel, workEstimate(minimumRequestSeats));
+    let work: RequestWorkEstimate;
+    try {
+      work = await withAbortSignal(this.estimateWork(state, priorityLevel, attributes, requestUrl), signal);
+    } catch (error) {
+      if (signal.aborted) throw new ApiError("Timeout", "the request was canceled while waiting for API priority and fairness admission");
+      throw error;
+    }
     const seats = Math.max(work.initialSeats, work.finalSeats);
     if (signal.aborted) throw new ApiError("Timeout", "the request was canceled while waiting for API priority and fairness admission");
-    if (isExempt(priorityLevel)) {
-      return this.grant(state, classification.schema, priorityLevel, work);
-    }
-
     this.dispatchPending();
     if (!usesQueue(priorityLevel)) {
       if (state.queue.size === 0 && this.canAcquire(state, seats)) {
@@ -821,6 +827,7 @@ export class ApiPriorityAndFairness {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.shutdown.abort();
     if (this.rebalanceTimer !== undefined) clearInterval(this.rebalanceTimer);
     for (const timer of this.flowSchemaStatusRetries.values()) clearTimeout(timer);
     this.flowSchemaStatusRetries.clear();
@@ -989,12 +996,10 @@ export class ApiPriorityAndFairness {
       const matchesSingle = attributes.name !== undefined && attributes.name !== "";
       const hasSelector = (requestUrl.searchParams.get("fieldSelector") ?? "") !== "" ||
         (requestUrl.searchParams.get("labelSelector") ?? "") !== "";
-      const loadedObjects = matchesSingle ? 1
-        : readFromCache ? limitedObjects
-          : hasSelector ? Math.max(limitedObjects, Math.floor(storedObjects / 2)) : limitedObjects;
+      // A selector may scan the entire collection even when the response is limited.
+      const loadedObjects = matchesSingle ? 1 : hasSelector ? storedObjects : limitedObjects;
       const objectBytes = averageObjectBytes > 0 ? averageObjectBytes : storedObjects > 0 ? maximumObjectBytes : 0;
-      const memoryBytes = readFromCache ? Math.min(loadedObjects * objectBytes, maximumCachedListBytes)
-        : loadedObjects * objectBytes;
+      const memoryBytes = loadedObjects * objectBytes;
       return workEstimate(Math.max(minimumRequestSeats, Math.min(maximum, Math.ceil(memoryBytes / bytesPerSeat))));
     }
     let estimatedObjects: number;
@@ -1390,7 +1395,7 @@ export class ApiPriorityAndFairness {
       if (name === undefined) return;
       this.pendingFlowSchemaStatuses.delete(name);
       try {
-        const current = await this.store.get(resource, undefined, name);
+        const current = await withAbortSignal(this.store.get(resource, undefined, name, { signal: this.shutdown.signal }), this.shutdown.signal);
         if (current === undefined) {
           this.forgetFlowSchemaStatus(name);
           continue;
@@ -1428,7 +1433,8 @@ export class ApiPriorityAndFairness {
         else conditions[index] = condition;
         const updated = structuredClone(current);
         updated.status = { ...status, conditions };
-        await this.store.update(resource, updated, current.metadata.resourceVersion, { subresource: "status" });
+        this.shutdown.signal.throwIfAborted();
+        await withAbortSignal(this.store.update(resource, updated, current.metadata.resourceVersion, { subresource: "status" }), this.shutdown.signal);
       } catch (error) {
         if (error instanceof ApiError && error.reason === "NotFound") this.forgetFlowSchemaStatus(name);
         else this.retryFlowSchemaStatus(name, 1_000);
@@ -1451,7 +1457,8 @@ export class ApiPriorityAndFairness {
     while (!this.closing) {
       let subscription: WatchSubscription | undefined;
       try {
-        subscription = await this.store.watch({ resource, resourceVersion, includeInitialState: false });
+        subscription = await openWatch(this.store, { resource, resourceVersion, includeInitialState: false }, this.shutdown.signal);
+        if (this.closing) return;
         this.subscriptions.add(subscription);
         for await (const change of subscription.events) {
           if (this.closing) break;
@@ -1470,7 +1477,7 @@ export class ApiPriorityAndFairness {
       } catch {
         if (!this.closing) {
           try {
-            const snapshot = await this.store.list(resource);
+            const snapshot = await withAbortSignal(this.store.list(resource, undefined, undefined, { signal: this.shutdown.signal }), this.shutdown.signal);
             const previousNames = target === this.flowSchemas ? [...target.keys()] : [];
             this.replaceObjects(target, snapshot.items);
             resourceVersion = snapshot.revision;
@@ -1478,7 +1485,7 @@ export class ApiPriorityAndFairness {
             for (const name of previousNames) if (!target.has(name)) this.forgetFlowSchemaStatus(name);
             for (const name of this.flowSchemas.keys()) this.scheduleFlowSchemaStatus(name);
           } catch {
-            await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+            await waitForAbort(this.shutdown.signal, 1_000);
           }
         }
       } finally {
@@ -1487,7 +1494,7 @@ export class ApiPriorityAndFairness {
           this.subscriptions.delete(subscription);
         }
       }
-      if (!this.closing) await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      if (!this.closing) await waitForAbort(this.shutdown.signal, 100);
     }
   }
 }

@@ -39,20 +39,19 @@ export class PodBinder {
     }
 
     const now = new Date().toISOString();
-    const currentStatus = pod.status ?? {};
-    const nextStatus = structuredClone(currentStatus);
-    delete nextStatus.nominatedNodeName;
-    const currentConditions = Array.isArray(currentStatus.conditions)
-      ? currentStatus.conditions.filter((condition) =>
-        typeof condition !== "object" ||
-        condition === null ||
-        (condition as Record<string, unknown>).type !== "PodScheduled",
-      )
-      : [];
-    const updated: KubernetesObject = {
-      ...structuredClone(pod),
-      spec: { ...structuredClone(spec), nodeName },
-      status: {
+    if (!dryRun) {
+      const updated = structuredClone(pod);
+      const nextStatus = updated.status ?? {};
+      delete nextStatus.nominatedNodeName;
+      const currentConditions = Array.isArray(nextStatus.conditions)
+        ? nextStatus.conditions.filter((condition) =>
+          typeof condition !== "object" ||
+          condition === null ||
+          (condition as Record<string, unknown>).type !== "PodScheduled",
+        )
+        : [];
+      updated.spec = { ...updated.spec, nodeName };
+      updated.status = {
         ...nextStatus,
         conditions: [
           ...currentConditions,
@@ -64,9 +63,9 @@ export class PodBinder {
             lastTransitionTime: now,
           },
         ],
-      },
-    };
-    if (!dryRun) await this.store.update(pods, updated, pod.metadata.resourceVersion, { subresource: "binding" });
+      };
+      await this.store.update(pods, updated, pod.metadata.resourceVersion, { subresource: "binding" });
+    }
 
     return {
       apiVersion: "v1",

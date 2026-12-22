@@ -13,8 +13,10 @@ import type {
   ObjectStore,
   StoreGetOptions,
   StoreList,
+  StoreListOptions,
   StoreListPage,
   StoreListPageOptions,
+  StoreListProjection,
   StoreTransactionOperation,
   StoreUpdateOptions,
   WatchOptions,
@@ -29,6 +31,7 @@ import { addDefaultTolerations } from "./default-tolerations.js";
 import type { PodSecurityAdmission } from "./pod-security-admission.js";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
+import { clonePlainObject } from "../util/clone.js";
 
 const maxQuotaReservationAttempts = 5;
 
@@ -86,20 +89,20 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     await this.inner.close?.();
   }
 
-  currentRevision(): Promise<string> {
-    return this.inner.currentRevision();
+  currentRevision(signal?: AbortSignal): Promise<string> {
+    return this.inner.currentRevision(signal);
   }
 
   get(resource: ResourceDefinition, namespace: string | undefined, name: string, options?: StoreGetOptions): Promise<KubernetesObject | undefined> {
     return this.inner.get(resource, namespace, name, options);
   }
 
-  list(resource: ResourceDefinition, namespace?: string): Promise<StoreList> {
-    return this.inner.list(resource, namespace);
+  list(resource: ResourceDefinition, namespace?: string, projection?: StoreListProjection, options?: StoreListOptions): Promise<StoreList> {
+    return this.inner.list(resource, namespace, projection, options);
   }
 
-  listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string): Promise<StoreList> {
-    return this.inner.listAtRevision(resource, namespace, revision);
+  listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string, options?: StoreListOptions): Promise<StoreList> {
+    return this.inner.listAtRevision(resource, namespace, revision, options);
   }
 
   listPage(resource: ResourceDefinition, namespace: string | undefined, options: StoreListPageOptions): Promise<StoreListPage> {
@@ -122,7 +125,7 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
     return this.resourceQuotaController.withNamespaceLock(namespace, async () => {
       await this.validateNamespaceCreate(resource, object);
-      const prepared = structuredClone(object);
+      const prepared = clonePlainObject(object);
       initializeCreatedMetadata(resource, prepared);
       if (resource.group === "") addVolumeProtectionFinalizer(resource.kind, prepared.metadata);
       if (!options?.ingressClassAdmissionApplied) await this.defaultIngressClassAdmission?.mutateForCreate(resource, prepared);
@@ -152,7 +155,7 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
   ): Promise<KubernetesObject> {
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
     return this.resourceQuotaController.withNamespaceLock(namespace, async () => {
-      const prepared = structuredClone(object);
+      const prepared = clonePlainObject(object);
       const name = prepared.metadata.name;
       const current = typeof name === "string"
         ? await this.inner.get(resource, namespace, name)
@@ -217,7 +220,7 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
     const preparedOperations = operations.map((operation): StoreTransactionOperation => ({
       ...operation,
-      object: structuredClone(operation.object),
+      object: clonePlainObject(operation.object),
     }));
     const namespaces = [...new Set(preparedOperations.flatMap((operation) => {
       const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
@@ -290,7 +293,7 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
       const reservations = await this.resourceQuotaController.reserveWrites(mutations);
       const transactionOperations = operations.map((operation): StoreTransactionOperation => ({
         ...operation,
-        object: structuredClone(operation.object),
+        object: clonePlainObject(operation.object),
       }));
       const originalOperationsByKey = new Map(
         transactionOperations.map((operation) => [storedObjectKey(operation.resource, operation.object), operation]),

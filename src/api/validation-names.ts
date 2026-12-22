@@ -9,9 +9,9 @@ export function validQualifiedName(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 317) return false;
   const parts = value.split("/");
   if (parts.length > 2) return false;
-  const name = parts[parts.length - 1] ?? "";
+  const name = parts[parts.length - 1]!;
   if (name.length === 0 || name.length > 63 || !/^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(name)) return false;
-  return parts.length === 1 || validateDnsSubdomain(parts[0] ?? "");
+  return parts.length === 1 || validateDnsSubdomain(parts[0]!);
 }
 
 export function validPortName(value: string): boolean {

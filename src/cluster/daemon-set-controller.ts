@@ -1,5 +1,6 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ControllerObjectIndex } from "./controller-object-index.js";
 import { record } from "../api/json.js";
 import { ApiError, isNamespaceTerminating } from "../api/errors.js";
 import { toleratesTaint } from "../api/taint-toleration.js";
@@ -43,6 +44,7 @@ interface DaemonSetContext {
   selector: RecordValue;
   selectorMatches: (labels: Record<string, string>) => boolean;
   template: RecordValue;
+  podSpec: RecordValue;
 }
 
 interface NodePlacement {
@@ -72,6 +74,14 @@ function objectName(object: KubernetesObject): string | undefined {
 
 function objectNamespace(object: KubernetesObject): string | undefined {
   return stringValue(object.metadata.namespace);
+}
+
+function replaceClaimedObject(objects: KubernetesObject[], index: ControllerObjectIndex | undefined, previous: KubernetesObject, next: KubernetesObject): void {
+  if (index !== undefined) index.replace(previous, next);
+  else {
+    const position = objects.indexOf(previous);
+    if (position >= 0) objects[position] = next;
+  }
 }
 
 function stringMap(value: unknown): Record<string, string> {
@@ -144,6 +154,7 @@ function contextFor(object: KubernetesObject): DaemonSetContext {
     selector,
     selectorMatches: matches,
     template,
+    podSpec: withDefaultDaemonTolerations(templateSpec),
   };
 }
 
@@ -179,13 +190,11 @@ function withDaemonSetReference(object: KubernetesObject, context: DaemonSetCont
 
 function withoutDaemonSetReference(object: KubernetesObject, context: DaemonSetContext): KubernetesObject {
   const updated = structuredClone(object);
-  const references = Array.isArray(updated.metadata.ownerReferences)
-    ? updated.metadata.ownerReferences.filter((reference) => {
-      const candidate = record(reference);
-      return candidate?.controller !== true || candidate.kind !== "DaemonSet" ||
-        candidate.name !== context.name || candidate.uid !== context.uid;
-    })
-    : [];
+  const references = updated.metadata.ownerReferences!.filter((reference) => {
+    const candidate = record(reference);
+    return candidate?.controller !== true || candidate.kind !== "DaemonSet" ||
+      candidate.name !== context.name || candidate.uid !== context.uid;
+  });
   if (references.length === 0) delete updated.metadata.ownerReferences;
   else updated.metadata.ownerReferences = references as OwnerReference[];
   return updated;
@@ -211,8 +220,7 @@ function podIsReady(pod: KubernetesObject): boolean {
 function podIsAvailable(pod: KubernetesObject, minReadySeconds: number, now: number): boolean {
   if (!podIsReady(pod)) return false;
   if (minReadySeconds <= 0) return true;
-  const conditions = record(pod.status)?.conditions;
-  if (!Array.isArray(conditions)) return false;
+  const conditions = record(pod.status)!.conditions as unknown[];
   const condition = conditions.find((entry) => record(entry)?.type === "Ready");
   const transitionTime = stringValue(record(condition)?.lastTransitionTime);
   if (transitionTime === undefined) return false;
@@ -267,7 +275,7 @@ function requiredNodeAffinityMatches(podSpec: RecordValue, node: KubernetesObjec
   const terms = Array.isArray(required.nodeSelectorTerms) ? required.nodeSelectorTerms : [];
   if (terms.length === 0) return false;
   const labels = stringMap(node.metadata.labels);
-  const name = objectName(node) ?? "";
+  const name = objectName(node)!;
   return terms.some((rawTerm) => {
     const term = record(rawTerm);
     if (term === undefined) return false;
@@ -301,16 +309,12 @@ function withDefaultDaemonTolerations(spec: RecordValue): RecordValue {
 }
 
 function tolerates(taint: RecordValue, podSpec: RecordValue, comparisonOperators: boolean): boolean {
-  const tolerations = Array.isArray(podSpec.tolerations) ? podSpec.tolerations : [];
-  return tolerations.some((raw) => {
-    const item = record(raw);
-    if (item === undefined) return false;
-    return toleratesTaint(item, taint, comparisonOperators);
-  });
+  const tolerations = podSpec.tolerations as unknown[];
+  return tolerations.some((raw) => toleratesTaint(record(raw)!, taint, comparisonOperators));
 }
 
 function nodePlacement(context: DaemonSetContext, node: KubernetesObject, comparisonOperators: boolean): NodePlacement {
-  const podSpec = withDefaultDaemonTolerations(record(context.template.spec) ?? {});
+  const podSpec = context.podSpec;
   const requestedNode = stringValue(podSpec.nodeName);
   const name = objectName(node);
   if (requestedNode !== undefined && requestedNode !== "" && requestedNode !== name) {
@@ -340,22 +344,22 @@ function revisionName(prefix: string, hash: string): string {
   return prefix.slice(0, 253 - suffix.length) + suffix;
 }
 
-function parseIntOrPercent(value: unknown, base: number, roundUp: boolean, fallback: number): number {
+function parseIntOrPercent(value: unknown, base: number, fallback: number): number {
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
   if (typeof value !== "string") return fallback;
   const match = /^(\d+)%$/.exec(value);
   if (match === null) return fallback;
   const percentage = Number(match[1]);
-  return roundUp ? Math.ceil(base * percentage / 100) : Math.floor(base * percentage / 100);
+  return Math.ceil(base * percentage / 100);
 }
 
 function rolloutBounds(context: DaemonSetContext, desiredNodeCount: number): RolloutBounds {
-  const spec = record(context.object.spec) ?? {};
+  const spec = record(context.object.spec)!;
   const strategy = record(spec.updateStrategy) ?? {};
   const strategyType = strategy.type === "OnDelete" ? "OnDelete" : "RollingUpdate";
   const rolling = record(strategy.rollingUpdate) ?? {};
-  const maxUnavailable = parseIntOrPercent(rolling.maxUnavailable, desiredNodeCount, true, 1);
-  const maxSurge = parseIntOrPercent(rolling.maxSurge, desiredNodeCount, true, 0);
+  const maxUnavailable = parseIntOrPercent(rolling.maxUnavailable, desiredNodeCount, 1);
+  const maxSurge = parseIntOrPercent(rolling.maxSurge, desiredNodeCount, 0);
   return {
     strategy: strategyType,
     maxUnavailable: Math.min(desiredNodeCount, maxUnavailable),
@@ -376,13 +380,13 @@ function sameRevisionData(revision: KubernetesObject, data: RecordValue): boolea
   return isDeepStrictEqual(revision.data, data);
 }
 
-function revisionHash(revision: KubernetesObject): string | undefined {
+function revisionHash(revision: KubernetesObject): string {
   const labels = record(revision.metadata.labels);
   const hash = stringValue(labels?.[daemonSetHashLabel]) ??
     stringValue(labels?.[controllerRevisionHashLabel]);
   if (hash !== undefined) return hash;
-  const name = objectName(revision);
-  return name === undefined ? undefined : name.slice(name.lastIndexOf("-") + 1);
+  const name = objectName(revision)!;
+  return name.slice(name.lastIndexOf("-") + 1);
 }
 
 function controllerRevisionOwner(context: DaemonSetContext): OwnerReference {
@@ -390,8 +394,7 @@ function controllerRevisionOwner(context: DaemonSetContext): OwnerReference {
 }
 
 function podReadyCondition(pod: KubernetesObject): RecordValue | undefined {
-  const conditions = record(pod.status)?.conditions;
-  if (!Array.isArray(conditions)) return undefined;
+  const conditions = record(pod.status)!.conditions as unknown[];
   return conditions.find((condition) => {
     const item = record(condition);
     return item?.type === "Ready" && item.status === "True";
@@ -469,13 +472,15 @@ export class DaemonSetController {
     const daemonSets = daemonSetList.items
       .filter((object) => typeof object.metadata.uid === "string")
       .sort((left, right) =>
-        (objectNamespace(left) ?? "").localeCompare(objectNamespace(right) ?? "") ||
-        (objectName(left) ?? "").localeCompare(objectName(right) ?? ""));
+        objectNamespace(left)!.localeCompare(objectNamespace(right)!) ||
+        objectName(left)!.localeCompare(objectName(right)!));
     const live = new Set(daemonSets.map((object) =>
-      (objectNamespace(object) ?? "") + "/" + String(object.metadata.uid)));
+      objectNamespace(object)! + "/" + String(object.metadata.uid)));
+    const podIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(podList.items, { ownerKind: "DaemonSet" }) : undefined;
+    const revisionIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(revisionList.items, { ownerKind: "DaemonSet" }) : undefined;
     for (const listed of daemonSets) {
       try {
-        await this.reconcileDaemonSet(listed, podList.items, nodeList.items, revisionList.items, resources);
+        await this.reconcileDaemonSet(listed, podList.items, nodeList.items, revisionList.items, resources, podIndex, revisionIndex);
       } catch (error) {
         if (error instanceof ApiError && error.reason === "Conflict") throw error;
         if (isNamespaceTerminating(error)) continue;
@@ -485,14 +490,14 @@ export class DaemonSetController {
     for (const pod of podList.items) {
       const owner = controllerReference(pod);
       if (owner?.kind !== "DaemonSet" || typeof owner.uid !== "string") continue;
-      const key = (objectNamespace(pod) ?? "") + "/" + owner.uid;
+      const key = objectNamespace(pod)! + "/" + owner.uid;
       if (live.has(key)) continue;
       await this.deleteObject(pod, resources.pods);
     }
     for (const revision of revisionList.items) {
       const owner = controllerReference(revision);
       if (owner?.kind !== "DaemonSet" || typeof owner.uid !== "string") continue;
-      const key = (objectNamespace(revision) ?? "") + "/" + owner.uid;
+      const key = objectNamespace(revision)! + "/" + owner.uid;
       if (live.has(key)) continue;
       await this.deleteObject(revision, resources.revisions);
     }
@@ -504,6 +509,8 @@ export class DaemonSetController {
     nodes: KubernetesObject[],
     revisions: KubernetesObject[],
     resources: DaemonSetResources,
+    podIndex?: ControllerObjectIndex,
+    revisionIndex?: ControllerObjectIndex,
   ): Promise<void> {
     const name = objectName(listed);
     const namespace = objectNamespace(listed);
@@ -511,8 +518,8 @@ export class DaemonSetController {
     const current = await this.store.get(resources.daemonSets, namespace, name);
     if (current === undefined || current.metadata.uid !== listed.metadata.uid) return;
     const context = contextFor(current);
-    const ownedPods = await this.claimPods(context, allPods, resources);
-    const ownedRevisions = await this.claimRevisions(context, revisions, resources);
+    const ownedPods = await this.claimPods(context, allPods, resources, podIndex);
+    const ownedRevisions = await this.claimRevisions(context, revisions, resources, revisionIndex);
     if (current.metadata.deletionTimestamp !== undefined) {
       if (hasOrphanDependentsFinalizer(current)) return;
       for (const pod of ownedPods) await this.deleteObject(pod, resources.pods);
@@ -521,9 +528,13 @@ export class DaemonSetController {
     }
     const revisionResult = await this.ensureCurrentRevision(context, ownedRevisions, resources.revisions);
     const currentRevision = revisionResult.revision;
-    const hash = revisionHash(currentRevision) ?? "";
-    await this.managePods(context, ownedPods, nodes, hash, resources.pods);
-    await this.updateStatus(context, ownedPods, nodes, hash, revisionResult.collisionCount, resources);
+    const hash = revisionHash(currentRevision);
+    const placements = new Map<KubernetesObject, NodePlacement>();
+    for (const node of nodes) {
+      if (objectName(node) !== undefined) placements.set(node, nodePlacement(context, node, this.registry.taintTolerationComparisonOperators));
+    }
+    await this.managePods(context, ownedPods, nodes, hash, resources.pods, placements);
+    await this.updateStatus(context, ownedPods, nodes, hash, revisionResult.collisionCount, resources, placements);
     await this.cleanupRevisionHistory(context, currentRevision, ownedRevisions, resources.revisions);
   }
 
@@ -531,10 +542,10 @@ export class DaemonSetController {
     context: DaemonSetContext,
     allPods: KubernetesObject[],
     resources: DaemonSetResources,
+    index?: ControllerObjectIndex,
   ): Promise<KubernetesObject[]> {
     const owned: KubernetesObject[] = [];
-    for (let index = 0; index < allPods.length; index += 1) {
-      const pod = allPods[index] as KubernetesObject;
+    for (const pod of index?.candidates(context.namespace, context.uid) ?? allPods) {
       if (objectNamespace(pod) !== context.namespace) continue;
       const owner = controllerReference(pod);
       if (ownedByDaemonSet(pod, context)) {
@@ -542,7 +553,7 @@ export class DaemonSetController {
         else {
           const released = withoutDaemonSetReference(pod, context);
           const saved = await this.store.update(resources.pods, released, pod.metadata.resourceVersion);
-          allPods[index] = saved;
+          replaceClaimedObject(allPods, index, pod, saved);
         }
         continue;
       }
@@ -555,7 +566,7 @@ export class DaemonSetController {
         withDaemonSetReference(pod, context),
         pod.metadata.resourceVersion,
       );
-      allPods[index] = saved;
+      replaceClaimedObject(allPods, index, pod, saved);
       owned.push(saved);
     }
     return owned;
@@ -565,10 +576,10 @@ export class DaemonSetController {
     context: DaemonSetContext,
     allRevisions: KubernetesObject[],
     resources: DaemonSetResources,
+    index?: ControllerObjectIndex,
   ): Promise<KubernetesObject[]> {
     const owned: KubernetesObject[] = [];
-    for (let index = 0; index < allRevisions.length; index += 1) {
-      const revision = allRevisions[index] as KubernetesObject;
+    for (const revision of index?.candidates(context.namespace, context.uid) ?? allRevisions) {
       if (objectNamespace(revision) !== context.namespace) continue;
       const owner = controllerReference(revision);
       if (ownedByDaemonSet(revision, context)) {
@@ -585,7 +596,7 @@ export class DaemonSetController {
         withDaemonSetReference(revision, context),
         revision.metadata.resourceVersion,
       );
-      allRevisions[index] = saved;
+      replaceClaimedObject(allRevisions, index, revision, saved);
       owned.push(saved);
     }
     return owned;
@@ -694,13 +705,12 @@ export class DaemonSetController {
     nodes: KubernetesObject[],
     currentHash: string,
     podResource: ResourceDefinition,
+    placements: ReadonlyMap<KubernetesObject, NodePlacement>,
   ): Promise<void> {
     const nodeByName = new Map(nodes.flatMap((node) => {
       const name = objectName(node);
       return name === undefined ? [] : [[name, node] as const];
     }));
-    const placements = new Map<string, NodePlacement>();
-    for (const [name, node] of nodeByName) placements.set(name, nodePlacement(context, node, this.registry.taintTolerationComparisonOperators));
     const groups = new Map<string, KubernetesObject[]>();
     for (const pod of pods) {
       const name = podNodeName(pod);
@@ -713,7 +723,8 @@ export class DaemonSetController {
       groups.set(name, group);
     }
     for (const [name, group] of groups) {
-      const placement = placements.get(name);
+      const node = nodeByName.get(name);
+      const placement = node === undefined ? undefined : placements.get(node);
       if (placement === undefined || !placement.shouldContinue) {
         for (const pod of group) {
           if (pod.metadata.deletionTimestamp === undefined) await this.deleteObject(pod, podResource);
@@ -722,7 +733,7 @@ export class DaemonSetController {
     }
 
     const desiredNodes = [...nodeByName.entries()]
-      .filter(([name]) => placements.get(name)?.shouldRun === true)
+      .filter(([, node]) => placements.get(node)?.shouldRun === true)
       .map(([name, node]) => ({ name, node }));
     const bounds = rolloutBounds(context, desiredNodes.length);
     const now = Date.now();
@@ -789,16 +800,14 @@ export class DaemonSetController {
     resource: ResourceDefinition,
   ): Promise<boolean> {
     const templateMetadata = record(context.template.metadata) ?? {};
-    const templateSpec = record(context.template.spec) ?? {};
     const labels = stringMap(templateMetadata.labels);
     labels[daemonSetHashLabel] = revision;
     const annotations = stringMap(templateMetadata.annotations);
-    const nodeName = objectName(node);
-    if (nodeName === undefined) return false;
+    const nodeName = objectName(node)!;
     const suffix = randomUUID().replaceAll("-", "").slice(0, 10);
     const maximumPrefixLength = 253 - suffix.length - 1;
     const prefix = (context.name + "-").slice(0, maximumPrefixLength);
-    const spec = withDefaultDaemonTolerations(templateSpec);
+    const spec = structuredClone(context.podSpec);
     spec.restartPolicy = typeof spec.restartPolicy === "string" ? spec.restartPolicy : "Always";
     const serviceAccountName = stringValue(spec.serviceAccountName) ??
       stringValue(spec.serviceAccount) ??
@@ -839,6 +848,7 @@ export class DaemonSetController {
     currentHash: string,
     collisionCount: number | undefined,
     resources: DaemonSetResources,
+    placements: ReadonlyMap<KubernetesObject, NodePlacement>,
   ): Promise<void> {
     const groups = new Map<string, KubernetesObject[]>();
     for (const pod of pods) {
@@ -858,7 +868,7 @@ export class DaemonSetController {
     for (const node of nodes) {
       const name = objectName(node);
       if (name === undefined) continue;
-      const placement = nodePlacement(context, node, this.registry.taintTolerationComparisonOperators);
+      const placement = placements.get(node)!;
       const scheduled = (groups.get(name) ?? []).filter((pod) =>
         !podIsTerminal(pod) && pod.metadata.deletionTimestamp === undefined);
       if (placement.shouldRun) {
@@ -913,9 +923,7 @@ export class DaemonSetController {
       const parsed = timestamp === undefined ? NaN : Date.parse(timestamp);
       return [Number.isFinite(parsed) ? parsed : Date.now()] as number[];
     });
-    const earliestDue = transitionTimes.length === 0
-      ? Date.now() + context.minReadySeconds * 1_000
-      : Math.min(...transitionTimes) + context.minReadySeconds * 1_000;
+    const earliestDue = Math.min(...transitionTimes) + context.minReadySeconds * 1_000;
     const delay = Math.min(2_147_483_647, Math.max(50, earliestDue - Date.now() + 50));
     const timer = setTimeout(() => {
       this.availabilityTimers.delete(key);

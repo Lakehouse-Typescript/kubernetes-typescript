@@ -8,7 +8,7 @@ export function ipFamily(address: string): IpFamily | undefined {
 }
 
 export function ipAddressNumber(address: string): { family: IpFamily; value: bigint } | undefined {
-  const plainAddress = address.split("%")[0] ?? address;
+  const plainAddress = address.split("%")[0]!;
   const family = ipFamily(plainAddress);
   if (family === undefined) return undefined;
   if (family === 4) {
@@ -23,8 +23,8 @@ export function ipAddressNumber(address: string): { family: IpFamily; value: big
   const tail = normalized.slice(lastColon + 1);
   if (tail.includes(".")) {
     const octets = tail.split(".").map(Number);
-    const high = ((octets[0] ?? 0) << 8) | (octets[1] ?? 0);
-    const low = ((octets[2] ?? 0) << 8) | (octets[3] ?? 0);
+    const high = (octets[0]! << 8) | octets[1]!;
+    const low = (octets[2]! << 8) | octets[3]!;
     normalized = `${normalized.slice(0, lastColon + 1)}${high.toString(16)}:${low.toString(16)}`;
   }
   const compression = normalized.indexOf("::");

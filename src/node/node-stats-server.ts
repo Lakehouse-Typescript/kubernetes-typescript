@@ -19,6 +19,8 @@ import { serveSystemLogs } from "./system-log-server.js";
 import { isAbsolute } from "node:path";
 
 type JsonRecord = Record<string, unknown>;
+interface SummarySample { observedAt: number; value: JsonRecord; resourceMetricsAvailable: boolean }
+const summaryCacheDurationMs = 5_000;
 type NodeStatsHttpServer = HttpServer | HttpsServer;
 
 function writeNodeStreamError(socket: Duplex, code: number, message: string): void {
@@ -110,14 +112,18 @@ export class NodeStatsServer {
   private readonly systemLogDirectory: string;
   private readonly enableSystemLogHandler: boolean;
   private readonly enableDebuggingHandlers: boolean;
-  private summaryCache?: { observedAt: number; value: JsonRecord; resourceMetricsAvailable: boolean };
-  private summaryInFlight?: Promise<JsonRecord>;
+  private summaryCache?: SummarySample;
+  private summaryInFlight?: Promise<SummarySample>;
+  private resourceSummaryCache?: SummarySample;
+  private resourceSummaryInFlight?: Promise<SummarySample>;
+  private summaryCacheExpiry?: NodeJS.Timeout;
+  private summaryGeneration = 0;
   private readonly activeUpgradeSockets = new Set<Duplex>();
   private server?: NodeStatsHttpServer;
 
   constructor(
     options: NodeStatsServerOptions,
-    private readonly summary: () => JsonRecord | Promise<JsonRecord>,
+    private readonly summary: (resourceMetricsOnly?: boolean) => JsonRecord | Promise<JsonRecord>,
     private readonly volumeStats: () => CsiVolumeStats[],
     private readonly resolveStreamUrl?: (request: PodStreamingRequest) => Promise<string>,
     private readonly resolveContainerLogs?: (namespace: string, name: string, uid: string | undefined, container: string,
@@ -194,6 +200,10 @@ export class NodeStatsServer {
   }
 
   close(): void {
+    this.summaryGeneration++;
+    this.summaryInFlight = undefined;
+    this.resourceSummaryInFlight = undefined;
+    this.clearSummaryCache();
     this.tlsReloader?.stop();
     const server = this.server;
     this.server = undefined;
@@ -301,18 +311,50 @@ export class NodeStatsServer {
     }
   }
 
-  private async currentSummary(): Promise<JsonRecord> {
-    if (this.summaryCache !== undefined && Date.now() - this.summaryCache.observedAt < 5_000) {
-      return this.summaryCache.value;
+  private clearSummaryCache(): void {
+    if (this.summaryCacheExpiry !== undefined) clearTimeout(this.summaryCacheExpiry);
+    this.summaryCacheExpiry = undefined;
+    this.summaryCache = undefined;
+    this.resourceSummaryCache = undefined;
+  }
+
+  private async currentSummary(resourceMetricsOnly = false): Promise<SummarySample> {
+    const generation = this.summaryGeneration;
+    if (this.summaryCache !== undefined) {
+      if (Date.now() - this.summaryCache.observedAt < summaryCacheDurationMs) return this.summaryCache;
+      this.clearSummaryCache();
     }
     if (this.summaryInFlight !== undefined) return this.summaryInFlight;
-    const request = Promise.resolve().then(() => this.summary()).then((value) => {
-      this.summaryCache = { observedAt: Date.now(), value, resourceMetricsAvailable: this.resourceMetricsAvailable() };
-      return value;
+    if (resourceMetricsOnly) {
+      if (this.resourceSummaryCache !== undefined) {
+        if (Date.now() - this.resourceSummaryCache.observedAt < summaryCacheDurationMs) return this.resourceSummaryCache;
+        this.clearSummaryCache();
+      }
+      if (this.resourceSummaryInFlight !== undefined) return this.resourceSummaryInFlight;
+    } else if (this.resourceSummaryInFlight !== undefined) {
+      // Finish the smaller sample before starting a full one.
+      try { await this.resourceSummaryInFlight; } catch {}
+      if (generation !== this.summaryGeneration) throw new Error("node stats server closed");
+      return this.currentSummary();
+    }
+    const request = Promise.resolve().then(() => this.summary(resourceMetricsOnly)).then((value) => {
+      const sample = { observedAt: Date.now(), value, resourceMetricsAvailable: this.resourceMetricsAvailable() };
+      if (generation === this.summaryGeneration) {
+        this.clearSummaryCache();
+        if (resourceMetricsOnly) this.resourceSummaryCache = sample;
+        else this.summaryCache = sample;
+        this.summaryCacheExpiry = setTimeout(() => this.clearSummaryCache(), summaryCacheDurationMs);
+        this.summaryCacheExpiry.unref();
+      }
+      return sample;
     }).finally(() => {
-      this.summaryInFlight = undefined;
+      if (generation === this.summaryGeneration) {
+        if (resourceMetricsOnly) this.resourceSummaryInFlight = undefined;
+        else this.summaryInFlight = undefined;
+      }
     });
-    this.summaryInFlight = request;
+    if (resourceMetricsOnly) this.resourceSummaryInFlight = request;
+    else this.summaryInFlight = request;
     return request;
   }
 
@@ -401,8 +443,9 @@ export class NodeStatsServer {
         return;
       }
       if (url.pathname === "/stats/summary") {
-        const summary = await this.currentSummary();
-        if (url.searchParams.get("only_cpu_and_memory") === "true") {
+        const onlyCpuAndMemory = url.searchParams.get("only_cpu_and_memory") === "true";
+        const { value: summary } = await this.currentSummary(onlyCpuAndMemory);
+        if (onlyCpuAndMemory) {
           const source = summary as JsonRecord;
           const node = record(source.node) ?? {};
           const pods = Array.isArray(source.pods) ? source.pods : [];
@@ -447,8 +490,8 @@ export class NodeStatsServer {
       if (url.pathname === "/metrics/resource") {
         let metrics: string;
         try {
-          const summary = await this.currentSummary();
-          metrics = resourceMetrics(summary, this.summaryCache?.resourceMetricsAvailable !== true);
+          const sample = await this.currentSummary(true);
+          metrics = resourceMetrics(sample.value, !sample.resourceMetricsAvailable);
         } catch (error) {
           console.error("node resource metrics collection failed", error);
           metrics = resourceMetrics(undefined, true);

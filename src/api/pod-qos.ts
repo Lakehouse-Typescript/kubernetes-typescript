@@ -27,7 +27,7 @@ function requirementsQos(value: unknown): PodQosClass {
     if (current === "Burstable" || (qos !== undefined && qos !== current)) return "Burstable";
     qos = current;
   }
-  return qos ?? "BestEffort";
+  return qos!;
 }
 
 export function computePodQosClass(pod: KubernetesObject, options: PodQosOptions = {}): PodQosClass {

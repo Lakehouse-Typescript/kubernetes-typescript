@@ -9,6 +9,8 @@ import type { TopologyManager } from "./topology-manager.js";
 import type { MemoryPlan } from "./memory-manager.js";
 import type { DevicePlan } from "./device-manager.js";
 import { checkpointDigest, writeResourceCheckpoint } from "./resource-checkpoint.js";
+import { CpuManagerAdmissionError } from '../error-definitions.js';
+
 
 export interface CpuManagerConfiguration {
   policy?: "none" | "static";
@@ -42,14 +44,7 @@ const optionNames = new Map<string, keyof CpuPolicyOptions>([
 const alphaOptions = new Set(["align-by-socket", "distribute-cpus-across-cores"]);
 const betaOptions = new Set(["distribute-cpus-across-numa"]);
 
-export class CpuManagerAdmissionError extends Error {
-  readonly reason: string;
-  constructor(message: string) {
-    super(message);
-    this.name = "CpuManagerAdmissionError";
-    this.reason = message.startsWith("SMT Alignment Error") ? "SMTAlignmentError" : "UnexpectedAdmissionError";
-  }
-}
+export { CpuManagerAdmissionError } from '../error-definitions.js';
 
 function policyOptions(config: CpuManagerConfiguration): CpuPolicyOptions {
   const result: CpuPolicyOptions = {
@@ -177,7 +172,7 @@ export class CpuManager {
     const entries = new Map<string, Map<string, Set<number>>>();
     const pools = new Map<string, Set<number>>();
     const assigned = new Set<number>();
-    for (const [uid, containers] of Object.entries(record(data.entries) ?? {})) {
+    for (const [uid, containers] of Object.entries(record(data.entries)!)) {
       const values = record(containers);
       if (values === undefined) throw new Error("Invalid CPU Manager checkpoint entries");
       const pod = new Map<string, Set<number>>();
@@ -211,7 +206,7 @@ export class CpuManager {
       for (const cpu of podCpus) assigned.add(cpu);
       entries.set(uid, pod);
     }
-    for (const uid of Object.keys(record(data.podPools) ?? {})) {
+    for (const uid of Object.keys(record(data.podPools)!)) {
       if (!entries.has(uid)) throw new Error("CPU Manager checkpoint has an orphaned Pod pool");
     }
     this.entries = entries;
@@ -254,7 +249,7 @@ export class CpuManager {
       const unit = this.options.fullPhysicalCpusOnly ? this.topology.cpusPerCore : 1;
       if (this.options.fullPhysicalCpusOnly) {
         const incomplete = new Set([...this.topology.cpus.values()].filter((cpu) => !aligned.has(cpu.id)).map((cpu) => cpu.core));
-        for (const id of aligned) if (incomplete.has(this.topology.cpus.get(id)?.core ?? "")) aligned.delete(id);
+        for (const id of aligned) if (incomplete.has(this.topology.cpus.get(id)!.core)) aligned.delete(id);
       }
       const alignedCount = Math.floor(Math.min(count, aligned.size) / unit) * unit;
       const result = this.topology.take(aligned, alignedCount, this.options);
@@ -405,7 +400,7 @@ export class CpuManager {
   exclusiveCpus(pod: KubernetesObject, container: string): number[] {
     const uid = pod.metadata.uid;
     if (uid === undefined || !this.hasExclusiveContainer(pod, container)) return [];
-    return [...(this.entries.get(uid)?.get(container) ?? [])].sort((a, b) => a - b);
+    return [...this.entries.get(uid)!.get(container)!].sort((a, b) => a - b);
   }
 
   podCpus(uid: string): number[] {

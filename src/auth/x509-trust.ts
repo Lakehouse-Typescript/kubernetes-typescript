@@ -55,8 +55,7 @@ export function certificateChainTrustedBy(socket: TLSSocket, authorities: Certif
   let trusted = false;
 
   for (let index = 0; index < chain.length; index += 1) {
-    const certificate = chain[index];
-    if (certificate === undefined) continue;
+    const certificate = chain[index]!;
     if (trustedCertificates.has(certificate.raw.toString("base64"))) {
       trusted = true;
       break;

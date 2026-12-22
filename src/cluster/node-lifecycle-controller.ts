@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
 import { records } from "../api/json.js";
-import type { ResourceRegistry } from "../api/resources.js";
+import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
-import type { ObjectStore } from "../storage/object-store.js";
+import type { ObjectStore, StoreListProjection } from "../storage/object-store.js";
+import { openStoreListSnapshot } from "../storage/list-snapshot.js";
 import { waitForAbort } from "../storage/watch-loop.js";
 import { nodeNotReady, nodeUnreachable } from "./default-tolerations.js";
 
@@ -16,6 +17,14 @@ const pressureTaints = [
 ] as const;
 const monitoredConditions = ["Ready", "MemoryPressure", "DiskPressure", "PIDPressure"];
 const scheduleKeys = new Set([nodeNotReady, nodeUnreachable, ...pressureTaints.map(([, key]) => key), prefix + "unschedulable"]);
+const nodeFields: StoreListProjection = {
+  metadataFields: ["name", "uid", "resourceVersion", "creationTimestamp", "labels"],
+  specFields: ["taints", "unschedulable"], statusFields: ["conditions"],
+};
+const podFields: StoreListProjection = {
+  metadataFields: ["name", "namespace", "uid", "resourceVersion"], specFields: ["nodeName"], statusFields: ["phase", "conditions"],
+};
+const leaseFields: StoreListProjection = { metadataFields: [], specFields: ["renewTime"] };
 
 function readyCondition(node: KubernetesObject): Record<string, unknown> | undefined {
   return records(node.status?.conditions).find((condition) => condition.type === "Ready");
@@ -28,6 +37,19 @@ function zoneKey(node: KubernetesObject): string {
 
 function conflict(error: unknown): boolean {
   return error instanceof ApiError && (error.reason === "Conflict" || error.reason === "NotFound");
+}
+
+async function nodeLeaseTimes(store: ObjectStore, resource: ResourceDefinition): Promise<Map<string, number>> {
+  const snapshot = await openStoreListSnapshot(store, resource, "kube-node-lease", { limit: 1_000 });
+  const times = new Map<string, number>();
+  for await (const page of snapshot.pages) {
+    for (const lease of page) {
+      const name = lease.metadata.name, renew = lease.spec?.renewTime;
+      const time = typeof renew === "string" ? Date.parse(renew) : NaN;
+      if (name !== undefined && Number.isFinite(time)) times.set(name, time);
+    }
+  }
+  return times;
 }
 
 interface Probe { heartbeat: unknown; lease: number | undefined; observedAt: number; hasReady: boolean; uid: string | undefined }
@@ -65,7 +87,8 @@ export class NodeLifecycleController {
     const pods = this.registry.getByPlural("pods");
     if (!nodes || !leases || !pods) throw new Error("Node lifecycle requires Nodes, Leases and Pods");
     const now = this.now(), timestamp = new Date(now).toISOString();
-    const list = (await this.store.list(nodes)).items;
+    const list = (await this.store.list(nodes, undefined, nodeFields)).items;
+    const leaseTimes = list.length === 0 ? new Map<string, number>() : await nodeLeaseTimes(this.store, leases);
     const live = new Set<string>();
     const usable: KubernetesObject[] = [];
     for (const node of list) {
@@ -73,9 +96,7 @@ export class NodeLifecycleController {
       if (!name) continue;
       live.add(name);
       const ready = readyCondition(node);
-      const lease = await this.store.get(leases, "kube-node-lease", name);
-      const renew = lease?.spec?.renewTime;
-      const leaseTime = typeof renew === "string" && Number.isFinite(Date.parse(renew)) ? Date.parse(renew) : undefined;
+      const leaseTime = leaseTimes.get(name);
       const heartbeat = ready?.lastHeartbeatTime;
       let probe = this.probes.get(name);
       if (!probe || probe.uid !== node.metadata.uid || probe.hasReady !== (ready !== undefined)) {
@@ -89,8 +110,20 @@ export class NodeLifecycleController {
         if (leaseTime !== undefined && (probe.lease === undefined || leaseTime > probe.lease)) probe.lease = leaseTime;
       }
       const grace = ready ? this.options.monitorGraceMs ?? 50_000 : this.options.startupGraceMs ?? 60_000;
-      const updated = structuredClone(node);
       if (now - probe.observedAt > grace && ready?.status !== "Unknown") {
+        // A Lease may renew while earlier Nodes are being updated.
+        const lease = await this.store.get(leases, "kube-node-lease", name, { projection: leaseFields });
+        const renew = lease?.spec?.renewTime;
+        const confirmed = typeof renew === "string" ? Date.parse(renew) : NaN;
+        if (Number.isFinite(confirmed) && (probe.lease === undefined || confirmed > probe.lease)) {
+          probe.lease = confirmed;
+          probe.observedAt = now;
+        }
+      }
+      if (now - probe.observedAt > grace && ready?.status !== "Unknown") {
+        const current = await this.current(nodes, node);
+        if (current === undefined) continue;
+        const updated = structuredClone(current);
         const conditions = records(updated.status?.conditions);
         for (const type of monitoredConditions) {
           const index = conditions.findIndex((condition) => condition.type === type);
@@ -171,22 +204,34 @@ export class NodeLifecycleController {
         }
       }
       if (!isDeepStrictEqual(oldTaints, taints)) {
-        const updated = { ...node, spec: { ...node.spec, taints } };
-        try { await this.store.update(nodes, updated, node.metadata.resourceVersion); }
+        const current = await this.current(nodes, node);
+        if (current === undefined) continue;
+        const updated = { ...current, spec: { ...current.spec, taints } };
+        try { await this.store.update(nodes, updated, current.metadata.resourceVersion); }
         catch (error) { if (!conflict(error)) throw error; }
       }
     }
     if (unhealthy.size === 0) return;
-    for (const pod of (await this.store.list(pods)).items) {
+    for (const pod of (await this.store.list(pods, undefined, podFields)).items) {
       if (typeof pod.spec?.nodeName !== "string" || !unhealthy.has(pod.spec.nodeName) ||
         pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed") continue;
       const conditions = records(pod.status?.conditions);
       const index = conditions.findIndex((condition) => condition.type === "Ready");
       if (index < 0 || conditions[index]?.status === "False") continue;
       conditions[index] = { ...conditions[index], status: "False", reason: "NodeNotReady", lastTransitionTime: timestamp };
+      const current = await this.current(pods, pod);
+      if (current === undefined) continue;
       try {
-        await this.store.update(pods, { ...pod, status: { ...pod.status, conditions } }, pod.metadata.resourceVersion);
+        await this.store.update(pods, { ...current, status: { ...current.status, conditions } }, current.metadata.resourceVersion);
       } catch (error) { if (!conflict(error)) throw error; }
     }
+  }
+
+  private async current(resource: ResourceDefinition, snapshot: KubernetesObject): Promise<KubernetesObject | undefined> {
+    const name = snapshot.metadata.name;
+    if (name === undefined) return undefined;
+    const object = await this.store.get(resource, resource.namespaced ? snapshot.metadata.namespace : undefined, name);
+    return object !== undefined && object.metadata.uid === snapshot.metadata.uid &&
+      object.metadata.resourceVersion === snapshot.metadata.resourceVersion ? object : undefined;
   }
 }

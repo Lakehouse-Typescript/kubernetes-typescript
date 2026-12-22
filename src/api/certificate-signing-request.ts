@@ -25,7 +25,7 @@ function pemBlocks(input: Buffer, expected: string): Buffer[] {
   const pattern = /-----BEGIN ([A-Z0-9 ]+)-----\r?\n([\s\S]*?)-----END \1-----/g;
   for (const match of input.toString("utf8").matchAll(pattern)) {
     if (match[1] !== expected) throw new Error("expected " + expected + " PEM block");
-    const lines = (match[2] ?? "").split(/\r?\n/);
+    const lines = match[2]!.split(/\r?\n/);
     if (expected === "CERTIFICATE" && lines.some((line) => line.includes(":"))) throw new Error("PEM headers are forbidden");
     const data = lines.filter((line) => !line.includes(":"));
     result.push(bytes(data.join("").replace(/\s/g, "")));

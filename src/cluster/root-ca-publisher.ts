@@ -22,13 +22,14 @@ export class RootCaPublisher {
   constructor(
     private readonly store: ObjectStore,
     private readonly registry: ResourceRegistry,
-    private readonly bundle: string,
+    private readonly bundle: string | undefined,
     private readonly onError: (error: unknown) => void = (error) => console.error("root CA publication failed", error),
   ) {
-    validateRootCaBundle(bundle);
+    if (bundle !== undefined) validateRootCaBundle(bundle);
   }
 
   async run(signal: AbortSignal): Promise<void> {
+    if (this.bundle === undefined) return;
     const namespaces = this.registry.getByPlural("namespaces");
     const configMaps = this.registry.getByPlural("configmaps");
     if (namespaces === undefined || configMaps === undefined) return;
@@ -58,13 +59,15 @@ export class RootCaPublisher {
   }
 
   async reconcile(namespaceName: string): Promise<void> {
+    const bundle = this.bundle;
+    if (bundle === undefined) return;
     const namespaces = this.registry.getByPlural("namespaces");
     const configMaps = this.registry.getByPlural("configmaps");
     if (namespaces === undefined || configMaps === undefined) return;
     const namespace = await this.store.get(namespaces, undefined, namespaceName);
     if (namespace === undefined || namespace.metadata.deletionTimestamp !== undefined || namespace.status?.phase === "Terminating") return;
     const current = await this.store.get(configMaps, namespaceName, configMapName);
-    const data = { "ca.crt": this.bundle };
+    const data = { "ca.crt": bundle };
     if (current === undefined) {
       try {
         await this.store.create(configMaps, {

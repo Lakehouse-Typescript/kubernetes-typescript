@@ -503,9 +503,7 @@ export class SnapshotCommonController {
       throw new Error("VolumeGroupSnapshotContent source does not match dynamic or pre-provisioned binding");
     }
     if (expectedVolumeHandles !== undefined) {
-      const actualVolumeHandles = Array.isArray(volumeHandles)
-        ? volumeHandles.filter((handle): handle is string => typeof handle === "string")
-        : [];
+      const actualVolumeHandles = strings(volumeHandles);
       const actualVolumeHandleSet = new Set(actualVolumeHandles);
       const actualClassName = string(content.spec?.volumeGroupSnapshotClassName);
       const requestedClassName = string(groupSnapshot.spec?.volumeGroupSnapshotClassName);

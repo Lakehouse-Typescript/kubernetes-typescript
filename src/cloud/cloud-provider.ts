@@ -3,6 +3,8 @@ import { isAbsolute } from "node:path";
 import { record } from "../api/json.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { CloudNodeAddress } from "./node-addresses.js";
+import { CloudProviderError } from '../error-definitions.js';
+
 
 export interface InstanceMetadata {
   providerID: string;
@@ -42,11 +44,7 @@ export interface CloudProvider {
   };
 }
 
-export class CloudProviderError extends Error {
-  constructor(readonly code: string, message: string) {
-    super(message);
-  }
-}
+export { CloudProviderError } from '../error-definitions.js';
 
 export class UnixCloudProvider {
   constructor(private readonly socket: string, private readonly timeoutMs = 30_000) {

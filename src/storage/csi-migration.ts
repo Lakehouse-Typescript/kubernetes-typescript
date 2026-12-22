@@ -41,6 +41,10 @@ function migrationFor(source: JsonRecord): Migration | undefined {
   return migrations.find((migration) => record(source[migration.source]) !== undefined);
 }
 
+export function isMigratableInTreeVolume(source: JsonRecord): boolean {
+  return migrationFor(source) !== undefined;
+}
+
 export function csiDriverForProvisioner(provisioner: string): string {
   return migrations.find((migration) => migration.provisioner === provisioner)?.driver ?? provisioner;
 }

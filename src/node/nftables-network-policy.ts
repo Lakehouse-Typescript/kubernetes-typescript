@@ -6,6 +6,7 @@ import {
   type NetworkPolicyBackend, type NetworkPolicyAgentOptions, type NetworkPolicyPolicyState,
 } from "./network-policy-agent.js";
 import { runCommand } from "./service-proxy.js";
+import { shareNetworkPolicyChains } from "./network-policy-chains.js";
 
 const tableName = "kubernetes_typescript_policy";
 const hooks = [
@@ -85,6 +86,7 @@ export function renderNftNetworkPolicy(plan: NetfilterPlan, exists: boolean): st
 }
 
 export class LinuxNftablesNetworkPolicyBackend implements NetworkPolicyBackend {
+  readonly podProjection = "network-policy" as const;
   constructor(private readonly binary = "nft") {}
 
   async sync(
@@ -93,7 +95,7 @@ export class LinuxNftablesNetworkPolicyBackend implements NetworkPolicyBackend {
   ): Promise<void> {
     if (process.platform !== "linux") throw new Error("the nftables NetworkPolicy backend requires Linux");
     const plans = ([4, 6] as const).map((family) =>
-      buildNetworkPolicyPlan(family, policies, namespaces, pods, nodeAddresses, nodeName));
+      shareNetworkPolicyChains(buildNetworkPolicyPlan(family, policies, namespaces, pods, nodeAddresses, nodeName)));
     const output = JSON.parse(await runCommand(this.binary, ["--json", "list", "tables"])) as unknown;
     const tables = records(record(output)?.nftables).flatMap((entry) => {
       const table = record(entry.table);
@@ -131,6 +133,7 @@ export function createLinuxNetworkPolicyBackend(
   const selected = mode === "nftables" ? nftables : iptables;
   let migrated = false;
   return {
+    podProjection: selected.podProjection,
     async sync(policies, namespaces, pods, addresses, nodeName) {
       await selected.sync(policies, namespaces, pods, addresses, nodeName);
       if (migrated) return;

@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import protobuf from "protobufjs";
 import { canonicalJson, record } from "./json.js";
+import { supportsKubernetesProtobuf, supportsKubernetesProtobufList } from "./kubernetes-protobuf-index.js";
+export { kubernetesJsonListItemNormalizer, normalizeKubernetesJsonTimes } from "./kubernetes-json-times.js";
+export { supportsKubernetesProtobuf, supportsKubernetesProtobufList } from "./kubernetes-protobuf-index.js";
 
 interface ProtobufCatalog {
   schema: protobuf.INamespace;
@@ -181,58 +184,6 @@ function timestampMessage(value: unknown, micro: boolean): Record<string, unknow
   return { seconds: String(Math.floor(milliseconds / 1000)), nanos };
 }
 
-function jsonTime(value: unknown, micro: boolean): unknown {
-  if (typeof value !== "string") return value;
-  const match = /^(.*?)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
-  if (match === null) return value;
-  const milliseconds = Date.parse((match[1] ?? "") + (match[3] ?? ""));
-  if (!Number.isFinite(milliseconds)) return value;
-  const date = new Date(milliseconds).toISOString().replace(/\.\d{3}Z$/, "");
-  return date + (micro ? "." + (match[2] ?? "").padEnd(6, "0").slice(0, 6) : "") + "Z";
-}
-
-function normalizeMessageTimes(type: protobuf.Type, value: unknown): unknown {
-  const name = type.fullName.slice(1);
-  if (name === metaPrefix + "Time" || name === metaPrefix + "MicroTime") return jsonTime(value, name.endsWith("MicroTime"));
-  const source = record(value);
-  if (source === undefined || name === metaPrefix + "FieldsV1" || name === "k8s.io.apimachinery.pkg.runtime.RawExtension") return value;
-  const jsonFields = schemas().fields[name];
-  let result = source;
-  for (const field of type.fieldsArray) {
-    if (!(field.resolvedType instanceof protobuf.Type)) continue;
-    const jsonField = jsonFields?.[field.name];
-    if (jsonField?.inline === true) {
-      const normalized = normalizeMessageTimes(field.resolvedType, result);
-      if (normalized !== result && record(normalized) !== undefined) result = normalized as Record<string, unknown>;
-      continue;
-    }
-    const key = jsonField?.name ?? field.name;
-    const entry = source[key];
-    if (entry === undefined || entry === null) continue;
-    let normalized: unknown = entry;
-    if (field.map && record(entry) !== undefined) {
-      const values = record(entry)!;
-      const mapped = Object.fromEntries(Object.entries(values).map(([key, item]) => [key, normalizeMessageTimes(field.resolvedType as protobuf.Type, item)]));
-      if (Object.keys(values).some((key) => values[key] !== mapped[key])) normalized = mapped;
-    } else if (field.repeated && Array.isArray(entry)) {
-      const mapped = entry.map((item) => normalizeMessageTimes(field.resolvedType as protobuf.Type, item));
-      if (entry.some((item, index) => item !== mapped[index])) normalized = mapped;
-    } else {
-      normalized = normalizeMessageTimes(field.resolvedType, entry);
-    }
-    if (normalized !== entry) result = { ...result, [key]: normalized };
-  }
-  return result;
-}
-
-export function normalizeKubernetesJsonTimes(value: unknown): unknown {
-  const object = record(value);
-  if (typeof object?.apiVersion !== "string" || typeof object.kind !== "string") return value;
-  const { root, types } = schemas();
-  const name = types[object.apiVersion + "/" + object.kind];
-  return name === undefined ? value : normalizeMessageTimes(root.lookupType(name), value);
-}
-
 function durationNanoseconds(value: unknown): string {
   if (typeof value !== "string") return "0";
   const negative = value.startsWith("-");
@@ -254,8 +205,61 @@ function durationNanoseconds(value: unknown): string {
   return String(negative ? -result : result);
 }
 
+interface MessageFieldPlan {
+  field: protobuf.Field;
+  key: string;
+  inline: boolean;
+}
+const messagePlans = new WeakMap<protobuf.Type, MessageFieldPlan[]>();
+const typeNames = new WeakMap<protobuf.Type, string>();
+
+function messageTypeName(type: protobuf.Type): string {
+  let name = typeNames.get(type);
+  if (name === undefined) {
+    name = type.fullName.slice(1);
+    typeNames.set(type, name);
+  }
+  return name;
+}
+
+// Resolve JSON field names once per Protobuf type.
+function messagePlan(type: protobuf.Type, name: string): MessageFieldPlan[] {
+  let plan = messagePlans.get(type);
+  if (plan !== undefined) return plan;
+  plan = [];
+  const jsonFields = schemas().fields[name];
+  for (const field of type.fieldsArray) {
+    const jsonField = jsonFields?.[field.name];
+    const key = jsonField?.name ?? (name.endsWith(".JSONSchemaProps")
+      ? schemaExtensions[field.name] ?? (field.name === "ref" ? "$ref" : field.name === "schema" ? "$schema" : field.name)
+      : field.name);
+    plan.push({ field, key, inline: jsonField?.inline === true });
+  }
+  messagePlans.set(type, plan);
+  return plan;
+}
+
+function convertMessageField(field: protobuf.Field, item: unknown): unknown {
+  if (field.resolvedType instanceof protobuf.Type) return messageFor(field.resolvedType, item);
+  if (field.type === "bytes" && typeof item === "string") return Buffer.from(item, "base64");
+  return item;
+}
+
+function assignMessageField(result: Record<string, unknown>, field: protobuf.Field, entry: unknown): void {
+  if (entry === undefined || entry === null) return;
+  if (field.map) {
+    const entries = record(entry);
+    if (entries !== undefined) result[field.name] = Object.fromEntries(Object.entries(entries)
+      .map(([key, item]) => [key, convertMessageField(field, item)]));
+  } else if (field.repeated) {
+    if (Array.isArray(entry)) result[field.name] = entry.map((item) => convertMessageField(field, item));
+  } else {
+    result[field.name] = convertMessageField(field, entry);
+  }
+}
+
 function messageFor(type: protobuf.Type, value: unknown): Record<string, unknown> {
-  const name = type.fullName.slice(1);
+  const name = messageTypeName(type);
   if (name.startsWith("k8s.io.api.") && name.endsWith(".ExtraValue")) {
     return { items: Array.isArray(value) ? value : [] };
   }
@@ -283,39 +287,16 @@ function messageFor(type: protobuf.Type, value: unknown): Record<string, unknown
     return { schema: messageFor(type.lookupType("JSONSchemaProps"), value) };
   }
   const source = record(value) ?? {};
-  const jsonFields = schemas().fields[name];
+  const plan = messagePlan(type, name);
   const result: Record<string, unknown> = {};
-  for (const field of type.fieldsArray) {
-    const jsonField = jsonFields?.[field.name];
-    const key = jsonField?.name ?? (name.endsWith(".JSONSchemaProps")
-      ? schemaExtensions[field.name] ?? (field.name === "ref" ? "$ref" : field.name === "schema" ? "$schema" : field.name)
-      : field.name);
-    const entry = jsonField?.inline === true ? source : source[key];
-    if (entry === undefined || entry === null) continue;
-    const convert = (item: unknown): unknown => {
-      if (field.resolvedType instanceof protobuf.Type) return messageFor(field.resolvedType, item);
-      if (field.type === "bytes" && typeof item === "string") return Buffer.from(item, "base64");
-      return item;
-    };
-    if (field.map) {
-      const entries = record(entry);
-      if (entries !== undefined) result[field.name] = Object.fromEntries(Object.entries(entries).map(([mapKey, item]) => [mapKey, convert(item)]));
-    } else if (field.repeated) {
-      if (Array.isArray(entry)) result[field.name] = entry.map(convert);
-    } else {
-      result[field.name] = convert(entry);
-    }
-  }
+  for (const entry of plan) assignMessageField(result, entry.field, entry.inline ? source : source[entry.key]);
   return result;
-}
-
-export function supportsKubernetesProtobuf(apiVersion: string, kind: string): boolean {
-  return schemas().types[apiVersion + "/" + kind] !== undefined;
 }
 
 export function encodeKubernetesProtobuf(value: unknown): Buffer | undefined {
   const object = record(value);
   if (typeof object?.apiVersion !== "string" || typeof object.kind !== "string") return undefined;
+  if (!supportsKubernetesProtobuf(object.apiVersion, object.kind)) return undefined;
   const { root, types } = schemas();
   const name = types[object.apiVersion + "/" + object.kind];
   if (name === undefined) return undefined;
@@ -326,6 +307,50 @@ export function encodeKubernetesProtobuf(value: unknown): Buffer | undefined {
     typeMeta: { apiVersion: object.apiVersion, kind: object.kind }, raw,
   })).finish();
   return Buffer.concat([prefix, encoded]);
+}
+
+export interface KubernetesProtobufListEncoder {
+  readonly header: Buffer;
+  encodeItems(items: unknown[]): Buffer;
+  itemsByteLength(items: unknown[]): number;
+  envelopePrefix(rawLength: number): Buffer;
+}
+
+function protobufListType(apiVersion: string, kind: string): protobuf.Type | undefined {
+  const { root, types } = schemas();
+  const name = types[apiVersion + "/" + kind];
+  if (name === undefined) return undefined;
+  const type = root.lookupType(name);
+  const items = type.fields.items;
+  // The header precedes the repeated items in the encoded message.
+  return items?.repeated === true && items.resolvedType instanceof protobuf.Type &&
+    !type.fieldsArray.some((field) => field !== items && field.id > items.id) ? type : undefined;
+}
+
+export function kubernetesProtobufListEncoder(header: Record<string, unknown>): KubernetesProtobufListEncoder | undefined {
+  if (typeof header.apiVersion !== "string" || typeof header.kind !== "string" || header.items !== undefined) return undefined;
+  if (!supportsKubernetesProtobufList(header.apiVersion, header.kind)) return undefined;
+  const type = protobufListType(header.apiVersion, header.kind);
+  if (type === undefined) return undefined;
+  const envelope = schemas().root.lookupType("k8s.io.apimachinery.pkg.runtime.Unknown");
+  const rawField = envelope.fields.raw;
+  if (rawField?.type !== "bytes") return undefined;
+  const writer = (value: Record<string, unknown>): protobuf.Writer => type.encode(type.fromObject(messageFor(type, value)));
+  const encode = (value: Record<string, unknown>): Buffer => {
+    const bytes = writer(value).finish();
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  };
+  const typeMeta = envelope.encode(envelope.fromObject({ typeMeta: { apiVersion: header.apiVersion, kind: header.kind } })).finish();
+  return {
+    header: encode(header),
+    encodeItems: (items) => encode({ items }),
+    itemsByteLength: (items) => writer({ items }).len,
+    envelopePrefix: (rawLength) => {
+      if (!Number.isSafeInteger(rawLength) || rawLength < 0 || rawLength > 0xffff_ffff) throw new RangeError("Protobuf list is too large");
+      const tag = protobuf.Writer.create().uint32((rawField.id << 3) | 2).uint32(rawLength).finish();
+      return Buffer.concat([prefix, typeMeta, tag]);
+    },
+  };
 }
 
 export function encodeKubernetesProtobufWatchEvent(eventType: string, object: unknown): Buffer | undefined {

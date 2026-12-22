@@ -14,14 +14,14 @@ export class KubernetesSemver {
       const segments = input.replace(/^v/, "").split(".");
       const parts = segments.length > 3 ? [...segments.slice(0, 2), segments.slice(2).join(".")] : segments;
       for (let index = 0; index < parts.length; index++) {
-        let part = parts[index] ?? "";
+        let part = parts[index]!;
         if (part.length > 1) {
           part = part.replace(/^0+/, "");
           if (!/^[0-9]/.test(part)) part = "0" + part;
           parts[index] = part;
         }
       }
-      if (parts.length < 3 && /[+-]/.test(parts.at(-1) ?? "")) return undefined;
+      if (parts.length < 3 && /[+-]/.test(parts.at(-1)!)) return undefined;
       while (parts.length < 3) parts.push("0");
       input = parts.join(".");
     }

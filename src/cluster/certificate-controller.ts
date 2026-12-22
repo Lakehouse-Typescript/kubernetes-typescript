@@ -109,7 +109,7 @@ export class CertificateController {
     const updated = structuredClone(object);
     const error = signingRequestError(info, object);
     if (error !== undefined) {
-      const conditions = Array.isArray(updated.status?.conditions) ? updated.status.conditions : [];
+      const conditions = updated.status!.conditions as unknown[];
       updated.status = { ...updated.status, conditions: [...conditions, {
         type: "Failed", status: "True", reason: "SignerValidationFailure", message: error,
       }] };

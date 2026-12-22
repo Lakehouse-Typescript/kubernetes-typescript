@@ -28,8 +28,7 @@ function timestamp(value: unknown): bigint | undefined {
   if (typeof value !== "string") return undefined;
   const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
   if (match === null) return undefined;
-  const base = match[1], offset = match[3];
-  if (base === undefined || offset === undefined) return undefined;
+  const base = match[1]!, offset = match[3]!;
   const milliseconds = Date.parse(base + offset);
   if (!Number.isFinite(milliseconds)) return undefined;
   return BigInt(milliseconds) * 1_000_000n + BigInt((match[2] ?? "").padEnd(9, "0"));

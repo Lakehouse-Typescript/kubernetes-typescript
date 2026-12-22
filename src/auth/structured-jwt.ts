@@ -955,7 +955,7 @@ class OidcIssuerAuthenticator {
         if (["d", "dp", "dq", "p", "q", "qi", "k"].some((field) => Object.hasOwn(candidate, field))) continue;
         try {
           const publicKey = createPublicKey({
-            key: candidate as unknown as import("node:crypto").JsonWebKey,
+            key: candidate as unknown as import("node:crypto").JsonWebKeyInput["key"],
             format: "jwk",
           });
           if (publicKey.type !== "public") continue;

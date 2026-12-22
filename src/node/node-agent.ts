@@ -661,7 +661,7 @@ export class NodeAgent {
       enableSystemLogHandler: options.enableSystemLogHandler,
       enableDebuggingHandlers: options.enableDebuggingHandlers,
     },
-    () => this.nodeStatsSummary(),
+    (resourceMetricsOnly) => this.nodeStatsSummary(resourceMetricsOnly),
     () => this.podRuntime.csiVolumeStats(),
     (request) => this.podRuntime.streamUrl(request),
     (namespace, name, uid, container, query, signal) => this.podRuntime.containerLogs(namespace, name, uid, container, query, signal),
@@ -1574,8 +1574,8 @@ export class NodeAgent {
     };
   }
 
-  private async nodeStatsSummary(): Promise<JsonRecord> {
-    const summary = await this.podRuntime.nodeStatsSummary(this.nodeStartTime);
+  private async nodeStatsSummary(resourceMetricsOnly = false): Promise<JsonRecord> {
+    const summary = await this.podRuntime.nodeStatsSummary(this.nodeStartTime, resourceMetricsOnly);
     const node = record(summary.node) ?? {};
     const now = new Date().toISOString();
 
@@ -1609,6 +1609,7 @@ export class NodeAgent {
     if (memory.swap !== undefined) {
       node.swap = { time: now, swapAvailableBytes: memory.swap.availableBytes, swapUsageBytes: memory.swap.usageBytes };
     }
+    if (resourceMetricsOnly) return { ...summary, node };
     const podCgroupStats = await this.podCgroups?.podStats();
     if (podCgroupStats !== undefined) {
       node.systemContainers = [

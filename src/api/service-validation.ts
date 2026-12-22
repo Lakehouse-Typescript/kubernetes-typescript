@@ -71,7 +71,7 @@ function ipError(value: unknown, strict: boolean): string | undefined {
 function ipWarning(value: unknown, field: string): string | undefined {
   const parsed = address(value);
   if (parsed === undefined || typeof value !== "string") return undefined;
-  const canonical = formatIpNetwork(parsed).split("/")[0] ?? "";
+  const canonical = formatIpNetwork(parsed).split("/")[0]!;
   if (value === canonical) return undefined;
   if (isIP(value) === 0 || value.includes(":") && parsed.family === 4) {
     return field + ": non-standard IP address " + JSON.stringify(value) + " is invalid: use " + JSON.stringify(canonical);
@@ -85,7 +85,7 @@ function cidrWarnings(value: unknown, field: string): string[] {
   const host = address(raw);
   if (parsed === undefined || host === undefined || raw === undefined) return [];
   const warnings: string[] = [], canonical = formatIpNetwork(parsed);
-  const hostIP = formatIpNetwork(host).split("/")[0] ?? "";
+  const hostIP = formatIpNetwork(host).split("/")[0]!;
   if (host.network !== parsed.network) {
     warnings.push(field + ": CIDR value " + JSON.stringify(value) + " is ambiguous in this context (should be " +
       JSON.stringify(canonical) + " or " + JSON.stringify(hostIP + "/" + host.bits) + "?)");
@@ -268,7 +268,7 @@ export function serviceCauses(object: KubernetesObject, previous?: KubernetesObj
     const error = list(old.externalIPs).includes(ip) ? undefined : ipError(ip, strict);
     const parsed = address(ip);
     const endpointError = parsed === undefined ? "must be a valid IP address" : endpointIpError(parsed);
-    if (error !== undefined || endpointError !== undefined) add(causes, field, error ?? endpointError ?? "");
+    if (error !== undefined || endpointError !== undefined) add(causes, field, error ?? endpointError!);
   }
   const ranges = list(spec.loadBalancerSourceRanges);
   if (ranges.length > 0) {

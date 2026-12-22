@@ -5,6 +5,7 @@ import { openApiSchemaAtPath, type ResourceDefinition } from "./resources.js";
 import { isRecord, type KubernetesObject, type ManagedFieldsEntry } from "./types.js";
 import { canDecodeManagedFields, isManagedFieldsReset } from "./metadata-validation.js";
 import { filterStatusApplyMetadata, isResetField } from "./status-strategy.js";
+import { clonePlainObject } from "../util/clone.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -171,9 +172,7 @@ export function applyStrategicMergePatch(target: unknown, patch: unknown, resour
           if (rawEntry.$patch === "delete") {
             if (!replaceList && index >= 0) merged.splice(index, 1);
           } else if (index >= 0) {
-            const updated = merge(merged[index], rawEntry, [...listPath, "@item"]);
-            if (updated === deletePatch) merged.splice(index, 1);
-            else merged[index] = updated;
+            merged[index] = merge(merged[index], rawEntry, [...listPath, "@item"]);
           } else {
             const added = merge({}, rawEntry, [...listPath, "@item"]);
             if (added !== deletePatch) merged.push(added);
@@ -304,7 +303,13 @@ export function mergeAppliedValue(current: unknown, incoming: unknown, resource:
   return structuredClone(incoming);
 }
 
-function collectOwnedFields(value: unknown, resource: ResourceDefinition, path: string[] = [], allowIncompleteKeys = false): string[][] {
+function collectOwnedFields(
+  value: unknown, resource: ResourceDefinition, path: string[] = [], allowIncompleteKeys = false,
+  resetScope?: { subresource?: string },
+): string[][] {
+  // Reset fields are rooted at the resource or one level below it.
+  if (resetScope !== undefined && path.length > 0 && path.length <= 2 &&
+    isResetField(resource, resetScope.subresource, path)) return [];
   if (isRecord(value)) {
     const schema = openApiSchemaAtPath(resource, schemaPath(path));
     if (path.length > 0 && schema?.["x-kubernetes-map-type"] === "atomic") return [path];
@@ -319,7 +324,8 @@ function collectOwnedFields(value: unknown, resource: ResourceDefinition, path: 
       return true;
     });
     if (entries.length === 0 && path.length > 0 && !(path.length === 1 && path[0] === "metadata")) return [path];
-    return entries.flatMap(([key, child]) => collectOwnedFields(child, resource, [...path, fieldSegment(key)], allowIncompleteKeys));
+    return entries.flatMap(([key, child]) =>
+      collectOwnedFields(child, resource, [...path, fieldSegment(key)], allowIncompleteKeys, resetScope));
   }
   if (Array.isArray(value)) {
     const shape = listType(resource, path);
@@ -329,14 +335,14 @@ function collectOwnedFields(value: unknown, resource: ResourceDefinition, path: 
         const key = listKey(entry, shape.keys, resource, path);
         if (key === undefined) throw new ApiError("BadRequest", "apply list item is missing its schema merge key");
         const itemPath = [...path, "k:" + key];
-        const fields = collectOwnedFields(entry, resource, itemPath, allowIncompleteKeys);
+        const fields = collectOwnedFields(entry, resource, itemPath, allowIncompleteKeys, resetScope);
         return fields.some((field) => field.length === itemPath.length) ? fields : [itemPath, ...fields];
       });
     }
     if (shape.type === "set") return value.map((entry) => [...path, "v:" + canonicalJson(entry)]);
-    return path.length === 0 ? [] : [path];
+    return [path];
   }
-  return path.length === 0 ? [] : [path];
+  return [path];
 }
 
 function fieldKey(path: string[]): string {
@@ -366,7 +372,7 @@ function isListPathElement(value: string): boolean {
   return value.startsWith("k:") || value.startsWith("v:") || value.startsWith("i:");
 }
 
-function fieldsFromManagedFields(value: unknown): string[][] {
+function fieldsFromManagedFields(value: unknown, omitSpec = false): string[][] {
   if (!isRecord(value)) return [];
   const output: string[][] = [];
   const visit = (node: unknown, path: string[]): void => {
@@ -376,6 +382,7 @@ function fieldsFromManagedFields(value: unknown): string[][] {
       return;
     }
     for (const [key, child] of Object.entries(node)) {
+      if (omitSpec && path.length === 0 && key === "f:spec") continue;
       if (key === "." && path.length > 0) output.push(path);
       else if (key.startsWith("f:") || isListPathElement(key)) {
         visit(child, [...path, key.startsWith("f:") ? fieldSegment(key.slice(2)) : key]);
@@ -383,6 +390,26 @@ function fieldsFromManagedFields(value: unknown): string[][] {
     }
   };
   visit(value, []);
+  return output;
+}
+
+function canonicalManagedSubtree(value: unknown): RecordValue | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length === 0) return {};
+  const output: RecordValue = {};
+  let children = 0;
+  for (const key of keys) {
+    if (!key.startsWith("f:") && !isListPathElement(key)) continue;
+    const child = canonicalManagedSubtree(value[key]);
+    if (child !== undefined) {
+      output[key] = child;
+      children++;
+    }
+  }
+  const owns = keys.includes(".");
+  if (children === 0) return owns ? {} : undefined;
+  if (owns) output["."] = {};
   return output;
 }
 
@@ -433,7 +460,7 @@ function findListItem(list: unknown[], marker: string, resource: ResourceDefinit
     }
     return list.findIndex((item) => isDeepEqual(item, value));
   }
-  return -1;
+  throw new Error("unknown managed fields list item marker");
 }
 
 function getOwnedValue(root: unknown, path: string[], resource: ResourceDefinition): unknown {
@@ -457,10 +484,8 @@ function fieldChanged(path: string[], before: unknown, after: unknown, resource:
 }
 
 function removeOwnedValue(root: unknown, path: string[], manifest: unknown, resource: ResourceDefinition, preserved: Set<string>): void {
-  if (path.length === 0) return;
   const visit = (current: unknown, index: number): void => {
-    const segment = path[index];
-    if (segment === undefined) return;
+    const segment = path[index]!;
     if (isListPathElement(segment)) {
       if (!Array.isArray(current)) return;
       const itemIndex = findListItem(current, segment, resource, path.slice(0, index));
@@ -515,10 +540,13 @@ export function trackUpdateManagedFields(
   const entries = subresource !== undefined ? current?.metadata.managedFields ?? []
     : isManagedFieldsReset(requested) ? []
     : canDecodeManagedFields(requested) ? requested : current?.metadata.managedFields ?? [];
-  const before = current === undefined ? [] : collectOwnedFields(current, resource, [], true);
-  const after = collectOwnedFields(updated, resource, [], true);
+  const resetScope = { subresource };
+  const before = current === undefined ? [] : collectOwnedFields(current, resource, [], true, resetScope);
+  const after = collectOwnedFields(updated, resource, [], true, resetScope);
   const afterKeys = pathKeys(after);
-  const existingFields = entries.flatMap((entry) => fieldsFromManagedFields(entry.fieldsV1));
+  // Reset specs cannot change ownership in this request. Preserve their ownership as a tree.
+  const omitSpec = isResetField(resource, subresource, ["spec"]);
+  const existingFields = entries.flatMap((entry) => fieldsFromManagedFields(entry.fieldsV1, omitSpec));
   const candidates = new Map([...before, ...after, ...existingFields].map((path) => [fieldKey(path), path]));
   const changed = [...candidates.values()].filter((path) =>
     !isResetField(resource, subresource, path) &&
@@ -533,13 +561,27 @@ export function trackUpdateManagedFields(
   const owned: string[][] = [];
   const retained: ManagedFieldsEntry[] = [];
   for (const entry of entries) {
-    const fields = fieldsFromManagedFields(entry.fieldsV1).filter((field) =>
+    const fields = fieldsFromManagedFields(entry.fieldsV1, omitSpec).filter((field) =>
       !hasPathPrefix(changedKeys, field),
     );
     if (entry.manager === manager && entry.operation === "Update" && entry.apiVersion === resource.apiVersion && entry.subresource === subresource) {
       owned.push(...fields.filter((field) => !isResetField(resource, subresource, field)));
-    } else if (fields.length > 0) {
-      retained.push({ ...entry, fieldsV1: fieldsToManagedFields(fields) });
+    } else {
+      const original = entry.fieldsV1;
+      const spec = omitSpec && isRecord(original) && Object.prototype.propertyIsEnumerable.call(original, "f:spec")
+        ? canonicalManagedSubtree(original["f:spec"]) : undefined;
+      if (fields.length > 0 || spec !== undefined) {
+        const rebuilt = fieldsToManagedFields(fields);
+        let fieldsV1 = rebuilt;
+        if (spec !== undefined && isRecord(original)) {
+          fieldsV1 = {};
+          for (const key of Object.keys(original)) {
+            if (key === "f:spec") fieldsV1[key] = spec;
+            else if (Object.hasOwn(rebuilt, key)) fieldsV1[key] = rebuilt[key];
+          }
+        }
+        retained.push({ ...entry, fieldsV1 });
+      }
     }
   }
   owned.push(...changed.filter((path) => afterKeys.has(fieldKey(path)) && getOwnedValue(updated, path, resource) !== undefined));
@@ -586,7 +628,7 @@ export function applyServerSideApply(
     fieldChanged(field, getOwnedValue(original, field, resource), getOwnedValue(merged, field, resource), resource),
   );
   if (conflicts.length > 0 && !force) {
-    const metadata = isRecord(manifest.metadata) ? manifest.metadata : {};
+    const metadata = manifest.metadata as RecordValue;
     throw new ApiError("Conflict", "server-side apply conflicts with fields owned by another manager: " + conflicts.map((path) => path.map(fieldName).join(".")).join(", "), {
       name: typeof metadata.name === "string" ? metadata.name : undefined,
       kind: resource.kind,
@@ -598,7 +640,6 @@ export function applyServerSideApply(
   const survivingOtherEntries = conflicts.length === 0
     ? otherEntries
     : otherEntries.flatMap((entry) => {
-      if (!force) return [entry];
       const kept = fieldsFromManagedFields(entry.fieldsV1).filter((owner) => !conflictKeys.has(fieldKey(owner)));
       return kept.length === 0 ? [] : [{ ...entry, fieldsV1: fieldsToManagedFields(kept) }];
     });
@@ -616,8 +657,8 @@ export function applyServerSideApply(
       }
       if (field.length === itemIndex + 2) {
         try {
-          const key = JSON.parse((field[itemIndex] ?? "").slice(2)) as unknown;
-          if (isRecord(key) && Object.hasOwn(key, field[itemIndex + 1] ?? "")) continue;
+          const key = JSON.parse(field[itemIndex]!.slice(2)) as unknown;
+          if (isRecord(key) && Object.hasOwn(key, field[itemIndex + 1]!)) continue;
         } catch { continue; }
       }
     }
@@ -634,15 +675,31 @@ export function applyServerSideApply(
     fieldsV1: fieldsToManagedFields(appliedFields),
     ...(subresource === undefined ? {} : { subresource }),
   });
-  const mergedMetadata = isRecord(merged.metadata) ? merged.metadata : {};
+  const mergedMetadata = merged.metadata as RecordValue;
   merged.metadata = { ...mergedMetadata, managedFields: retainedEntries };
   return merged as unknown as KubernetesObject;
 }
 
 export function mergePatch(target: unknown, patch: unknown): unknown {
   if (!isRecord(patch)) return structuredClone(patch);
-  const output: Record<string, unknown> = isRecord(target) ? structuredClone(target) : {};
+  const output: RecordValue = isRecord(target) ? structuredClone(target) : {};
   for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete output[key];
+    else setOwnValue(output, key, mergePatch(ownValue(output, key), value));
+  }
+  return output;
+}
+
+// Status preparation reads only metadata and status from a merge patch.
+export function mergeStatusPatch(target: KubernetesObject, patch: unknown): unknown {
+  if (!isRecord(patch)) return structuredClone(patch);
+  const current: RecordValue = { metadata: target.metadata };
+  const changes: RecordValue = {};
+  if (Object.hasOwn(target, "status")) current.status = target.status;
+  if (Object.hasOwn(patch, "metadata")) changes.metadata = patch.metadata;
+  if (Object.hasOwn(patch, "status")) changes.status = patch.status;
+  const output = clonePlainObject(current);
+  for (const [key, value] of Object.entries(changes)) {
     if (value === null) delete output[key];
     else setOwnValue(output, key, mergePatch(ownValue(output, key), value));
   }
@@ -682,8 +739,7 @@ function writePointer(root: unknown, parts: string[], value: unknown, mode: "add
     return structuredClone(value);
   }
   const parent = readPointer(root, parts.slice(0, -1));
-  const key = parts[parts.length - 1];
-  if (key === undefined) throw new ApiError("BadRequest", "JSON Patch path is empty");
+  const key = parts[parts.length - 1]!;
   if (Array.isArray(parent)) {
     const index = key === "-" && mode === "add" ? parent.length : pointerArrayIndex(key);
     if (!Number.isInteger(index) || index < 0 || index > parent.length) {

@@ -7,6 +7,7 @@ import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { controllerPodTemplateHash } from "./workload-hash.js";
+import { controllerReference, ControllerObjectIndex } from "./controller-object-index.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -34,6 +35,7 @@ interface DeploymentContext {
   selector: RecordValue;
   selectorMatches: (labels: Record<string, string>) => boolean;
   template: RecordValue;
+  comparisonTemplate: RecordValue;
 }
 
 interface DeploymentResources {
@@ -140,13 +142,8 @@ function contextFor(object: KubernetesObject): DeploymentContext {
     selector,
     selectorMatches: matches,
     template,
+    comparisonTemplate: templateWithoutHash(template),
   };
-}
-
-function controllerReference(object: KubernetesObject): OwnerReference | undefined {
-  const references = object.metadata.ownerReferences;
-  if (!Array.isArray(references)) return undefined;
-  return references.find((reference) => record(reference)?.controller === true) as OwnerReference | undefined;
 }
 
 function ownedByDeployment(object: KubernetesObject, context: DeploymentContext): boolean {
@@ -193,8 +190,8 @@ function labelsOf(object: KubernetesObject): Record<string, string> {
 }
 
 function templateWithoutHash(template: RecordValue): RecordValue {
-  const updated = structuredClone(template);
-  const metadata = record(updated.metadata) ?? {};
+  const updated = { ...template };
+  const metadata = { ...(record(template.metadata) ?? {}) };
   updated.metadata = metadata;
   const labels = stringMap(metadata.labels, "spec.template.metadata.labels");
   delete labels[uniquePodLabel];
@@ -203,10 +200,10 @@ function templateWithoutHash(template: RecordValue): RecordValue {
   return updated;
 }
 
-function samePodTemplate(replicaSet: KubernetesObject, template: RecordValue): boolean {
+function samePodTemplate(replicaSet: KubernetesObject, comparisonTemplate: RecordValue): boolean {
   const spec = record(replicaSet.spec);
   const candidate = record(spec?.template);
-  return candidate !== undefined && isDeepStrictEqual(templateWithoutHash(candidate), templateWithoutHash(template));
+  return candidate !== undefined && isDeepStrictEqual(templateWithoutHash(candidate), comparisonTemplate);
 }
 
 function revisionOf(object: KubernetesObject): bigint {
@@ -346,6 +343,16 @@ function ownerReplicaSetUid(pod: KubernetesObject): string | undefined {
   return reference?.kind === "ReplicaSet" && typeof reference.uid === "string" ? reference.uid : undefined;
 }
 
+function indexActivePods(pods: KubernetesObject[]): ReadonlyMap<string, number> {
+  const owners = new Map<string, number>();
+  for (const pod of pods) {
+    const uid = ownerReplicaSetUid(pod);
+    if (uid === undefined || !activePod(pod)) continue;
+    owners.set(uid, (owners.get(uid) ?? 0) + Number(pod.metadata.deletionTimestamp !== undefined));
+  }
+  return owners;
+}
+
 export interface DeploymentControllerOptions {
   onError?: (error: unknown) => void;
   resyncIntervalMs?: number;
@@ -396,16 +403,19 @@ export class DeploymentController {
     const [deploymentList, replicaSetList, podList] = await Promise.all([
       this.store.list(resources.deployments, namespace),
       this.store.list(resources.replicaSets, namespace),
-      this.store.list(resources.pods, namespace),
+      this.store.list(resources.pods, namespace, { metadataFields: ["ownerReferences", "deletionTimestamp"], statusFields: ["phase"] }),
     ]);
     const deployments = deploymentList.items
       .filter((object) => typeof object.metadata.uid === "string")
       .sort((left, right) =>
         (objectNamespace(left) ?? "").localeCompare(objectNamespace(right) ?? "") ||
         (objectName(left) ?? "").localeCompare(objectName(right) ?? ""));
+    if (deployments.length === 0) return;
+    const replicaSets = new ControllerObjectIndex(replicaSetList.items);
+    const podStates = indexActivePods(podList.items);
     for (const listed of deployments) {
       try {
-        await this.reconcileDeployment(listed, replicaSetList.items, podList.items, resources);
+        await this.reconcileDeployment(listed, replicaSets, podStates, resources);
       } catch (error) {
         if (isNamespaceTerminating(error)) continue;
         if (error instanceof ApiError && error.reason === "Conflict") throw error;
@@ -416,8 +426,8 @@ export class DeploymentController {
 
   private async reconcileDeployment(
     listed: KubernetesObject,
-    replicaSets: KubernetesObject[],
-    pods: KubernetesObject[],
+    replicaSets: ControllerObjectIndex,
+    podStates: ReadonlyMap<string, number>,
     resources: DeploymentResources,
   ): Promise<void> {
     const name = objectName(listed);
@@ -432,7 +442,7 @@ export class DeploymentController {
     let newReplicaSet = claimed
       .filter((replicaSet) =>
         replicaSet.metadata.deletionTimestamp === undefined &&
-        samePodTemplate(replicaSet, context.template))
+        samePodTemplate(replicaSet, context.comparisonTemplate))
       .sort((left, right) => compareRevisions(right, left))[0];
     let collisionCount: number | undefined = typeof record(current.status)?.collisionCount === "number"
       ? Number(record(current.status)?.collisionCount)
@@ -456,7 +466,7 @@ export class DeploymentController {
       await this.reconcileScaling(context, newReplicaSet, oldReplicaSets, resources.replicaSets);
     } else if (newReplicaSet !== undefined) {
       if (strategyType === "Recreate") {
-        await this.reconcileRecreate(context, newReplicaSet, oldReplicaSets, pods, resources.replicaSets);
+        await this.reconcileRecreate(context, newReplicaSet, oldReplicaSets, podStates, resources.replicaSets);
       } else {
         await this.reconcileRollingUpdate(context, newReplicaSet, oldReplicaSets, resources.replicaSets);
       }
@@ -470,18 +480,16 @@ export class DeploymentController {
     if (context.paused || (!scalingEvent && complete)) {
       await this.cleanupHistory(context, oldReplicaSets, resources.replicaSets);
     }
-    await this.updateStatus(context, claimed, newReplicaSet, pods, collisionCount, revision, resources.deployments);
+    await this.updateStatus(context, claimed, newReplicaSet, podStates, collisionCount, revision, resources.deployments);
   }
 
   private async claimReplicaSets(
     context: DeploymentContext,
-    replicaSets: KubernetesObject[],
+    replicaSets: ControllerObjectIndex,
     resources: DeploymentResources,
   ): Promise<KubernetesObject[]> {
     const claimed: KubernetesObject[] = [];
-    for (let index = 0; index < replicaSets.length; index += 1) {
-      const replicaSet = replicaSets[index] as KubernetesObject;
-      if (objectNamespace(replicaSet) !== context.namespace) continue;
+    for (const replicaSet of replicaSets.candidates(context.namespace, context.uid)) {
       const reference = controllerReference(replicaSet);
       const selected = context.selectorMatches(labelsOf(replicaSet));
       if (ownedByDeployment(replicaSet, context)) {
@@ -489,7 +497,7 @@ export class DeploymentController {
         else {
           const released = withoutControllerReference(replicaSet, context);
           const saved = await this.store.update(resources.replicaSets, released, replicaSet.metadata.resourceVersion);
-          replicaSets[index] = saved;
+          replicaSets.replace(replicaSet, saved);
         }
         continue;
       }
@@ -499,7 +507,7 @@ export class DeploymentController {
       if (latest === undefined || latest.metadata.uid !== context.uid || latest.metadata.deletionTimestamp !== undefined) continue;
       const adopted = withControllerReference(replicaSet, context);
       const saved = await this.store.update(resources.replicaSets, adopted, replicaSet.metadata.resourceVersion);
-      replicaSets[index] = saved;
+      replicaSets.replace(replicaSet, saved);
       claimed.push(saved);
     }
     return claimed;
@@ -521,15 +529,13 @@ export class DeploymentController {
       const oldRevision = annotations[revisionAnnotation];
       if (oldRevision !== undefined && existingRevision < nextRevision) appendRevisionHistory(annotations, oldRevision);
       annotations[revisionAnnotation] = String(revision);
-      const spec = record(existing.spec) ?? {};
-      const updated = structuredClone(existing);
-      updated.metadata.annotations = annotations;
-      updated.spec = { ...structuredClone(spec), minReadySeconds: context.minReadySeconds };
       const changed = !isDeepStrictEqual(existing.metadata.annotations, annotations) ||
         record(existing.spec)?.minReadySeconds !== context.minReadySeconds;
-      const saved = changed
-        ? await this.store.update(resource, updated, existing.metadata.resourceVersion)
-        : existing;
+      if (!changed) return { replicaSet: existing, collisionCount: initialCollisionCount };
+      const updated = structuredClone(existing);
+      updated.metadata.annotations = annotations;
+      updated.spec = { ...(record(updated.spec) ?? {}), minReadySeconds: context.minReadySeconds };
+      const saved = await this.store.update(resource, updated, existing.metadata.resourceVersion);
       return { replicaSet: saved, collisionCount: initialCollisionCount };
     }
 
@@ -541,7 +547,7 @@ export class DeploymentController {
       if (occupant !== undefined) {
         if (
           occupant.metadata.deletionTimestamp === undefined &&
-          samePodTemplate(occupant, context.template) &&
+          samePodTemplate(occupant, context.comparisonTemplate) &&
           (ownedByDeployment(occupant, context) ||
             (controllerReference(occupant) === undefined && context.selectorMatches(labelsOf(occupant))))
         ) {
@@ -653,7 +659,7 @@ export class DeploymentController {
     context: DeploymentContext,
     newReplicaSet: KubernetesObject,
     oldReplicaSets: KubernetesObject[],
-    pods: KubernetesObject[],
+    podStates: ReadonlyMap<string, number>,
     resource: ResourceDefinition,
   ): Promise<void> {
     for (const replicaSet of oldReplicaSets) {
@@ -662,12 +668,8 @@ export class DeploymentController {
         return;
       }
     }
-    const oldUids = new Set(oldReplicaSets.flatMap((replicaSet) =>
-      typeof replicaSet.metadata.uid === "string" ? [replicaSet.metadata.uid] : []));
-    const oldPodsRunning = pods.some((pod) => {
-      const uid = ownerReplicaSetUid(pod);
-      return uid !== undefined && oldUids.has(uid) && activePod(pod);
-    });
+    const oldPodsRunning = oldReplicaSets.some((replicaSet) =>
+      typeof replicaSet.metadata.uid === "string" && podStates.has(replicaSet.metadata.uid));
     if (oldPodsRunning) return;
     await this.scaleReplicaSet(newReplicaSet, context.replicas, context, resource);
   }
@@ -732,12 +734,11 @@ export class DeploymentController {
     if (namespace === undefined || name === undefined) return listed;
     const current = await this.store.get(resource, namespace, name);
     if (current === undefined || current.metadata.uid !== listed.metadata.uid) return listed;
-    const spec = record(current.spec) ?? {};
     const sameSize = replicasOf(current) === replicas;
     if (sameSize && (!forceUpdate || (replicaAnnotation(current, desiredReplicasAnnotation) === context.replicas &&
       replicaAnnotation(current, maxReplicasAnnotation) === context.replicas + rollingBounds(context).surge))) return current;
     const updated = structuredClone(current);
-    updated.spec = { ...structuredClone(spec), replicas };
+    updated.spec = { ...(record(updated.spec) ?? {}), replicas };
     updated.metadata.annotations = {
       ...stringMap(current.metadata.annotations, "metadata.annotations"),
       [desiredReplicasAnnotation]: String(context.replicas),
@@ -766,7 +767,7 @@ export class DeploymentController {
     context: DeploymentContext,
     replicaSets: KubernetesObject[],
     newReplicaSet: KubernetesObject | undefined,
-    pods: KubernetesObject[],
+    podStates: ReadonlyMap<string, number>,
     collisionCount: number | undefined,
     revision: string | undefined,
     resource: ResourceDefinition,
@@ -777,11 +778,10 @@ export class DeploymentController {
     const updatedReplicas = newReplicaSet === undefined ? 0 : statusCount(newReplicaSet, "replicas");
     const bounds = rollingBounds(context);
     const minimumAvailable = Math.max(0, context.replicas - bounds.unavailable);
-    const terminatingReplicas = pods.filter((pod) => {
-      if (pod.metadata.deletionTimestamp === undefined || !activePod(pod)) return false;
-      const uid = ownerReplicaSetUid(pod);
-      return uid !== undefined && replicaSets.some((replicaSet) => replicaSet.metadata.uid === uid);
-    }).length;
+    const replicaSetUids = new Set(replicaSets.flatMap((replicaSet) =>
+      typeof replicaSet.metadata.uid === "string" ? [replicaSet.metadata.uid] : []));
+    let terminatingReplicas = 0;
+    for (const uid of replicaSetUids) terminatingReplicas += podStates.get(uid) ?? 0;
     const now = new Date().toISOString();
     const previousStatus = record(context.object.status) ?? {};
     const conditions = Array.isArray(previousStatus.conditions)
@@ -850,11 +850,11 @@ export class DeploymentController {
     if (terminatingReplicas > 0) status.terminatingReplicas = terminatingReplicas;
     const annotations = stringMap(context.object.metadata.annotations, "metadata.annotations");
     if (revision !== undefined) annotations[revisionAnnotation] = revision;
+    if (isDeepStrictEqual(context.object.status ?? {}, status) &&
+      isDeepStrictEqual(context.object.metadata.annotations ?? {}, annotations)) return;
     const updated = structuredClone(context.object);
     updated.status = status;
     if (Object.keys(annotations).length > 0) updated.metadata.annotations = annotations;
-    if (isDeepStrictEqual(context.object.status ?? {}, status) &&
-      isDeepStrictEqual(context.object.metadata.annotations ?? {}, annotations)) return;
     await this.store.update(resource, updated, context.object.metadata.resourceVersion);
   }
 

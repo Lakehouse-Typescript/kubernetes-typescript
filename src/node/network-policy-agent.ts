@@ -5,6 +5,8 @@ import { spawn } from "node:child_process";
 import { isIP } from "node:net";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
+import { projectNetworkPolicyPod } from "./network-policy-pod.js";
+import { shareNetworkPolicyChains } from "./network-policy-chains.js";
 
 type JsonRecord = Record<string, unknown>;
 type IpFamily = 4 | 6;
@@ -56,7 +58,8 @@ const policyCollectionPath = "/apis/networking.k8s.io/v1/networkpolicies";
 const namespaceCollectionPath = "/api/v1/namespaces";
 const podCollectionPath = "/api/v1/pods";
 const managedPrefix = "KNP-";
-const watchRefreshMs = 300_000;
+const watchRefreshMs = 60 * 60_000;
+const watchRefreshJitterMs = 15 * 60_000;
 const hooks = [
   { chain: "INPUT", target: "KNP-IN", comment: "KNP-HOOK-IN" },
   { chain: "OUTPUT", target: "KNP-OUT", comment: "KNP-HOOK-OUT" },
@@ -71,6 +74,12 @@ function stringValue(value: unknown): string | undefined {
 function labelMap(object: KubernetesObject | undefined): Record<string, string> {
   const labels = record(object?.metadata.labels) ?? {};
   return Object.fromEntries(Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+}
+
+const emptyLabels: JsonRecord = {};
+
+function selectorLabels(object: KubernetesObject): JsonRecord {
+  return record(object.metadata.labels) ?? emptyLabels;
 }
 
 function objectKey(object: KubernetesObject): string | undefined {
@@ -176,13 +185,13 @@ export function ipBlockAllowedCidrs(cidrValue: string, exceptValues: string[]): 
   return allowed;
 }
 
-function selectorMatches(selectorValue: unknown, labels: Record<string, string>): boolean {
+function selectorMatches(selectorValue: unknown, labels: JsonRecord): boolean {
   const selector = record(selectorValue);
   if (selector === undefined) throw new Error("NetworkPolicy label selector must be an object");
   const matchLabels = selector.matchLabels === undefined ? {} : record(selector.matchLabels);
   if (matchLabels === undefined) throw new Error("NetworkPolicy matchLabels must be an object");
   for (const [key, value] of Object.entries(matchLabels)) {
-    if (typeof value !== "string" || labels[key] !== value) return false;
+    if (typeof value !== "string" || !Object.hasOwn(labels, key) || labels[key] !== value) return false;
   }
   if (selector.matchExpressions !== undefined && !Array.isArray(selector.matchExpressions)) {
     throw new Error("NetworkPolicy matchExpressions must be an array");
@@ -195,8 +204,8 @@ function selectorMatches(selectorValue: unknown, labels: Record<string, string>)
       ? expression.values.filter((value): value is string => typeof value === "string")
       : [];
     if (key === undefined || operator === undefined) throw new Error("NetworkPolicy selector expressions require a key and operator");
-    const exists = Object.hasOwn(labels, key);
-    const value = labels[key];
+    const value = Object.hasOwn(labels, key) ? labels[key] : undefined;
+    const exists = typeof value === "string";
     if (operator === "In" && (!exists || !values.includes(value ?? ""))) return false;
     if (operator === "NotIn" && exists && values.includes(value ?? "")) return false;
     if (operator === "Exists" && !exists) return false;
@@ -292,10 +301,9 @@ function resolvePeerMatches(
   peerValue: unknown,
   policy: NetworkPolicyPolicyState,
   direction: Direction,
-  family: IpFamily,
-  pods: KubernetesObject[],
-  namespaces: Map<string, KubernetesObject>,
+  inputs: NetworkPolicyPlanInputs,
 ): PeerMatch[] {
+  const { family, pods, namespaces } = inputs;
   const peer = record(peerValue);
   if (peer === undefined) throw new Error("NetworkPolicy peer must be an object");
   const ipBlock = record(peer.ipBlock);
@@ -322,17 +330,106 @@ function resolvePeerMatches(
   const podSelector = peer.podSelector;
   const matchingNamespaces = [...namespaces.values()].filter((namespace) => {
     if (namespaceSelector === undefined) return stringValue(namespace.metadata.name) === policy.namespace;
-    return selectorMatches(namespaceSelector, labelMap(namespace));
+    return selectorMatches(namespaceSelector, selectorLabels(namespace));
   });
   const namespaceNames = new Set(matchingNamespaces.map((namespace) => stringValue(namespace.metadata.name)).filter((name): name is string => name !== undefined));
+  if (namespaceNames.size === 0) return [];
+  const candidates = namespaceNames.size === 1 ? inputs.podsInNamespace(namespaceNames.values().next().value!) : pods;
   const flag = direction === "Ingress" ? "-s" : "-d";
-  return pods.flatMap((pod) => {
-    if (record(pod.spec)?.hostNetwork === true) return [];
+  const matches: PeerMatch[] = [];
+  for (const pod of candidates) {
+    if (record(pod.spec)?.hostNetwork === true) continue;
     const namespace = stringValue(pod.metadata.namespace) ?? "default";
-    if (!namespaceNames.has(namespace)) return [];
-    if (podSelector !== undefined && !selectorMatches(podSelector, labelMap(pod))) return [];
-    return podAddresses(pod).flatMap((address) => addressFamily(address) === family ? [{ args: [flag, address], pod }] : []);
-  });
+    if (!namespaceNames.has(namespace)) continue;
+    if (podSelector !== undefined && !selectorMatches(podSelector, selectorLabels(pod))) continue;
+    for (const address of podAddresses(pod)) if (addressFamily(address) === family) matches.push({ args: [flag, address], pod });
+  }
+  return matches;
+}
+
+interface ResolvedPolicyRule {
+  peers: PeerMatch[];
+  ports: unknown[];
+  peerless: boolean;
+  independent: boolean;
+  cached: boolean;
+  matches?: string[];
+  targetMatches?: Map<string, string[]>;
+}
+
+// All lookups belong to one plan. The cache bounds the number of retained
+// rules and peer matches while sharing work across the Pods selected by a policy.
+class NetworkPolicyPlanInputs {
+  private namespacePods: Map<string, KubernetesObject[]> | undefined;
+  private egressPeers: PeerMatch[] | undefined;
+  private readonly rules = new Map<NetworkPolicyPolicyState, Record<Direction, Map<unknown, ResolvedPolicyRule>>>();
+  private cachedRules = 0;
+  private cachedItems = 0;
+  private cachedTargets = 0;
+
+  constructor(readonly family: IpFamily, readonly pods: KubernetesObject[], readonly namespaces: Map<string, KubernetesObject>) {}
+
+  podsInNamespace(namespace: string): KubernetesObject[] {
+    if (this.namespacePods === undefined) {
+      this.namespacePods = new Map();
+      for (const pod of this.pods) {
+        const name = stringValue(pod.metadata.namespace) ?? "default";
+        let members = this.namespacePods.get(name);
+        if (members === undefined) { members = []; this.namespacePods.set(name, members); }
+        members.push(pod);
+      }
+    }
+    return this.namespacePods.get(namespace) ?? [];
+  }
+
+  allEgressPeers(): PeerMatch[] {
+    return this.egressPeers ??= allPodPeerMatches(this.pods, this.family, "Egress");
+  }
+
+  rule(value: unknown, direction: Direction, policy: NetworkPolicyPolicyState): ResolvedPolicyRule {
+    const cached = this.rules.get(policy)?.[direction].get(value);
+    if (cached !== undefined) return cached;
+    const rule = record(value);
+    if (rule === undefined) throw new Error(`NetworkPolicy ${direction.toLowerCase()} rule must be an object`);
+    const peerField = direction === "Ingress" ? "from" : "to";
+    const peersValue = rule[peerField];
+    if (peersValue !== undefined && !Array.isArray(peersValue)) throw new Error(`NetworkPolicy ${peerField} must be an array`);
+    const peerValues = Array.isArray(peersValue) ? peersValue : [];
+    const peers = peerValues.length === 0 ? [{ args: [] }] :
+      peerValues.flatMap((peer) => resolvePeerMatches(peer, policy, direction, this));
+    const portsValue = rule.ports;
+    if (portsValue !== undefined && !Array.isArray(portsValue)) throw new Error("NetworkPolicy ports must be an array");
+    const ports = Array.isArray(portsValue) ? portsValue : [];
+    const resolved: ResolvedPolicyRule = {
+      peers, ports, peerless: peerValues.length === 0,
+      independent: direction === "Egress" || !ports.some((port) => typeof record(port)?.port === "string"),
+      cached: false,
+    };
+    if (this.cachedRules < 1_024 && this.cachedItems + peers.length <= 100_000) {
+      let policyRules = this.rules.get(policy);
+      if (policyRules === undefined) { policyRules = { Ingress: new Map(), Egress: new Map() }; this.rules.set(policy, policyRules); }
+      policyRules[direction].set(value, resolved);
+      this.cachedRules++;
+      this.cachedItems += peers.length;
+      resolved.cached = true;
+    }
+    return resolved;
+  }
+
+  remember(rule: ResolvedPolicyRule, matches: string[]): void {
+    if (rule.cached && rule.independent && this.cachedItems + matches.length <= 100_000) {
+      rule.matches = matches;
+      this.cachedItems += matches.length;
+    }
+  }
+
+  rememberTarget(rule: ResolvedPolicyRule, key: string, matches: string[]): void {
+    if (!rule.cached || this.cachedTargets >= 2_048 || this.cachedItems + matches.length > 100_000) return;
+    rule.targetMatches ??= new Map();
+    rule.targetMatches.set(key, matches);
+    this.cachedTargets++;
+    this.cachedItems += matches.length;
+  }
 }
 
 function policyRuleMatches(
@@ -340,39 +437,49 @@ function policyRuleMatches(
   direction: Direction,
   policy: NetworkPolicyPolicyState,
   target: KubernetesObject,
-  family: IpFamily,
-  pods: KubernetesObject[],
-  namespaces: Map<string, KubernetesObject>,
+  inputs: NetworkPolicyPlanInputs,
 ): string[] {
-  const rule = record(ruleValue);
-  if (rule === undefined) throw new Error(`NetworkPolicy ${direction.toLowerCase()} rule must be an object`);
-  const peerField = direction === "Ingress" ? "from" : "to";
-  const peersValue = rule[peerField];
-  if (peersValue !== undefined && !Array.isArray(peersValue)) throw new Error(`NetworkPolicy ${peerField} must be an array`);
-  const peerValues = Array.isArray(peersValue) ? peersValue : [];
-  const peerMatches = peerValues.length === 0
-    ? [{ args: [] }]
-    : peerValues.flatMap((peer) => resolvePeerMatches(peer, policy, direction, family, pods, namespaces));
-  const portsValue = rule.ports;
-  if (portsValue !== undefined && !Array.isArray(portsValue)) throw new Error("NetworkPolicy ports must be an array");
-  const portValues = Array.isArray(portsValue) ? portsValue : [];
-  if (portValues.length === 0) return peerMatches.map((peer) => peer.args.join(" ").trim());
+  const rule = inputs.rule(ruleValue, direction, policy);
+  if (rule.matches !== undefined) return rule.matches;
+  const returnRule = (match: string): string => `${match === "" ? "" : `${match} `}-j RETURN`;
+  if (rule.ports.length === 0) {
+    const matches = rule.peers.map((peer) => returnRule(peer.args.join(" ").trim()));
+    inputs.remember(rule, matches);
+    return matches;
+  }
+
+  if (direction === "Ingress" && !rule.independent) {
+    const ports = rule.ports.map((value) => {
+      if (record(value) === undefined) throw new Error("NetworkPolicy port must be an object");
+      return rule.peers.length === 0 ? [] : portMatches(value, direction, target, undefined);
+    });
+    const key = rule.cached ? JSON.stringify(ports.map((matches) => matches.map((port) => port.args))) : undefined;
+    const cached = key === undefined ? undefined : rule.targetMatches?.get(key);
+    if (cached !== undefined) return cached;
+    const matches: string[] = [];
+    for (const targetPorts of ports) {
+      for (const peer of rule.peers) {
+        for (const port of targetPorts) matches.push(returnRule([...peer.args, ...port.args].join(" ")));
+      }
+    }
+    if (key !== undefined) inputs.rememberTarget(rule, key, matches);
+    return matches;
+  }
 
   const result: string[] = [];
-  for (const portValue of portValues) {
+  for (const portValue of rule.ports) {
     const portRecord = record(portValue);
     if (portRecord === undefined) throw new Error("NetworkPolicy port must be an object");
     const isNamed = typeof portRecord.port === "string";
-    let candidates = peerMatches;
-    if (direction === "Egress" && isNamed && peerValues.length === 0) {
-      candidates = allPodPeerMatches(pods, family, direction);
-    }
+    const candidates = direction === "Egress" && isNamed && rule.peerless ? inputs.allEgressPeers() : rule.peers;
+    const targetPorts = direction === "Ingress" && candidates.length > 0 ? portMatches(portValue, direction, target, undefined) : undefined;
     for (const peer of candidates) {
-      for (const port of portMatches(portValue, direction, target, peer)) {
-        result.push([...peer.args, ...port.args].join(" "));
+      for (const port of targetPorts ?? portMatches(portValue, direction, target, peer)) {
+        result.push(returnRule([...peer.args, ...port.args].join(" ")));
       }
     }
   }
+  inputs.remember(rule, result);
   return result;
 }
 
@@ -380,7 +487,7 @@ function podSelectedByPolicy(pod: KubernetesObject, policy: NetworkPolicyPolicyS
   if ((stringValue(pod.metadata.namespace) ?? "default") !== policy.namespace) return false;
   const selector = policy.spec.podSelector;
   if (selector === undefined) throw new Error(`NetworkPolicy ${stringValue(policy.object.metadata.name) ?? ""} requires spec.podSelector`);
-  return selectorMatches(selector, labelMap(pod));
+  return selectorMatches(selector, selectorLabels(pod));
 }
 
 export function buildNetworkPolicyPlan(
@@ -395,6 +502,13 @@ export function buildNetworkPolicyPlan(
   const centralIn: string[] = [];
   const centralOut: string[] = [];
   const centralForward: string[] = [];
+  const inputs = new NetworkPolicyPlanInputs(family, pods, namespaces);
+  const policiesByNamespace = new Map<string, NetworkPolicyPolicyState[]>();
+  for (const policy of policies) {
+    let group = policiesByNamespace.get(policy.namespace);
+    if (group === undefined) { group = []; policiesByNamespace.set(policy.namespace, group); }
+    group.push(policy);
+  }
   for (const pod of pods) {
     const spec = record(pod.spec) ?? {};
     if (stringValue(spec.nodeName) !== nodeName || spec.hostNetwork === true) continue;
@@ -402,7 +516,8 @@ export function buildNetworkPolicyPlan(
     if (uid === undefined) continue;
     const targetAddresses = podAddresses(pod).filter((address) => addressFamily(address) === family);
     if (targetAddresses.length === 0) continue;
-    const selected = policies.filter((policy) => podSelectedByPolicy(pod, policy));
+    const selected = (policiesByNamespace.get(stringValue(pod.metadata.namespace) ?? "default") ?? [])
+      .filter((policy) => podSelectedByPolicy(pod, policy));
     const ingressIsolated = selected.some((policy) => policy.policyTypes.has("Ingress"));
     const egressIsolated = selected.some((policy) => policy.policyTypes.has("Egress"));
     if (!ingressIsolated && !egressIsolated) continue;
@@ -417,9 +532,7 @@ export function buildNetworkPolicyPlan(
         const ingress = policy.spec.ingress;
         if (ingress !== undefined && !Array.isArray(ingress)) throw new Error("NetworkPolicy ingress must be an array");
         for (const rule of Array.isArray(ingress) ? ingress : []) {
-          for (const match of policyRuleMatches(rule, "Ingress", policy, pod, family, pods, namespaces)) {
-            rules.push(`${match === "" ? "" : `${match} `}-j RETURN`);
-          }
+          for (const match of policyRuleMatches(rule, "Ingress", policy, pod, inputs)) rules.push(match);
         }
       }
       rules.push("-j DROP");
@@ -434,9 +547,7 @@ export function buildNetworkPolicyPlan(
         const egress = policy.spec.egress;
         if (egress !== undefined && !Array.isArray(egress)) throw new Error("NetworkPolicy egress must be an array");
         for (const rule of Array.isArray(egress) ? egress : []) {
-          for (const match of policyRuleMatches(rule, "Egress", policy, pod, family, pods, namespaces)) {
-            rules.push(`${match === "" ? "" : `${match} `}-j RETURN`);
-          }
+          for (const match of policyRuleMatches(rule, "Egress", policy, pod, inputs)) rules.push(match);
         }
       }
       rules.push("-j DROP");
@@ -526,7 +637,8 @@ function restoreScript(desired: Map<string, string[]>, existingOutput: string): 
   ].join("\n");
 }
 
-export class LinuxIptablesNetworkPolicyBackend {
+export class LinuxIptablesNetworkPolicyBackend implements NetworkPolicyBackend {
+  readonly podProjection = "network-policy" as const;
   private readonly binaries: Record<IpFamily, IptablesFamilyOptions>;
 
   constructor(options: IptablesPolicyBackendOptions = {}) {
@@ -551,7 +663,7 @@ export class LinuxIptablesNetworkPolicyBackend {
   ): Promise<void> {
     if (process.platform !== "linux") throw new Error("the built-in NetworkPolicy backend requires Linux");
     for (const family of [4, 6] as const) {
-      const plan = buildNetworkPolicyPlan(family, policies, namespaces, pods, nodeAddresses, nodeName);
+      const plan = shareNetworkPolicyChains(buildNetworkPolicyPlan(family, policies, namespaces, pods, nodeAddresses, nodeName));
       await this.syncFamily(plan);
     }
   }
@@ -572,6 +684,8 @@ export class LinuxIptablesNetworkPolicyBackend {
 }
 
 export interface NetworkPolicyBackend {
+  // Opt in when the backend only needs the fields retained by projectNetworkPolicyPod.
+  readonly podProjection?: "network-policy";
   sync(
     policies: NetworkPolicyPolicyState[],
     namespaces: Map<string, KubernetesObject>,
@@ -599,6 +713,9 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
   private readonly releasedUids = new Set<string>();
   private resourceVersions = new Map<string, string>();
   private syncQueue: Promise<void> = Promise.resolve();
+  private pendingSync: { signals: Set<AbortSignal | undefined>; promise: Promise<void> } | undefined;
+  private watchSyncTask: Promise<void> | undefined;
+  private watchSyncDirty = false;
   private retryTimer: NodeJS.Timeout | undefined;
   private retryDelayMs = 250;
   private readonly backend: NetworkPolicyBackend;
@@ -616,7 +733,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     const [policies, namespaces, pods] = await Promise.all([
       this.api.list<KubernetesObject>(policyCollectionPath, signal),
       this.api.list<KubernetesObject>(namespaceCollectionPath, signal),
-      this.api.list<KubernetesObject>(podCollectionPath, signal),
+      this.listPods(signal),
     ]);
     this.replaceCollection("policies", policies);
     this.replaceCollection("namespaces", namespaces);
@@ -625,20 +742,26 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
   }
 
   async run(signal: AbortSignal): Promise<void> {
-    await Promise.all([
-      this.watchCollection("policies", policyCollectionPath, signal),
-      this.watchCollection("namespaces", namespaceCollectionPath, signal),
-      this.watchCollection("pods", podCollectionPath, signal),
-    ]);
+    try {
+      await Promise.all([
+        this.watchCollection("policies", policyCollectionPath, signal),
+        this.watchCollection("namespaces", namespaceCollectionPath, signal),
+        this.watchCollection("pods", podCollectionPath, signal),
+      ]);
+    } finally {
+      await this.watchSyncTask;
+      await this.syncQueue.catch(() => undefined);
+    }
   }
 
   async protectPod(pod: KubernetesObject, addresses: string[], signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     const uid = uidOf(pod);
     if (uid === undefined) throw new Error("NetworkPolicy protection requires a Pod UID");
-    const status = record(pod.status) ?? {};
+    const source = this.projectPod(pod);
+    const status = record(source.status) ?? {};
     const overlay: KubernetesObject = {
-      ...pod,
+      ...source,
       status: {
         ...status,
         podIP: addresses[0] ?? "",
@@ -653,7 +776,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
         const policyNamespace = stringValue(object.metadata.namespace) ?? "default";
         if (policyNamespace !== namespace) return false;
         const types = policyTypes(spec);
-        return types.size > 0 && selectorMatches(spec.podSelector, labelMap(overlay));
+        return types.size > 0 && selectorMatches(spec.podSelector, selectorLabels(overlay));
       });
       if (selected) throw new Error("CRI returned no Pod IP; the Pod cannot start until NetworkPolicy protection can be installed");
     }
@@ -692,6 +815,41 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     this.resourceVersions.set(kind, version);
   }
 
+  private projectPod(pod: KubernetesObject): KubernetesObject {
+    return this.backend.podProjection === "network-policy" ? projectNetworkPolicyPod(pod) : pod;
+  }
+
+  private async listPods(signal: AbortSignal): Promise<KubernetesList<KubernetesObject>> {
+    if (this.backend.podProjection !== "network-policy") return this.api.list(podCollectionPath, signal);
+    // Each page is projected before the next response is read. Continuations
+    // share a snapshot revision, which becomes the starting point for the watch.
+    for (let attempt = 0; ; attempt++) {
+      const items: KubernetesObject[] = [], seen = new Set<string>();
+      let continuation: string | undefined, revision: string | undefined;
+      try {
+        do {
+          const query = new URLSearchParams({ limit: "500" });
+          if (continuation !== undefined) query.set("continue", continuation);
+          const page = await this.api.list<KubernetesObject>(`${podCollectionPath}?${query}`, signal);
+          const version = stringValue(page.metadata?.resourceVersion);
+          if (version === undefined || version === "" || (revision !== undefined && version !== revision)) {
+            throw new Error("NetworkPolicy Pod pages must share a resource version");
+          }
+          revision = version;
+          for (const pod of page.items) items.push(this.projectPod(pod));
+          continuation = stringValue(page.metadata?.continue) || undefined;
+          if (continuation !== undefined) {
+            if (seen.has(continuation)) throw new Error("NetworkPolicy Pod list repeated a continuation");
+            seen.add(continuation);
+          }
+        } while (continuation !== undefined);
+        return { metadata: { resourceVersion: revision }, items };
+      } catch (error) {
+        if (!(error instanceof KubernetesApiError) || error.statusCode !== 410 || attempt > 0) throw error;
+      }
+    }
+  }
+
   private async watchCollection(
     kind: "policies" | "namespaces" | "pods",
     path: string,
@@ -702,7 +860,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     while (!signal.aborted) {
       if (relist) {
         try {
-          this.replaceCollection(kind, await this.api.list<KubernetesObject>(path, signal));
+          this.replaceCollection(kind, kind === "pods" ? await this.listPods(signal) : await this.api.list<KubernetesObject>(path, signal));
           relist = false;
           delayMs = 250;
           try {
@@ -722,19 +880,34 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
       }
       const refresh = new AbortController();
       const watchSignal = AbortSignal.any([signal, refresh.signal]);
-      const timer = setTimeout(() => refresh.abort(), watchRefreshMs);
+      // The API client resumes timed-out watches at their last resource version.
+      // Spread safety relists across nodes and keep them within one hour.
+      const timer = setTimeout(() => refresh.abort(), watchRefreshMs - Math.floor(Math.random() * watchRefreshJitterMs));
       const version = this.resourceVersions.get(kind);
       const query: Record<string, string> = version === undefined ? {} : { resourceVersion: version };
       try {
-        for await (const event of this.api.watch(path, query, watchSignal, { restartOnExpired: true })) {
+        let eventsSinceYield = 0;
+        for await (const event of this.api.watch(path, query, watchSignal, { restartOnExpired: true, replayLastRevision: true })) {
           if (watchSignal.aborted) break;
+          if (++eventsSinceYield === 256) {
+            eventsSinceYield = 0;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (watchSignal.aborted) break;
+          }
+          const metadata = record(record(event.object)?.metadata);
+          if (!stringValue(metadata?.resourceVersion) || (event.type !== "BOOKMARK" &&
+            (!["ADDED", "MODIFIED", "DELETED"].includes(event.type) || !isKubernetesObject(event.object) ||
+              objectKey(event.object) === undefined))) {
+            throw new Error("NetworkPolicy watch event is missing a valid object or resource version");
+          }
           if (event.type === "BOOKMARK") continue;
           try {
-            if (this.applyEvent(kind, event)) await this.sync(signal);
+            if (this.applyEvent(kind, event)) this.requestWatchSync(signal);
           } catch (error) {
             if (signal.aborted) return;
             console.error("NetworkPolicy state update failed", error);
             this.scheduleSyncRetry(signal);
+            break;
           }
         }
       } catch (error) {
@@ -752,8 +925,8 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
   }
 
   private applyEvent(kind: "policies" | "namespaces" | "pods", event: KubernetesWatchEvent): boolean {
-    const object = event.object;
-    if (!isKubernetesObject(object)) return false;
+    if (!isKubernetesObject(event.object)) return false;
+    const object = kind === "pods" ? this.projectPod(event.object) : event.object;
     const key = objectKey(object);
     if (key === undefined) return false;
     const collection = kind === "policies" ? this.policies : kind === "namespaces" ? this.namespaces : this.pods;
@@ -848,10 +1021,47 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     });
   }
 
-  private async sync(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) return;
+  private requestWatchSync(signal: AbortSignal): void {
+    if (signal.aborted) return;
+    this.watchSyncDirty = true;
+    if (this.watchSyncTask !== undefined) return;
+    const task = Promise.resolve().then(async () => {
+      while (this.watchSyncDirty && !signal.aborted) {
+        this.watchSyncDirty = false;
+        try {
+          await this.sync(signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          console.error("NetworkPolicy watch reconciliation failed", error);
+          this.scheduleSyncRetry(signal);
+        }
+      }
+    });
+    this.watchSyncTask = task;
+    const finish = (): void => {
+      if (this.watchSyncTask !== task) return;
+      this.watchSyncTask = undefined;
+      if (this.watchSyncDirty && !signal.aborted) this.requestWatchSync(signal);
+    };
+    void task.then(finish, (error: unknown) => {
+      if (!signal.aborted) {
+        console.error("NetworkPolicy watch reconciliation failed", error);
+        this.scheduleSyncRetry(signal);
+      }
+      finish();
+    });
+  }
+
+  private sync(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
+    if (this.pendingSync !== undefined) {
+      this.pendingSync.signals.add(signal);
+      return this.pendingSync.promise;
+    }
+    const signals = new Set<AbortSignal | undefined>([signal]);
     const task = this.syncQueue.catch(() => undefined).then(async () => {
-      if (signal?.aborted) return;
+      if (this.pendingSync?.promise === task) this.pendingSync = undefined;
+      if ([...signals].every((candidate) => candidate?.aborted === true)) return;
       const namespaces = new Map<string, KubernetesObject>();
       for (const namespace of this.namespaces.values()) {
         const name = stringValue(namespace.metadata.name);
@@ -863,11 +1073,12 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
         return { object, namespace, spec, policyTypes: policyTypes(spec) };
       });
       await this.backend.sync(policies, namespaces, this.currentPods(), this.nodeAddresses, this.nodeName);
+      if (this.retryTimer !== undefined) clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+      this.retryDelayMs = 250;
     });
+    this.pendingSync = { signals, promise: task };
     this.syncQueue = task;
-    await task;
-    if (this.retryTimer !== undefined) clearTimeout(this.retryTimer);
-    this.retryTimer = undefined;
-    this.retryDelayMs = 250;
+    return task;
   }
 }

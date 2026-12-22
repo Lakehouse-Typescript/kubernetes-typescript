@@ -366,9 +366,8 @@ export function validatePodResourcesImmutable(candidate: KubernetesObject, basel
     const nextContainers = podContainerList(candidateSpec, field);
     const oldContainers = podContainerList(baselineSpec, field);
     for (let index = 0; index < Math.min(nextContainers.length, oldContainers.length); index++) {
-      const next = nextContainers[index];
-      const old = oldContainers[index];
-      if (next === undefined || old === undefined) continue;
+      const next = nextContainers[index]!;
+      const old = oldContainers[index]!;
       if (!isDeepStrictEqual(next.resources, old.resources)) {
         causes.push({ reason: "FieldValueForbidden", message: "container resources may only be updated through the resize subresource", field: `spec.${field}[${index}].resources` });
       }

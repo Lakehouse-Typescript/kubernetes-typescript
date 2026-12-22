@@ -89,9 +89,6 @@ export function podConnectUrl(url: URL, options: KubernetesObject): URL {
     if (!valid) throw new ApiError("BadRequest", "invalid Pod connection option " + key);
     if (value === false || value === "") continue;
     const values = Array.isArray(value) ? value : [value];
-    if (values.some((item) => typeof item !== "string" && typeof item !== "number" && typeof item !== "boolean")) {
-      throw new ApiError("BadRequest", "invalid Pod connection option " + key);
-    }
     for (const item of values) result.searchParams.append(key, String(item));
   }
   if (!isRecord(options.metadata)) throw new ApiError("BadRequest", "invalid Pod connection options");

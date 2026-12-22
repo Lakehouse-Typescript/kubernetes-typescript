@@ -1,11 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import { records } from "../api/json.js";
-import type { ResourceRegistry } from "../api/resources.js";
+import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
-import type { ObjectStore } from "../storage/object-store.js";
+import type { ObjectStore, StoreListProjection } from "../storage/object-store.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
 import { toleratesTaint } from "../api/taint-toleration.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+
+const nodeFields: StoreListProjection = { metadataFields: ["name", "uid"], specFields: ["taints"] };
+const podFields: StoreListProjection = {
+  metadataFields: ["name", "namespace", "uid", "resourceVersion", "deletionTimestamp"], specFields: ["nodeName", "tolerations"],
+};
 
 function noExecuteTolerance(pod: KubernetesObject, node: KubernetesObject, comparisonOperators: boolean): { seconds: number; tolerated: boolean } {
   const taints = records(node.spec?.taints).filter((taint) => taint.effect === "NoExecute");
@@ -27,6 +32,9 @@ export function noExecuteTolerationSeconds(pod: KubernetesObject, node: Kubernet
 interface TaintStart { node: string; deadline: number }
 export interface TaintEvictionOptions {
   evict: (pod: KubernetesObject, node: KubernetesObject) => Promise<boolean | void>;
+  // The callback reads and validates current objects before eviction.
+  evictReadsCurrentObjects?: boolean;
+  evictionConcurrency?: number;
   now?: () => number;
   onError?: (error: unknown) => void;
 }
@@ -36,11 +44,16 @@ export class TaintEvictionController {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly now: () => number;
   private readonly onError: (error: unknown) => void;
+  private readonly evictionConcurrency: number;
 
   constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry,
     private readonly options: TaintEvictionOptions) {
     this.now = options.now ?? Date.now;
     this.onError = options.onError ?? ((error) => console.error("Taint eviction reconciliation failed", error));
+    this.evictionConcurrency = options.evictionConcurrency ?? 1;
+    if (!Number.isSafeInteger(this.evictionConcurrency) || this.evictionConcurrency < 1) {
+      throw new RangeError("Eviction concurrency must be a positive integer");
+    }
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -61,7 +74,7 @@ export class TaintEvictionController {
     };
     try {
       await Promise.all([
-        runWatchLoop(this.store, { resource: nodes, includeInitialState: true }, signal, {
+        runWatchLoop(this.store, { resource: nodes, includeInitialState: false }, signal, {
           ...watchOptions,
           onChange: (change) => {
             const before = records(change.previous?.spec?.taints), after = records(change.object.spec?.taints);
@@ -71,7 +84,7 @@ export class TaintEvictionController {
             if (change.type !== "MODIFIED" || !isDeepStrictEqual(before, after)) void queue.request();
           },
         }),
-        runWatchLoop(this.store, { resource: pods, includeInitialState: true }, signal, {
+        runWatchLoop(this.store, { resource: pods, includeInitialState: false }, signal, {
           ...watchOptions,
           onChange: (change) => {
             if (change.type !== "MODIFIED" || change.previous?.spec?.nodeName !== change.object.spec?.nodeName ||
@@ -90,10 +103,11 @@ export class TaintEvictionController {
   async reconcile(): Promise<number | undefined> {
     const nodes = this.registry.getByPlural("nodes"), pods = this.registry.getByPlural("pods");
     if (!nodes || !pods) throw new Error("Taint eviction requires the Node and Pod APIs");
-    const byName = new Map((await this.store.list(nodes)).items.map((node) => [node.metadata.name, node]));
+    const byName = new Map((await this.store.list(nodes, undefined, nodeFields)).items.map((node) => [node.metadata.name, node]));
     const live = new Set<string>();
+    const due: Array<[KubernetesObject, KubernetesObject]> = [];
     let next = Infinity;
-    for (const pod of (await this.store.list(pods)).items) {
+    for (const pod of (await this.store.list(pods, undefined, podFields)).items) {
       const name = pod.spec?.nodeName;
       const key = pod.metadata.uid ?? (pod.metadata.namespace ?? "") + "/" + (pod.metadata.name ?? "");
       const node = typeof name === "string" ? byName.get(name) : undefined;
@@ -114,10 +128,40 @@ export class TaintEvictionController {
       }
       const deadline = start.deadline;
       if (deadline <= this.now()) {
-        if (await this.options.evict(pod, node) === false) next = Math.min(next, this.now() + 250);
+        due.push([pod, node]);
       } else next = Math.min(next, deadline);
     }
+    let index = 0, failed = false;
+    let failure: unknown;
+    const worker = async (): Promise<void> => {
+      while (!failed) {
+        const item = due[index++];
+        if (item === undefined) return;
+        try {
+          if (!await this.evictCurrent(pods, nodes, item[0], item[1])) next = Math.min(next, this.now() + 250);
+        } catch (error) {
+          if (!failed) { failed = true; failure = error; }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.evictionConcurrency, due.length) }, worker));
+    if (failed) throw failure;
     for (const key of this.starts.keys()) if (!live.has(key)) this.starts.delete(key);
     return Number.isFinite(next) ? next : undefined;
+  }
+
+  private async evictCurrent(
+    pods: ResourceDefinition, nodes: ResourceDefinition, pod: KubernetesObject, node: KubernetesObject,
+  ): Promise<boolean> {
+    const namespace = pod.metadata.namespace, podName = pod.metadata.name, nodeName = node.metadata.name;
+    if (namespace === undefined || podName === undefined || nodeName === undefined) return false;
+    if (this.options.evictReadsCurrentObjects) return await this.options.evict(pod, node) !== false;
+    const [currentPod, currentNode] = await Promise.all([
+      this.store.get(pods, namespace, podName), this.store.get(nodes, undefined, nodeName),
+    ]);
+    if (currentPod === undefined || currentNode === undefined || currentPod.metadata.uid !== pod.metadata.uid ||
+      currentPod.metadata.resourceVersion !== pod.metadata.resourceVersion || currentNode.metadata.uid !== node.metadata.uid ||
+      !isDeepStrictEqual(currentNode.spec?.taints, node.spec?.taints)) return false;
+    return await this.options.evict(currentPod, currentNode) !== false;
   }
 }

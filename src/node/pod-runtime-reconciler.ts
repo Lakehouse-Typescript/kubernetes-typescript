@@ -4,7 +4,7 @@ import { chmod, mkdir, readFile, readdir, rm, stat, statfs, writeFile } from "no
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { normalizeKubernetesJsonTimes } from "../api/kubernetes-protobuf.js";
+import { normalizeKubernetesJsonTimes } from "../api/kubernetes-json-times.js";
 import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
 import type { NetworkPolicyProtection } from "./network-policy-agent.js";
 import { ProbeRunner } from "./probe-runner.js";
@@ -64,6 +64,8 @@ import { PodEventRecorder } from "./pod-event-recorder.js";
 import { podActiveDeadline } from "./pod-active-deadline.js";
 import { decreasingMemoryLimits, memoryResizeError } from "./pod-memory-resize.js";
 import { containerMemoryQoS, podMemoryQoS, type MemoryQoSContext } from "./memory-qos.js";
+import { PodStreamError } from '../error-definitions.js';
+
 
 type JsonRecord = Record<string, unknown>;
 type ContainerState = "running" | "waiting" | "terminated";
@@ -107,6 +109,26 @@ interface ContainerStorageSample {
   memoryBytes: bigint;
   logDirectory?: string;
   logPathAvailable: boolean;
+}
+
+interface ContainerLogPaths {
+  expiresAt: number;
+  active: boolean;
+  paths: Map<string, string | undefined>;
+  expiry: NodeJS.Timeout;
+}
+
+const containerLogPathCacheDurationMs = 60_000;
+const containerLogPathCacheLimit = 4_096;
+
+function containerLogPathKey(sample: ContainerStorageSample): string {
+  return `${sample.podUid}\0${sample.containerId}\0${sample.containerName}`;
+}
+
+function setContainerLogDirectory(sample: ContainerStorageSample, podLogRoot: string, logPath: string | undefined): void {
+  sample.logPathAvailable = true;
+  sample.logDirectory = logPath === undefined || logPath === "" ? join(podLogRoot, sample.containerName) :
+    isAbsolute(logPath) ? dirname(logPath) : join(podLogRoot, dirname(logPath));
 }
 
 interface CachedCsiVolumeReports {
@@ -188,12 +210,7 @@ export interface PodStreamingRequest {
   signal?: AbortSignal;
 }
 
-export class PodStreamError extends Error {
-  constructor(readonly statusCode: number, message: string) {
-    super(message);
-    this.name = "PodStreamError";
-  }
-}
+export { PodStreamError } from '../error-definitions.js';
 
 const podUidLabel = "io.kubernetes.pod.uid";
 const podNameLabel = "io.kubernetes.pod.name";
@@ -526,6 +543,39 @@ async function criFilesystemStats(
   return { ...(await filesystemStats), ...result };
 }
 
+function findContainerStatus(value: unknown[] | undefined, name: string): JsonRecord | undefined {
+  if (value === undefined) return undefined;
+  for (const entry of value) {
+    const item = record(entry);
+    if (item?.name === name) return item;
+  }
+  return undefined;
+}
+
+function containerStatusForStats(
+  pod: KubernetesObject, name: string, indexes: Map<string, Map<string, JsonRecord>>, uid: string,
+): JsonRecord | undefined {
+  const existing = indexes.get(uid);
+  if (existing !== undefined) return existing.get(name);
+  const status = record(pod.status) ?? {};
+  const init = Array.isArray(status.initContainerStatuses) ? status.initContainerStatuses : undefined;
+  const regular = Array.isArray(status.containerStatuses) ? status.containerStatuses : undefined;
+  const ephemeral = Array.isArray(status.ephemeralContainerStatuses) ? status.ephemeralContainerStatuses : undefined;
+  if ((init?.length ?? 0) + (regular?.length ?? 0) + (ephemeral?.length ?? 0) >= 8) {
+    const index = new Map<string, JsonRecord>();
+    for (const list of [init, regular, ephemeral]) {
+      if (list === undefined) continue;
+      for (const entry of list) {
+        const item = record(entry), key = stringValue(item?.name);
+        if (item !== undefined && key !== undefined && !index.has(key)) index.set(key, item);
+      }
+    }
+    indexes.set(uid, index);
+    return index.get(name);
+  }
+  return findContainerStatus(init, name) ?? findContainerStatus(regular, name) ?? findContainerStatus(ephemeral, name);
+}
+
 function criNetworkInterface(value: unknown): JsonRecord | undefined {
   const network = record(value);
   if (network === undefined) return undefined;
@@ -678,6 +728,7 @@ export class PodRuntimeReconciler {
   private readonly evictedPods = new Set<string>();
   private readonly deadlineExceededPods = new Set<string>();
   private readonly csiVolumeReportsByPod = new Map<string, CachedCsiVolumeReports>();
+  private containerLogPaths?: ContainerLogPaths;
   private containerStatsError = "";
   private containerStatsAvailable = false;
   private sandboxStatsError = "";
@@ -1203,9 +1254,11 @@ export class PodRuntimeReconciler {
     if (signal?.aborted) return;
     const now = Date.now();
     const imagePullPods = this.imagePullCoordinator.duePods();
-    const due = [...this.activePods.values()].filter((pod) =>
-      imagePullPods.has(stringValue(pod.metadata.uid) ?? "") || this.hasDueProbe(pod, now) || this.hasDueRestart(pod, now));
-    await Promise.all(due.map((pod) => this.reconcile(pod, signal)));
+    const due: KubernetesObject[] = [];
+    for (const pod of this.activePods.values()) {
+      if (imagePullPods.has(stringValue(pod.metadata.uid) ?? "") || this.hasDueProbe(pod, now) || this.hasDueRestart(pod, now)) due.push(pod);
+    }
+    if (due.length > 0) await Promise.all(due.map((pod) => this.reconcile(pod, signal)));
   }
 
   enforceActiveDeadlines(signal?: AbortSignal): void {
@@ -1230,14 +1283,17 @@ export class PodRuntimeReconciler {
     return this.containerStatsAvailable;
   }
 
-  async nodeStatsSummary(startTime: string): Promise<JsonRecord> {
+  async nodeStatsSummary(startTime: string, resourceMetricsOnly = false): Promise<JsonRecord> {
     const now = new Date().toISOString();
     const activePods = new Map([...this.activePods.values()].flatMap((pod) => {
       const uid = stringValue(pod.metadata.uid);
       return uid === undefined ? [] : [[uid, pod] as const];
     }));
     const containersByPod = new Map<string, JsonRecord[]>();
+    const statusIndexes = new Map<string, Map<string, JsonRecord>>();
     const filesystemCache = new Map<string, Promise<JsonRecord | undefined>>();
+    const sandboxStatsRequest = Promise.resolve().then(() => this.cri.listPodSandboxStats({}))
+      .then((response) => ({ response })).catch((error: unknown) => ({ error }));
     try {
       const response = await this.cri.listContainerStats({});
       this.containerStatsError = "";
@@ -1250,12 +1306,7 @@ export class PodRuntimeReconciler {
         if (pod === undefined) continue;
         const name = stringValue(labels[containerNameLabel]) ?? stringValue(record(attributes.metadata)?.name);
         if (name === undefined) continue;
-        const status = record(pod.status) ?? {};
-        const containerStatus = [
-          ...records(status.initContainerStatuses),
-          ...records(status.containerStatuses),
-          ...records(status.ephemeralContainerStatuses),
-        ].find((entry) => entry.name === name);
+        const containerStatus = containerStatusForStats(pod, name, statusIndexes, uid);
         const running = record(record(containerStatus?.state)?.running);
         const fallbackStartTime = stringValue(running?.startedAt) ??
           stringValue(pod.metadata.creationTimestamp) ?? startTime;
@@ -1265,10 +1316,12 @@ export class PodRuntimeReconciler {
         };
         const cpu = criCpuStats(stats.cpu, now);
         const memory = criMemoryStats(stats.memory, now);
-        const rootfs = await criFilesystemStats(stats.writable_layer, now, filesystemCache);
         if (cpu !== undefined) stat.cpu = cpu;
         if (memory !== undefined) stat.memory = memory;
-        if (rootfs !== undefined) stat.rootfs = rootfs;
+        if (!resourceMetricsOnly) {
+          const rootfs = await criFilesystemStats(stats.writable_layer, now, filesystemCache);
+          if (rootfs !== undefined) stat.rootfs = rootfs;
+        }
         const swap = record(stats.swap);
         if (swap !== undefined) {
           const swapAvailableBytes = wrappedUint64(swap.swap_available_bytes);
@@ -1293,7 +1346,9 @@ export class PodRuntimeReconciler {
 
     const sandboxStatsByPod = new Map<string, JsonRecord>();
     try {
-      const response = await this.cri.listPodSandboxStats({});
+      const result = await sandboxStatsRequest;
+      if ("error" in result) throw result.error;
+      const response = result.response;
       this.sandboxStatsError = "";
       for (const stats of records(response.stats)) {
         const attributes = record(stats.attributes) ?? {};
@@ -1304,8 +1359,8 @@ export class PodRuntimeReconciler {
         const podStats: JsonRecord = {};
         const cpu = criCpuStats(linux.cpu, now);
         const memory = criMemoryStats(linux.memory, now);
-        const network = criNetworkStats(linux.network, now);
-        const processStats = criProcessStats(linux.process);
+        const network = resourceMetricsOnly ? undefined : criNetworkStats(linux.network, now);
+        const processStats = resourceMetricsOnly ? undefined : criProcessStats(linux.process);
         if (cpu !== undefined) podStats.cpu = cpu;
         if (memory !== undefined) podStats.memory = memory;
         if (network !== undefined) podStats.network = network;
@@ -1324,7 +1379,7 @@ export class PodRuntimeReconciler {
       const uid = stringValue(pod.metadata.uid);
       if (name === undefined || namespace === undefined || uid === undefined) return [];
       const status = record(pod.status) ?? {};
-      const report = this.csiVolumeReportsByPod.get(uid)?.reports;
+      const report = resourceMetricsOnly ? undefined : this.csiVolumeReportsByPod.get(uid)?.reports;
       const volume = (report?.stats ?? []).map((stats) => this.summaryVolumeStats(stats));
       const runtimeStats = sandboxStatsByPod.get(uid) ?? {};
       return [{
@@ -1645,6 +1700,27 @@ export class PodRuntimeReconciler {
     }
   }
 
+  private currentContainerLogPaths(): Map<string, string | undefined> {
+    const now = Date.now();
+    const cached = this.containerLogPaths;
+    if (cached?.active === true && cached.expiresAt > now && cached.expiresAt - now <= containerLogPathCacheDurationMs) {
+      return cached.paths;
+    }
+    if (cached !== undefined) {
+      cached.active = false;
+      clearTimeout(cached.expiry);
+      cached.paths.clear();
+    }
+    const paths = new Map<string, string | undefined>();
+    const cache: ContainerLogPaths = {
+      expiresAt: now + containerLogPathCacheDurationMs, active: true, paths,
+      expiry: setTimeout(() => { cache.active = false; paths.clear(); }, containerLogPathCacheDurationMs),
+    };
+    cache.expiry.unref();
+    this.containerLogPaths = cache;
+    return paths;
+  }
+
   async enforceLocalStorageLimits(
     pods: KubernetesObject[],
     signal?: AbortSignal,
@@ -1679,34 +1755,42 @@ export class PodRuntimeReconciler {
       });
     }
 
+    const logPaths = this.currentContainerLogPaths();
+    const presentCachedIds = new Set<string>();
+    for (const sample of samples) {
+      const key = containerLogPathKey(sample);
+      if (podLogRoots.has(sample.podUid) && logPaths.has(key)) presentCachedIds.add(key);
+    }
+    for (const id of logPaths.keys()) if (!presentCachedIds.has(id)) logPaths.delete(id);
+
     for (let offset = 0; offset < samples.length; offset += 16) {
-      const batch = samples.slice(offset, offset + 16);
-      const results = await Promise.all(batch.map(async (sample) => {
-        if (sample.containerId === "") return { sample, available: false };
-        try {
-          const response = await this.cri.containerStatus({ container_id: sample.containerId }, { signal });
-          const logPath = stringValue(record(response.status)?.log_path);
-          const podLogRoot = podLogRoots.get(sample.podUid);
-          if (podLogRoot === undefined) return { sample, available: false };
-          const logDirectory = logPath === undefined || logPath === ""
-            ? join(podLogRoot, sample.containerName)
-            : isAbsolute(logPath)
-              ? dirname(logPath)
-              : join(podLogRoot, dirname(logPath));
-          return {
-            sample,
-            available: true,
-            logDirectory,
-          };
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          return { sample, available: false };
+      if (signal?.aborted) return usageByPodUid;
+      let pending: Promise<void>[] | undefined;
+      for (let index = offset; index < Math.min(offset + 16, samples.length); index++) {
+        const sample = samples[index]!;
+        if (sample.containerId === "") continue;
+        const podLogRoot = podLogRoots.get(sample.podUid);
+        if (podLogRoot === undefined) continue;
+        const key = containerLogPathKey(sample);
+        if (logPaths.has(key)) {
+          setContainerLogDirectory(sample, podLogRoot, logPaths.get(key));
+          continue;
         }
-      }));
-      for (const result of results) {
-        result.sample.logPathAvailable = result.available;
-        if (result.available && result.logDirectory !== undefined) result.sample.logDirectory = result.logDirectory;
+        (pending ??= []).push((async () => {
+          try {
+            const response = await this.cri.containerStatus({ container_id: sample.containerId }, { signal });
+            const logPath = stringValue(record(response.status)?.log_path);
+            if (this.containerLogPaths?.paths === logPaths && this.containerLogPaths.active &&
+              logPaths.size < containerLogPathCacheLimit && (logPath === undefined || logPath.length <= 4096)) {
+              logPaths.set(key, logPath);
+            }
+            setContainerLogDirectory(sample, podLogRoot, logPath);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+          }
+        })());
       }
+      if (pending !== undefined) await Promise.all(pending);
     }
 
     const logDirectories = [...new Set(samples.flatMap((sample) => sample.logDirectory === undefined ? [] : [sample.logDirectory]))];
@@ -1729,6 +1813,9 @@ export class PodRuntimeReconciler {
 
     const samplesByPod = new Map<string, ContainerStorageSample[]>();
     for (const sample of samples) {
+      if (sample.logDirectory !== undefined && unreadableLogDirectories.has(sample.logDirectory)) {
+        logPaths.delete(containerLogPathKey(sample));
+      }
       const current = samplesByPod.get(sample.podUid) ?? [];
       current.push(sample);
       samplesByPod.set(sample.podUid, current);
@@ -1924,15 +2011,22 @@ export class PodRuntimeReconciler {
 
   private hasDueProbe(pod: KubernetesObject, now: number): boolean {
     const spec = record(pod.spec) ?? {};
-    const status = record(pod.status) ?? {};
-    const containers = [...records(spec.initContainers), ...records(spec.containers)];
-    const statuses = [...records(status.initContainerStatuses), ...records(status.containerStatuses)];
     const uid = stringValue(pod.metadata.uid);
     if (uid === undefined) return false;
-
-    for (const container of containers) {
+    const init = Array.isArray(spec.initContainers) ? spec.initContainers : undefined;
+    const containers = Array.isArray(spec.containers) ? spec.containers : undefined;
+    const initCount = init?.length ?? 0;
+    let statuses: JsonRecord[] | undefined;
+    for (let index = 0; index < initCount + (containers?.length ?? 0); index++) {
+      const container = record(index < initCount ? init?.[index] : containers?.[index - initCount]);
+      if (container === undefined || (container.startupProbe === undefined && container.readinessProbe === undefined &&
+        container.livenessProbe === undefined)) continue;
       const name = stringValue(container.name);
       if (name === undefined) continue;
+      if (statuses === undefined) {
+        const status = record(pod.status) ?? {};
+        statuses = [...records(status.initContainerStatuses), ...records(status.containerStatuses)];
+      }
       const containerStatus = statuses.find((entry) => entry.name === name);
       if (record(record(containerStatus?.state)?.running) === undefined) continue;
       const containerId = stringValue(containerStatus?.containerID);
@@ -1952,14 +2046,20 @@ export class PodRuntimeReconciler {
   }
 
   private hasDueRestart(pod: KubernetesObject, now: number): boolean {
+    if (this.retryStates.size === 0) return false;
     const uid = stringValue(pod.metadata.uid);
     if (uid === undefined) return false;
     const spec = record(pod.spec) ?? {};
-    return [...records(spec.initContainers), ...records(spec.containers)].some((container) => {
-      const name = stringValue(container.name);
+    const init = Array.isArray(spec.initContainers) ? spec.initContainers : undefined;
+    const containers = Array.isArray(spec.containers) ? spec.containers : undefined;
+    const initCount = init?.length ?? 0;
+    for (let index = 0; index < initCount + (containers?.length ?? 0); index++) {
+      const container = record(index < initCount ? init?.[index] : containers?.[index - initCount]);
+      const name = stringValue(container?.name);
       const retryAt = name === undefined ? undefined : this.retryStates.get(`${uid}/${name}`)?.retryAt;
-      return retryAt !== undefined && retryAt > 0 && retryAt <= now;
-    });
+      if (retryAt !== undefined && retryAt > 0 && retryAt <= now) return true;
+    }
+    return false;
   }
 
   private async applyProbes(

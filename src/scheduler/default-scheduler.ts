@@ -1,11 +1,12 @@
 import { randomInt } from "node:crypto";
+import { PodSnapshotCache } from "./pod-snapshot-cache.js";
 import { record } from "../api/json.js";
 import { hostPortReservationsConflict, hostPortsForPod, type HostPortReservation } from "../api/pod-host-ports.js";
 import { toleratesTaint as matchesTaint } from "../api/taint-toleration.js";
 import type { ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import { PodBinder } from "../cluster/pod-binder.js";
-import type { ObjectStore } from "../storage/object-store.js";
+import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "../cluster/namespaced-reconcile-queue.js";
 import { workloadDisruptionUnit } from "../cluster/workload-hierarchy.js";
@@ -40,17 +41,23 @@ import { VolumeBindingTimeouts } from "./volume-binding-timeouts.js";
 import { SchedulerEventRecorder, schedulerFailureReason, schedulingFailureMessage } from "./scheduler-events.js";
 import {
   nodeVolumeLimitsAllow,
+  nodeVolumeRequestForPod,
+  volumeChecksForPod,
   volumeClaimFullyBound,
   volumePreFilterAllows,
   volumeRestrictionsAllow,
+  volumeRestrictionsForPod,
+  volumeStorageChanged,
   volumeZoneAllows,
+  VolumePodIndex,
+  type NodeVolumeRequest,
+  type PodVolumeRestrictions,
   type VolumeSchedulingState,
 } from "./scheduler-volume-filters.js";
 
 interface CandidateNode {
   object: KubernetesObject;
   name: string;
-  capacity: ResourceVector;
   score: number;
   resourceScore: number;
   preferredNodeAffinityScore: number;
@@ -95,6 +102,34 @@ interface SchedulingSnapshot {
   composites: Map<string, KubernetesObject>;
 }
 
+interface PodUsageSnapshot {
+  pods: Set<KubernetesObject>;
+  usage: Map<string, ResourceVector>;
+  scoring: Map<string, ResourceVector> | undefined;
+}
+
+const maxPodUsageChanges = 64;
+
+function copySchedulingSnapshot(snapshot: SchedulingSnapshot, rebuildUsage = false): SchedulingSnapshot {
+  // Planning replaces objects rather than mutating them. Copy the mutable
+  // containers and share the read-only object versions between branches.
+  return {
+    ...snapshot,
+    pods: [...snapshot.pods],
+    usage: rebuildUsage ? new Map() :
+      new Map([...snapshot.usage].map(([name, usage]) => [name, new Map(usage)])),
+    hostPorts: rebuildUsage ? new Map() :
+      new Map([...snapshot.hostPorts].map(([name, ports]) => [name, [...ports]])),
+    storage: {
+      ...snapshot.storage,
+      claimsByKey: new Map(snapshot.storage.claimsByKey),
+      volumesByName: new Map(snapshot.storage.volumesByName),
+      assumedVolumeClaims: new Map(snapshot.storage.assumedVolumeClaims),
+    },
+    dynamic: { ...snapshot.dynamic, claimsByKey: new Map(snapshot.dynamic.claimsByKey) },
+  };
+}
+
 interface WorkloadTree {
   object: KubernetesObject;
   children: WorkloadTree[];
@@ -135,7 +170,35 @@ interface TopologySpreadConstraintState {
   systemDefaulted: boolean;
   countsByDomain: Map<string, number>;
   countsByNode: Map<string, number>;
+  matchesIncoming?: boolean;
+  minimumCount?: number;
 }
+
+interface TopologyPodPlacement {
+  namespace: string;
+  nodeName: string;
+  labels: Record<string, string>;
+}
+
+interface TopologyPodCounts {
+  namespace: string;
+  labels: Array<[string, string]>;
+  byNode: Map<string, number>;
+  version: number;
+}
+
+interface TopologyPodCountCache {
+  entries: Map<string, TopologyPodCounts>;
+  changes: Array<{ previous: TopologyPodPlacement | undefined; next: TopologyPodPlacement | undefined }>;
+}
+
+const maxTopologyCountSelectors = 16;
+const maxTopologyCountChanges = 64;
+const minTopologyCountPods = 128;
+const maxDefaultTopologySelectors = 64;
+const minDefaultTopologyResources = 32;
+
+type DefaultTopologySelectorCache = Map<string, Record<string, unknown> | undefined>;
 
 interface TopologySpreadDefaultSelectorResources {
   services: KubernetesObject[];
@@ -442,11 +505,7 @@ function dynamicProvisioningMatchesNode(
   return csiStorageCapacityAvailable(claim, storageClass, node, state);
 }
 
-function storagePlanForNode(
-  pod: KubernetesObject,
-  node: KubernetesObject,
-  state: SchedulerStorageState,
-): { storageClaims: KubernetesObject[]; staticBindings: Array<{ claim: KubernetesObject; volume: KubernetesObject }> } | undefined {
+function storageClaimsForPod(pod: KubernetesObject, state: SchedulerStorageState): KubernetesObject[] | null {
   const podSpec = record(pod.spec) ?? {};
   const namespace = typeof pod.metadata.namespace === "string" ? pod.metadata.namespace : "default";
   const requestedClaims = new Set<string>();
@@ -456,25 +515,35 @@ function storagePlanForNode(
     const name = podVolumeClaimName(pod, volume);
     if (name !== undefined && record(volume.ephemeral) !== undefined) {
       const claim = state.claimsByKey.get(claimKey(namespace, name));
-      if (claim === undefined || !ephemeralClaimIsForPod(claim, pod)) return undefined;
+      if (claim === undefined || !ephemeralClaimIsForPod(claim, pod)) return null;
     }
     if (name !== undefined && name !== "") requestedClaims.add(claimKey(namespace, name));
   }
-  if (requestedClaims.size === 0) return { storageClaims: [], staticBindings: [] };
+  if (requestedClaims.size === 0) return [];
 
   const claims = [...requestedClaims].map((key) => state.claimsByKey.get(key));
-  if (claims.some((claim) => claim === undefined)) return undefined;
+  if (claims.some((claim) => claim === undefined)) return null;
   (claims as KubernetesObject[]).sort((left, right) => {
     const a = storageRequestBytes(left) ?? 0n, b = storageRequestBytes(right) ?? 0n;
     return a < b ? -1 : a > b ? 1 : 0;
   });
+  return claims as KubernetesObject[];
+}
+
+function storagePlanForNode(
+  node: KubernetesObject,
+  state: SchedulerStorageState,
+  claims: KubernetesObject[] | null,
+): { storageClaims: KubernetesObject[]; staticBindings: Array<{ claim: KubernetesObject; volume: KubernetesObject }> } | undefined {
+  if (claims === null) return undefined;
+  if (claims.length === 0) return { storageClaims: [], staticBindings: [] };
   const storageClaims: KubernetesObject[] = [];
   const staticBindings: Array<{ claim: KubernetesObject; volume: KubernetesObject }> = [];
   const usedVolumes = new Set<string>();
   const nodeName = objectName(node);
   if (nodeName === undefined) return undefined;
 
-  for (const claim of claims as KubernetesObject[]) {
+  for (const claim of claims) {
     const spec = record(claim.spec) ?? {};
     if (claim.metadata.deletionTimestamp !== undefined) return undefined;
     const selectedVolumeName = stringValue(spec.volumeName);
@@ -696,12 +765,28 @@ export function podRequestsForScheduling(
   const infeasible = conditions.find((condition) => condition?.type === "PodResizePending")?.reason === "Infeasible";
   const useDesired = options.useDesired !== false && !infeasible;
   const statuses = new Map<string, Record<string, unknown>>();
+  let hasReportedRequests = false;
   for (const field of ["containerStatuses", "initContainerStatuses"]) {
     if (!Array.isArray(status[field])) continue;
     for (const raw of status[field] as unknown[]) {
       const entry = record(raw);
-      if (entry && typeof entry.name === "string") statuses.set(entry.name, entry);
+      if (entry && typeof entry.name === "string") {
+        statuses.set(entry.name, entry);
+        if (record(entry.allocatedResources) !== undefined || record(record(entry.resources)?.requests) !== undefined) {
+          hasReportedRequests = true;
+        }
+      }
     }
+  }
+  const actualPodRequests = record(record(status.resources)?.requests);
+  const allocatedPodRequests = record(status.allocatedResources);
+  const desiredPodRequests = record(record(spec.resources)?.requests);
+  // Without reported requests, all container sources use the desired values.
+  if (useDesired && !hasReportedRequests && actualPodRequests === undefined && allocatedPodRequests === undefined &&
+    (!podLevelResources || desiredPodRequests === undefined)) {
+    const effectiveSpec = { ...spec };
+    if (!podLevelResources) delete effectiveSpec.resources;
+    return podRequests({ ...pod, spec: effectiveSpec });
   }
   const aggregate = (source: "desired" | "allocated" | "actual"): ResourceVector => {
     const effectiveSpec = { ...spec };
@@ -723,8 +808,6 @@ export function podRequestsForScheduling(
     return podRequests({ ...pod, spec: effectiveSpec }, { excludeOverhead: true });
   };
   const vector = (requests: unknown): ResourceVector => requestsForContainer({ resources: { requests } });
-  const actualPodRequests = record(record(status.resources)?.requests);
-  const allocatedPodRequests = record(status.allocatedResources);
   const result = useDesired ? aggregate("desired") : new Map<string, bigint>();
   if (podLevelResize && allocatedPodRequests && actualPodRequests) {
     maxResources(result, vector(allocatedPodRequests));
@@ -733,7 +816,6 @@ export function podRequestsForScheduling(
     maxResources(result, aggregate("allocated"));
     maxResources(result, aggregate("actual"));
   }
-  const desiredPodRequests = record(record(spec.resources)?.requests);
   if (podLevelResources && desiredPodRequests) {
     const reported = podLevelResize ? record(status.resources) : undefined;
     const effective: ResourceVector = new Map();
@@ -751,22 +833,22 @@ export function podRequestsForScheduling(
 }
 
 function nonZeroPodRequestsForScoring(pod: KubernetesObject, options: PodRequestAccountingOptions): ResourceVector {
-  const effective = structuredClone(pod);
-  const spec = record(effective.spec);
+  const spec = record(pod.spec);
   if (spec === undefined) return new Map();
+  const effectiveSpec = { ...spec };
   for (const field of ["containers", "initContainers"]) {
     if (!Array.isArray(spec[field])) continue;
-    for (const raw of spec[field] as unknown[]) {
+    effectiveSpec[field] = (spec[field] as unknown[]).map((raw) => {
       const container = record(raw);
-      if (container === undefined) continue;
+      if (container === undefined) return raw;
       const resources = record(container.resources) ?? {};
-      const requests = record(resources.requests) ?? {};
+      const requests = { ...record(resources.requests) };
       if (requests.cpu === undefined) requests.cpu = "100m";
       if (requests.memory === undefined) requests.memory = "200Mi";
-      container.resources = { ...resources, requests };
-    }
+      return { ...container, resources: { ...resources, requests } };
+    });
   }
-  return podRequestsForScheduling(effective, options);
+  return podRequestsForScheduling({ ...pod, spec: effectiveSpec }, options);
 }
 
 export function podLimits(
@@ -897,12 +979,12 @@ function nodeSelectorTermMatches(rawTerm: unknown, node: KubernetesObject): bool
   const fields = Array.isArray(term.matchFields) ? term.matchFields : [];
   if (expressions.length === 0 && fields.length === 0) return false;
   const labels = labelsFor(node);
-  const nodeName = node.metadata.name;
+  const nodeName = node.metadata.name!;
   const labelsMatch = expressions.every((expression) => selectorExpressionMatches(expression, labels));
   const fieldsMatch = fields.every((rawField) => {
     const field = record(rawField);
     return field?.key === "metadata.name" &&
-      selectorExpressionMatches({ ...field, key: "metadata.name" }, { "metadata.name": nodeName ?? "" });
+      selectorExpressionMatches({ ...field, key: "metadata.name" }, { "metadata.name": nodeName });
   });
   return labelsMatch && fieldsMatch;
 }
@@ -992,6 +1074,72 @@ function topologySpreadSelectorMatches(
   return matchLabelKeys.every((key) => candidateLabels[key] === podLabels[key]);
 }
 
+function topologyPodPlacement(pod: KubernetesObject | undefined): TopologyPodPlacement | undefined {
+  if (pod === undefined || pod.metadata.deletionTimestamp !== undefined) return undefined;
+  const nodeName = stringValue(record(pod.spec)?.nodeName);
+  if (nodeName === undefined) return undefined;
+  return { namespace: stringValue(pod.metadata.namespace) ?? "default", nodeName, labels: labelsFor(pod) };
+}
+
+function adjustTopologyPodCounts(
+  counts: TopologyPodCounts, placement: TopologyPodPlacement | undefined, direction: number,
+): void {
+  if (placement === undefined || placement.namespace !== counts.namespace) return;
+  for (const [key, value] of counts.labels) if (placement.labels[key] !== value) return;
+  const next = (counts.byNode.get(placement.nodeName) ?? 0) + direction;
+  if (next === 0) counts.byNode.delete(placement.nodeName);
+  else counts.byNode.set(placement.nodeName, next);
+}
+
+function simpleTopologyPodCounts(
+  pods: KubernetesObject[], namespace: string, state: TopologySpreadConstraintState,
+  caches: WeakMap<KubernetesObject[], TopologyPodCountCache> | undefined,
+): Map<string, number> | undefined {
+  if (caches === undefined || pods.length < minTopologyCountPods || state.matchLabelKeys.length > 0) return undefined;
+  const selector = record(state.selector);
+  const matchLabels = record(selector?.matchLabels);
+  const expressions = selector?.matchExpressions;
+  if (matchLabels === undefined || expressions !== undefined && (!Array.isArray(expressions) || expressions.length > 0)) {
+    return undefined;
+  }
+  const labels: Array<[string, string]> = [];
+  for (const [key, value] of Object.entries(matchLabels)) {
+    if (typeof value !== "string") return undefined;
+    labels.push([key, value]);
+  }
+  if (labels.length === 0) return undefined;
+  labels.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  const key = JSON.stringify([namespace, labels]);
+  let cache = caches.get(pods);
+  if (cache === undefined) {
+    cache = { entries: new Map(), changes: [] };
+    caches.set(pods, cache);
+  }
+  let counts = cache.entries.get(key);
+  if (counts === undefined) {
+    // Node eligibility is applied later, so constraints can share these counts.
+    counts = { namespace, labels, byNode: new Map(), version: cache.changes.length };
+    for (const pod of pods) {
+      if ((stringValue(pod.metadata.namespace) ?? "default") !== namespace) continue;
+      adjustTopologyPodCounts(counts, topologyPodPlacement(pod), 1);
+    }
+    if (cache.entries.size >= maxTopologyCountSelectors) {
+      const oldest = cache.entries.keys().next().value;
+      if (oldest !== undefined) cache.entries.delete(oldest);
+    }
+    cache.entries.set(key, counts);
+  } else {
+    // Replay only the placements since this selector was last used.
+    for (let index = counts.version; index < cache.changes.length; index++) {
+      const change = cache.changes[index]!;
+      adjustTopologyPodCounts(counts, change.previous, -1);
+      adjustTopologyPodCounts(counts, change.next, 1);
+    }
+    counts.version = cache.changes.length;
+  }
+  return counts.byNode;
+}
+
 function topologySpreadNodeIncluded(
   podSpec: Record<string, unknown>,
   constraint: TopologySpreadConstraintState,
@@ -1018,9 +1166,31 @@ function mergeDefaultTopologySelector(
 function defaultTopologySpreadSelector(
   pod: KubernetesObject,
   resources: TopologySpreadDefaultSelectorResources,
+  caches?: WeakMap<TopologySpreadDefaultSelectorResources, DefaultTopologySelectorCache>,
 ): Record<string, unknown> | undefined {
   const namespace = stringValue(pod.metadata.namespace) ?? "default";
   const podLabels = labelsFor(pod);
+  const ownerReferences = pod.metadata.ownerReferences;
+  const controller = Array.isArray(ownerReferences)
+    ? ownerReferences.find((reference) => record(reference)?.controller === true)
+    : undefined;
+  const owner = record(controller);
+  const ownerApiVersion = stringValue(owner?.apiVersion);
+  const ownerKind = stringValue(owner?.kind);
+  const ownerName = stringValue(owner?.name);
+  let cache: DefaultTopologySelectorCache | undefined;
+  let cacheKey: string | undefined;
+  if (caches !== undefined && resources.services.length + resources.replicationControllers.length +
+    resources.replicaSets.length + resources.statefulSets.length >= minDefaultTopologyResources) {
+    cache = caches.get(resources);
+    if (cache === undefined) {
+      cache = new Map();
+      caches.set(resources, cache);
+    }
+    const labels = Object.entries(podLabels).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    cacheKey = JSON.stringify([namespace, labels, ownerApiVersion, ownerKind, ownerName]);
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+  }
   const matchLabels: Record<string, string> = {};
   const matchExpressions: unknown[] = [];
 
@@ -1031,14 +1201,6 @@ function defaultTopologySpreadSelector(
     mergeDefaultTopologySelector(matchLabels, matchExpressions, { matchLabels: serviceSelector });
   }
 
-  const ownerReferences = pod.metadata.ownerReferences;
-  const controller = Array.isArray(ownerReferences)
-    ? ownerReferences.find((reference) => record(reference)?.controller === true)
-    : undefined;
-  const owner = record(controller);
-  const ownerApiVersion = stringValue(owner?.apiVersion);
-  const ownerKind = stringValue(owner?.kind);
-  const ownerName = stringValue(owner?.name);
   if (ownerName !== undefined) {
     if (ownerApiVersion === "v1" && ownerKind === "ReplicationController") {
       const replicationController = resources.replicationControllers.find((candidate) =>
@@ -1060,8 +1222,16 @@ function defaultTopologySpreadSelector(
     }
   }
 
-  if (Object.keys(matchLabels).length === 0 && matchExpressions.length === 0) return undefined;
-  return { matchLabels, matchExpressions };
+  const result = Object.keys(matchLabels).length === 0 && matchExpressions.length === 0
+    ? undefined : { matchLabels, matchExpressions };
+  if (cache !== undefined && cacheKey !== undefined) {
+    if (cache.size >= maxDefaultTopologySelectors) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(cacheKey, result);
+  }
+  return result;
 }
 
 function topologySpreadStatesForPod(
@@ -1071,6 +1241,8 @@ function topologySpreadStatesForPod(
   defaultSelectorResources: TopologySpreadDefaultSelectorResources,
   comparisonOperators: boolean,
   defaultConstraints?: Array<Record<string, unknown>>,
+  podCountCaches?: WeakMap<KubernetesObject[], TopologyPodCountCache>,
+  selectorCaches?: WeakMap<TopologySpreadDefaultSelectorResources, DefaultTopologySelectorCache>,
 ): TopologySpreadConstraintState[] {
   const podSpec = record(pod.spec) ?? {};
   const explicitConstraints = Array.isArray(podSpec.topologySpreadConstraints)
@@ -1079,7 +1251,7 @@ function topologySpreadStatesForPod(
   const useDefaults = explicitConstraints.length === 0;
   const systemDefaulted = useDefaults && defaultConstraints === undefined;
   const defaultSelector = useDefaults
-    ? defaultTopologySpreadSelector(pod, defaultSelectorResources)
+    ? defaultTopologySpreadSelector(pod, defaultSelectorResources, selectorCaches)
     : undefined;
   if (useDefaults && defaultSelector === undefined) return [];
   const rawConstraints: unknown[] = useDefaults
@@ -1122,21 +1294,35 @@ function topologySpreadStatesForPod(
       countsByNode: new Map(),
     };
 
+    const includedDomains = new Map<KubernetesObject, string>();
     for (const node of nodes) {
       if (!topologySpreadNodeIncluded(podSpec, state, node, comparisonOperators)) continue;
       const domain = labelsFor(node)[topologyKey];
-      if (domain !== undefined && !state.countsByDomain.has(domain)) state.countsByDomain.set(domain, 0);
+      if (domain === undefined) continue;
+      includedDomains.set(node, domain);
+      if (!state.countsByDomain.has(domain)) state.countsByDomain.set(domain, 0);
+    }
+
+    if (includedDomains.size === 0) return [state];
+    const podCounts = simpleTopologyPodCounts(pods, namespace, state, podCountCaches);
+    if (podCounts !== undefined) {
+      for (const [nodeName, count] of podCounts) {
+        const node = nodesByName.get(nodeName);
+        const domain = node === undefined ? undefined : includedDomains.get(node);
+        if (domain === undefined) continue;
+        state.countsByDomain.set(domain, (state.countsByDomain.get(domain) ?? 0) + count);
+        state.countsByNode.set(nodeName, count);
+      }
+      return [state];
     }
 
     for (const existingPod of pods) {
       if (existingPod.metadata.deletionTimestamp !== undefined ||
-        (stringValue(existingPod.metadata.namespace) ?? "default") !== namespace ||
-        !topologySpreadSelectorMatches(state, podLabels, labelsFor(existingPod))) continue;
+        (stringValue(existingPod.metadata.namespace) ?? "default") !== namespace) continue;
       const nodeName = stringValue(record(existingPod.spec)?.nodeName);
       const node = nodeName === undefined ? undefined : nodesByName.get(nodeName);
-      if (node === undefined || !topologySpreadNodeIncluded(podSpec, state, node, comparisonOperators)) continue;
-      const domain = labelsFor(node)[topologyKey];
-      if (domain === undefined) continue;
+      const domain = node === undefined ? undefined : includedDomains.get(node);
+      if (domain === undefined || !topologySpreadSelectorMatches(state, podLabels, labelsFor(existingPod))) continue;
       state.countsByDomain.set(domain, (state.countsByDomain.get(domain) ?? 0) + 1);
       if (nodeName !== undefined) state.countsByNode.set(nodeName, (state.countsByNode.get(nodeName) ?? 0) + 1);
     }
@@ -1154,11 +1340,16 @@ function topologySpreadAllowsNode(
     if (constraint.whenUnsatisfiable !== "DoNotSchedule") continue;
     const domain = labels[constraint.topologyKey];
     if (domain === undefined) return false;
-    if (!topologySpreadSelectorMatches(constraint, podLabels, podLabels)) continue;
-    let minimumCount = 0;
-    if (constraint.countsByDomain.size >= constraint.minDomains && constraint.countsByDomain.size > 0) {
-      minimumCount = Number.POSITIVE_INFINITY;
-      for (const count of constraint.countsByDomain.values()) minimumCount = Math.min(minimumCount, count);
+    // Counts stay fixed while this Pod's candidate nodes are evaluated.
+    if (!(constraint.matchesIncoming ??= topologySpreadSelectorMatches(constraint, podLabels, podLabels))) continue;
+    let minimumCount = constraint.minimumCount;
+    if (minimumCount === undefined) {
+      minimumCount = 0;
+      if (constraint.countsByDomain.size >= constraint.minDomains && constraint.countsByDomain.size > 0) {
+        minimumCount = Number.POSITIVE_INFINITY;
+        for (const count of constraint.countsByDomain.values()) minimumCount = Math.min(minimumCount, count);
+      }
+      constraint.minimumCount = minimumCount;
     }
     const matchingCount = constraint.countsByDomain.get(domain) ?? 0;
     if (matchingCount + 1 - minimumCount > constraint.maxSkew) return false;
@@ -1334,6 +1525,7 @@ function interPodAffinityStateForPod(
   nodes: KubernetesObject[],
   namespaces: KubernetesObject[],
   profile: SchedulerProfile,
+  podsWithAffinity: KubernetesObject[],
 ): InterPodAffinityState {
   const podAffinity = record(record(record(pod.spec)?.affinity)?.podAffinity) ?? {};
   const podAntiAffinity = record(record(record(pod.spec)?.affinity)?.podAntiAffinity) ?? {};
@@ -1370,11 +1562,16 @@ function interPodAffinityStateForPod(
     pod,
   };
 
+  const hasIncomingTerms = state.requiredAffinityTerms.length > 0 || state.requiredAntiAffinityTerms.length > 0 ||
+    state.preferredAffinityTerms.length > 0 || state.preferredAntiAffinityTerms.length > 0;
+  const relevantPods = hasIncomingTerms ? pods : podsWithAffinity;
+  if (relevantPods.length === 0) return state;
+
   const nodesByName = new Map(nodes.flatMap((node) => {
     const name = objectName(node);
     return name === undefined ? [] : [[name, node] as const];
   }));
-  const assignedPods = pods.flatMap((existingPod) => {
+  const assignedPods = relevantPods.flatMap((existingPod) => {
     const nodeName = stringValue(record(existingPod.spec)?.nodeName);
     const node = nodeName === undefined ? undefined : nodesByName.get(nodeName);
     return node === undefined ? [] : [{ pod: existingPod, node }];
@@ -1528,12 +1725,16 @@ function scoreCandidates(candidates: CandidateNode[], weights: Record<string, nu
 
 function nodeFilterFailure(
   pod: KubernetesObject, node: KubernetesObject, comparisonOperators: boolean, profile: SchedulerProfile,
+  filterEnabled?: (point: "preFilter" | "filter", name: string) => boolean,
+  requiredFeatures?: readonly string[],
 ): string | undefined {
   const spec = record(pod.spec) ?? {};
   const nodeSpec = record(node.spec) ?? {};
-  const enabled = (point: "preFilter" | "filter", name: string): boolean => pluginEnabled(profile.plugins, point, name);
-  if (profile.nodeDeclaredFeatures !== false && enabled("filter", "NodeDeclaredFeatures") &&
-    !nodeDeclaresFeatures(node, requiredNodeFeatures(pod))) return "NodeDeclaredFeatures";
+  const enabled = filterEnabled ?? ((point, name) => pluginEnabled(profile.plugins, point, name));
+  if (profile.nodeDeclaredFeatures !== false && enabled("filter", "NodeDeclaredFeatures")) {
+    const features = requiredFeatures ?? requiredNodeFeatures(pod);
+    if (features.length > 0 && !nodeDeclaresFeatures(node, features)) return "NodeDeclaredFeatures";
+  }
   if (enabled("filter", "NodeName") && typeof spec.nodeName === "string" && spec.nodeName !== node.metadata.name) return "NodeName";
   if (enabled("preFilter", "NodeAffinity") && !preFilterNodeAffinityAllows(spec, node)) return "NodeAffinity";
   if (enabled("filter", "NodeUnschedulable") && nodeSpec.unschedulable === true &&
@@ -1562,21 +1763,29 @@ function nodeNameHash(name: string): number {
   return hash >>> 0;
 }
 
-function insufficientResources(capacity: ResourceVector, used: ResourceVector, requested: ResourceVector, profile: SchedulerProfile): string[] {
-  const failures: string[] = [];
-  for (const [resource, amount] of pluginEnabled(profile.plugins, "filter", "NodeResourcesFit") ? requested : []) {
+function insufficientResources(
+  capacity: ResourceVector, used: ResourceVector, requested: ResourceVector, profile: SchedulerProfile,
+  checkResources = pluginEnabled(profile.plugins, "filter", "NodeResourcesFit"), failures?: string[],
+): boolean {
+  if (!checkResources) return false;
+  let insufficient = false;
+  for (const [resource, amount] of requested) {
     if (amount <= 0n) continue;
-    const group = resource.split("/")[0] ?? "";
     const extended = resource.includes("/") && !resource.includes("kubernetes.io/") && !resource.startsWith("requests.");
-    if (extended && (profile.ignoredResources?.includes(resource) || profile.ignoredResourceGroups?.includes(group))) continue;
+    if (extended && (profile.ignoredResources?.includes(resource) ||
+      profile.ignoredResourceGroups?.includes(resource.split("/")[0] ?? ""))) continue;
     const maximum = capacity.get(resource);
     if (resource === "pods" && maximum === undefined) continue;
     if (maximum === undefined || (used.get(resource) ?? 0n) + amount > maximum) {
+      if (failures === undefined) return true;
       failures.push(resource === "pods" ? "Too many pods" : "Insufficient " + resource);
+      insufficient = true;
     }
   }
-  return failures;
+  return insufficient;
 }
+
+const defaultScoringResources = [{ name: "cpu", weight: 1 }, { name: "memory", weight: 1 }];
 
 function scoreNode(
   capacity: ResourceVector,
@@ -1585,13 +1794,15 @@ function scoreNode(
   profile: SchedulerProfile,
   scoringUsage: ResourceVector = used,
   scoringRequests: ResourceVector = requested,
+  checkResources = pluginEnabled(profile.plugins, "filter", "NodeResourcesFit"),
 ): number | undefined {
-  if (insufficientResources(capacity, used, requested, profile).length > 0) return undefined;
+  if (insufficientResources(capacity, used, requested, profile, checkResources)) return undefined;
+  if ((profile.scoreWeights.NodeResourcesFit ?? 0) === 0) return 0;
 
   let weightedScore = 0;
   let weight = 0;
   const scoring: ResourceScoring | undefined = profile.resourceScoring;
-  const resources = scoring?.resources ?? [{ name: "cpu", weight: 1 }, { name: "memory", weight: 1 }];
+  const resources = scoring?.resources ?? defaultScoringResources;
   for (const { name: resource, weight: resourceWeight } of resources) {
     const maximum = capacity.get(resource);
     if (maximum === undefined || maximum === 0n) continue;
@@ -1634,11 +1845,15 @@ function requestsForNode(
   requested: ResourceVector,
   dynamicResourceClaims: DynamicResourceClaimPlan[],
 ): ResourceVector {
-  const nodeRequests = new Map(requested);
+  // Candidates share the request vector until a generated claim removes a resource.
+  let nodeRequests = requested;
   for (const plan of dynamicResourceClaims) {
     if (plan.generatedExtendedResourceClaim !== true) continue;
     for (const mapping of plan.requestMappings ?? []) {
-      if (typeof mapping.resourceName === "string") nodeRequests.delete(mapping.resourceName);
+      if (typeof mapping.resourceName === "string" && requested.has(mapping.resourceName)) {
+        if (nodeRequests === requested) nodeRequests = new Map(requested);
+        nodeRequests.delete(mapping.resourceName);
+      }
     }
   }
   return nodeRequests;
@@ -1686,6 +1901,8 @@ export interface SchedulerOptions {
   onPreemptResize?: (preemptor: KubernetesObject, nodeName: string, victims: KubernetesObject[]) => Promise<void>;
 }
 
+const emptyHostPorts: readonly HostPortReservation[] = Object.freeze([]);
+
 export class DefaultScheduler {
   private readonly profiles: Map<string, SchedulerProfile>;
   private readonly extenders: SchedulerExtenders;
@@ -1707,6 +1924,21 @@ export class DefaultScheduler {
   private readonly volumeBindings: VolumeBindingTimeouts;
   private readonly volumeReservations = new Map<string, { candidate: CandidateNode }>();
   private readonly scoringRequests = new WeakMap<KubernetesObject, ResourceVector>();
+  private readonly hostPortCache = new WeakMap<KubernetesObject, readonly HostPortReservation[]>();
+  private readonly schedulingRequestCache = new WeakMap<KubernetesObject, ResourceVector>();
+  private readonly nodeCapacities = new WeakMap<KubernetesObject, ResourceVector>();
+  private readonly zoneOrders = new WeakMap<KubernetesObject[], KubernetesObject[]>();
+  private readonly affinityPods = new WeakMap<KubernetesObject[], KubernetesObject[]>();
+  private readonly podNameIndexes = new WeakMap<KubernetesObject[], Map<string, Map<string, number>>>();
+  private readonly nominationIndexes = new WeakMap<KubernetesObject[], Map<string, KubernetesObject[]>>();
+  private readonly topologyPodCountCaches = new WeakMap<KubernetesObject[], TopologyPodCountCache>();
+  private readonly volumePodIndexes = new WeakMap<KubernetesObject[], VolumePodIndex>();
+  private readonly defaultTopologySelectorCaches =
+    new WeakMap<TopologySpreadDefaultSelectorResources, DefaultTopologySelectorCache>();
+  private readonly scoringUsage = new WeakMap<KubernetesObject[], Map<string, ResourceVector>>();
+  private readonly podSnapshots: PodSnapshotCache;
+  private podUsageSnapshot: PodUsageSnapshot | undefined;
+  private pendingPodKeys: Set<string> | undefined;
   private nextStartNodeIndex = 0;
   private backoff: SchedulingBackoff | undefined;
   private readonly initialBackoffMs: number;
@@ -1717,6 +1949,7 @@ export class DefaultScheduler {
     private readonly registry: ResourceRegistry,
     options: SchedulerOptions = {},
   ) {
+    this.podSnapshots = new PodSnapshotCache(store);
     if (options.profiles !== undefined && options.schedulerName !== undefined) {
       throw new Error("schedulerName and profiles cannot be configured together");
     }
@@ -1775,7 +2008,25 @@ export class DefaultScheduler {
     return !Array.isArray(gates) || gates.length === 0;
   }
 
-  private requirePluginCycleState(profile: SchedulerProfile, pod: KubernetesObject): void {
+  private podWork(pod: KubernetesObject): "schedule" | "resize" | undefined {
+    const spec = record(pod.spec);
+    if (spec === undefined || pod.metadata.deletionTimestamp !== undefined || podIsTerminal(pod) || !this.handles(pod)) return undefined;
+    if (typeof spec.nodeName === "string") return this.resizePreemption && podResizeDeferred(pod) ? "resize" : undefined;
+    return this.schedulingGatesAllow(pod) ? "schedule" : undefined;
+  }
+
+  private observePodChange(change: StoreChange): void {
+    this.podSnapshots.observe(change);
+    if (!this.podSnapshots.canRetain(0)) this.podUsageSnapshot = undefined;
+    const keys = this.pendingPodKeys;
+    if (keys === undefined) return;
+    const key = podIdentity(change.object);
+    if (change.previous !== undefined) keys.delete(podIdentity(change.previous));
+    if (change.type === "DELETED" || this.podWork(change.object) === undefined) keys.delete(key);
+    else keys.add(key);
+  }
+
+  private requirePluginCycleState(profile: SchedulerProfile, pod: KubernetesObject, requiredFeatures?: readonly string[]): void {
     const requiresPreFilter = [
       "NodePorts", "NodeResourcesFit", "VolumeRestrictions", "VolumeBinding",
       "PodTopologySpread", "InterPodAffinity", "DynamicResources",
@@ -1785,7 +2036,7 @@ export class DefaultScheduler {
         throw new Error(name + " requires its PreFilter cycle state");
       }
     }
-    if (profile.nodeDeclaredFeatures !== false && requiredNodeFeatures(pod).length > 0 &&
+    if (profile.nodeDeclaredFeatures !== false && (requiredFeatures ?? requiredNodeFeatures(pod)).length > 0 &&
       pluginEnabled(profile.plugins, "filter", "NodeDeclaredFeatures") &&
       !pluginEnabled(profile.plugins, "preFilter", "NodeDeclaredFeatures")) {
       throw new Error("NodeDeclaredFeatures requires its PreFilter cycle state");
@@ -1806,12 +2057,246 @@ export class DefaultScheduler {
     return requests;
   }
 
+  private hostPorts(pod: KubernetesObject): readonly HostPortReservation[] {
+    let ports = this.hostPortCache.get(pod);
+    if (ports === undefined) {
+      ports = hostPortsForPod(pod);
+      if (ports.length === 0) ports = emptyHostPorts;
+      this.hostPortCache.set(pod, ports);
+    }
+    return ports;
+  }
+
   private schedulingRequests(pod: KubernetesObject): ResourceVector {
-    return podRequestsForScheduling(pod, this.requestAccounting);
+    // Shared Pod versions can reuse their request vectors across snapshots.
+    let requests = this.schedulingRequestCache.get(pod);
+    if (requests === undefined) {
+      requests = podRequestsForScheduling(pod, this.requestAccounting);
+      this.schedulingRequestCache.set(pod, requests);
+    }
+    return new Map(requests);
+  }
+
+  // Node objects and their ordering remain fixed for a scheduling snapshot.
+  private nodeCapacityFor(node: KubernetesObject): ResourceVector {
+    let capacity = this.nodeCapacities.get(node);
+    if (capacity === undefined) {
+      capacity = nodeCapacity(node);
+      this.nodeCapacities.set(node, capacity);
+    }
+    return capacity;
+  }
+
+  private nodesInZoneOrderFor(nodes: KubernetesObject[]): KubernetesObject[] {
+    let ordered = this.zoneOrders.get(nodes);
+    if (ordered === undefined) {
+      ordered = nodesInZoneOrder(nodes);
+      this.zoneOrders.set(nodes, ordered);
+    }
+    return ordered;
+  }
+
+  private hasPodAffinity(pod: KubernetesObject): boolean {
+    const affinity = record(record(pod.spec)?.affinity);
+    return record(affinity?.podAffinity) !== undefined || record(affinity?.podAntiAffinity) !== undefined;
+  }
+
+  private podsWithAffinity(pods: KubernetesObject[]): KubernetesObject[] {
+    let candidates = this.affinityPods.get(pods);
+    if (candidates === undefined) {
+      candidates = pods.filter((pod) => this.hasPodAffinity(pod));
+      this.affinityPods.set(pods, candidates);
+    }
+    return candidates;
+  }
+
+  private podNamesFor(pods: KubernetesObject[]): Map<string, Map<string, number>> {
+    let index = this.podNameIndexes.get(pods);
+    if (index !== undefined) return index;
+    index = new Map();
+    for (let position = 0; position < pods.length; position++) {
+      const pod = pods[position];
+      if (pod === undefined) continue;
+      const name = stringValue(pod.metadata.name);
+      if (name === undefined) continue;
+      const namespace = stringValue(pod.metadata.namespace) ?? "default";
+      let names = index.get(namespace);
+      if (names === undefined) { names = new Map(); index.set(namespace, names); }
+      if (!names.has(name)) names.set(name, position);
+    }
+    this.podNameIndexes.set(pods, index);
+    return index;
+  }
+
+  private nominatedPodsByNode(pods: KubernetesObject[]): Map<string, KubernetesObject[]> {
+    let index = this.nominationIndexes.get(pods);
+    if (index !== undefined) return index;
+    index = new Map();
+    for (const pod of pods) {
+      const name = record(pod.status)?.nominatedNodeName;
+      if (typeof name !== "string") continue;
+      const group = index.get(name);
+      if (group === undefined) index.set(name, [pod]);
+      else group.push(pod);
+    }
+    this.nominationIndexes.set(pods, index);
+    return index;
+  }
+
+  private updatePodIndexes(
+    pods: KubernetesObject[], previous: KubernetesObject | undefined, next: KubernetesObject, position?: number,
+  ): void {
+    this.volumePodIndexes.get(pods)?.update(previous, next, position);
+    const topologyCache = this.topologyPodCountCaches.get(pods);
+    if (topologyCache !== undefined) {
+      const before = topologyPodPlacement(previous), after = topologyPodPlacement(next);
+      if (before !== undefined || after !== undefined) {
+        if (topologyCache.changes.length >= maxTopologyCountChanges) this.topologyPodCountCaches.delete(pods);
+        else topologyCache.changes.push({ previous: before, next: after });
+      }
+    }
+    if (typeof record(previous?.status)?.nominatedNodeName === "string" ||
+      typeof record(next.status)?.nominatedNodeName === "string") this.nominationIndexes.delete(pods);
+    const index = this.podNameIndexes.get(pods);
+    if (index !== undefined) {
+      const name = stringValue(next.metadata.name), namespace = stringValue(next.metadata.namespace) ?? "default";
+      if (previous !== undefined && (stringValue(previous.metadata.name) !== name ||
+        (stringValue(previous.metadata.namespace) ?? "default") !== namespace)) {
+        this.podNameIndexes.delete(pods);
+      } else if (previous === undefined && name !== undefined) {
+        let names = index.get(namespace);
+        if (names === undefined) { names = new Map(); index.set(namespace, names); }
+        if (!names.has(name)) names.set(name, pods.length);
+      }
+    }
+    if ((previous !== undefined && this.hasPodAffinity(previous)) || this.hasPodAffinity(next)) this.affinityPods.delete(pods);
+    const usage = this.scoringUsage.get(pods);
+    if (usage === undefined) return;
+    if (previous !== undefined) this.adjustScoringUsage(usage, previous, -1n);
+    this.adjustScoringUsage(usage, next, 1n);
+  }
+
+  private adjustScoringUsage(usage: Map<string, ResourceVector>, pod: KubernetesObject, direction: bigint): void {
+    const nodeName = stringValue(record(pod.spec)?.nodeName);
+    if (nodeName === undefined || podIsTerminal(pod)) return;
+    const nodeUsage = usage.get(nodeName) ?? new Map();
+    const requests = this.requestsForScoring(pod);
+    for (const resource of ["cpu", "memory"]) {
+      nodeUsage.set(resource, (nodeUsage.get(resource) ?? 0n) + direction * (requests.get(resource) ?? 0n));
+    }
+    usage.set(nodeName, nodeUsage);
+  }
+
+  private adjustAssignedUsage(usage: Map<string, ResourceVector>, pod: KubernetesObject, direction: bigint): void {
+    const name = stringValue(record(pod.spec)?.nodeName);
+    if (name === undefined || podIsTerminal(pod)) return;
+    const vector = usage.get(name) ?? new Map();
+    for (const [resource, amount] of this.schedulingRequests(pod)) {
+      if (resource === "pods") continue;
+      const total = (vector.get(resource) ?? 0n) + direction * amount;
+      if (direction < 0n && total === 0n) vector.delete(resource);
+      else vector.set(resource, total);
+    }
+    const count = (vector.get("pods") ?? 0n) + direction;
+    if (count === 0n) usage.delete(name);
+    else {
+      vector.set("pods", count);
+      usage.set(name, vector);
+    }
+  }
+
+  private assignedUsageFor(pods: KubernetesObject[], nodes: KubernetesObject[]): Map<string, ResourceVector> {
+    const previous = this.podUsageSnapshot;
+    this.podUsageSnapshot = undefined;
+    const current = this.podSnapshots.canRetain(pods.length) ? new Set(pods) : undefined;
+    const result = new Map<string, ResourceVector>();
+    if (current === undefined || current.size !== pods.length) {
+      for (const node of nodes) {
+        const name = node.metadata.name;
+        if (name !== undefined) result.set(name, new Map());
+      }
+      for (const pod of pods) {
+        const name = stringValue(record(pod.spec)?.nodeName);
+        const usage = name === undefined ? undefined : result.get(name);
+        if (usage === undefined || podIsTerminal(pod)) continue;
+        const requested = this.schedulingRequests(pod);
+        requested.set("pods", 1n);
+        addResources(usage, requested);
+      }
+      return result;
+    }
+
+    // Reuse totals for stable Pod versions and rebuild after large changes.
+    const trackScoring = this.genericWorkload || [...this.profiles.values()]
+      .some((profile) => (profile.scoreWeights.NodeResourcesFit ?? 0) !== 0);
+    let usage: Map<string, ResourceVector> | undefined;
+    let scoring: Map<string, ResourceVector> | undefined;
+    if (previous !== undefined && (!trackScoring || previous.scoring !== undefined)) {
+      const added: KubernetesObject[] = [], removed: KubernetesObject[] = [];
+      for (const pod of current) {
+        if (previous.pods.has(pod)) continue;
+        added.push(pod);
+        if (added.length > maxPodUsageChanges) break;
+      }
+      if (added.length <= maxPodUsageChanges) {
+        for (const pod of previous.pods) {
+          if (current.has(pod)) continue;
+          removed.push(pod);
+          if (removed.length > maxPodUsageChanges) break;
+        }
+      }
+      if (added.length <= maxPodUsageChanges && removed.length <= maxPodUsageChanges) {
+        usage = previous.usage;
+        scoring = trackScoring ? previous.scoring : undefined;
+        for (const pod of removed) {
+          this.adjustAssignedUsage(usage, pod, -1n);
+          if (scoring !== undefined) this.adjustScoringUsage(scoring, pod, -1n);
+        }
+        for (const pod of added) {
+          this.adjustAssignedUsage(usage, pod, 1n);
+          if (scoring !== undefined) this.adjustScoringUsage(scoring, pod, 1n);
+        }
+        if (scoring !== undefined) {
+          for (const pod of removed) {
+            const name = stringValue(record(pod.spec)?.nodeName);
+            if (name !== undefined && !usage.has(name)) scoring.delete(name);
+          }
+        }
+      }
+    }
+    if (usage === undefined) {
+      usage = new Map();
+      scoring = trackScoring ? new Map() : undefined;
+      for (const pod of pods) {
+        this.adjustAssignedUsage(usage, pod, 1n);
+        if (scoring !== undefined) this.adjustScoringUsage(scoring, pod, 1n);
+      }
+    }
+    this.podUsageSnapshot = { pods: current, usage, scoring };
+    // Scheduling branches may change their totals without changing the cached snapshot.
+    if (scoring !== undefined) {
+      this.scoringUsage.set(pods, new Map([...scoring].map(([name, vector]) => [name, new Map(vector)])));
+    }
+    for (const node of nodes) {
+      const name = node.metadata.name;
+      if (name !== undefined) result.set(name, new Map(usage.get(name)));
+    }
+    return result;
+  }
+
+  private scoringUsageFor(pods: KubernetesObject[]): Map<string, ResourceVector> {
+    let usage = this.scoringUsage.get(pods);
+    if (usage === undefined) {
+      usage = new Map();
+      for (const pod of pods) this.adjustScoringUsage(usage, pod, 1n);
+      this.scoringUsage.set(pods, usage);
+    }
+    return usage;
   }
 
   async run(signal: AbortSignal): Promise<void> {
     this.extenders.setSignal(signal);
+    this.pendingPodKeys = undefined;
     const pods = this.registry.getByPlural("pods");
     const nodes = this.registry.getByPlural("nodes");
     if (pods === undefined || nodes === undefined) throw new Error("core Pod and Node APIs are required by the scheduler");
@@ -1840,20 +2325,39 @@ export class DefaultScheduler {
     this.backoff = new SchedulingBackoff(this.initialBackoffMs, this.maximumBackoffMs, () => { void queue.request(); });
     try {
       await Promise.all(resources.map((resource) => runWatchLoop(this.store, {
-        resource, includeInitialState: false,
+        resource, includeInitialState: resource === pods,
       }, signal, {
-        onInitial: () => {
+        onInitial: (changes) => {
+          if (resource === pods) {
+            this.pendingPodKeys = new Set(changes.filter((change) => this.podWork(change.object) !== undefined)
+              .map((change) => podIdentity(change.object)));
+            // Reuse the watch snapshot when work is already waiting.
+            if (this.pendingPodKeys.size > 0) this.podSnapshots.seed(pods, changes);
+          }
           this.backoff?.reconnect();
           void queue.request();
         },
         onChange: (change) => {
+          if (resource === pods) this.observePodChange(change);
           if (this.backoff?.notify(resource.plural, change) !== false) void queue.request();
         },
         onReconnect: () => {
+          if (resource === pods) {
+            this.pendingPodKeys = undefined;
+            this.podSnapshots.clear();
+            this.podUsageSnapshot = undefined;
+          }
           this.backoff?.reconnect();
           void queue.request();
         },
-        onError: this.onError,
+        onError: (error) => {
+          if (resource === pods) {
+            this.pendingPodKeys = undefined;
+            this.podSnapshots.clear();
+            this.podUsageSnapshot = undefined;
+          }
+          this.onError(error);
+        },
       })));
       await queue.settled();
     } finally {
@@ -1861,6 +2365,9 @@ export class DefaultScheduler {
       this.volumeReservations.clear();
       this.backoff.close();
       this.backoff = undefined;
+      this.pendingPodKeys = undefined;
+      this.podSnapshots.clear();
+      this.podUsageSnapshot = undefined;
     }
   }
 
@@ -1870,6 +2377,28 @@ export class DefaultScheduler {
     const podResource = this.registry.getByPlural("pods");
     const nodeResource = this.registry.getByPlural("nodes");
     if (podResource === undefined || nodeResource === undefined) return;
+    // The Pod watch keeps this set current after its initial snapshot. Most
+    // cluster changes happen with no Pods waiting for scheduling.
+    if (this.pendingPodKeys?.size === 0) {
+      this.backoff?.retain(new Set());
+      this.volumeBindings.retain(new Set());
+      this.volumeReservations.clear();
+      return;
+    }
+    const pods = await this.podSnapshots.list(podResource);
+    const pendingPods: KubernetesObject[] = [];
+    const deferredPods: KubernetesObject[] = [];
+    for (const pod of pods) {
+      const work = this.podWork(pod);
+      if (work === "schedule") pendingPods.push(pod);
+      else if (work === "resize") deferredPods.push(pod);
+    }
+    if (pendingPods.length === 0 && deferredPods.length === 0) {
+      this.backoff?.retain(new Set());
+      this.volumeBindings.retain(new Set());
+      this.volumeReservations.clear();
+      return;
+    }
     const claimResource = this.registry.getByPlural("persistentvolumeclaims", "", "v1");
     const volumeResource = this.registry.getByPlural("persistentvolumes", "", "v1");
     const classResource = this.registry.getByPlural("storageclasses", "storage.k8s.io", "v1");
@@ -1883,9 +2412,8 @@ export class DefaultScheduler {
     const replicationControllerResource = this.registry.getByPlural("replicationcontrollers", "", "v1");
     const replicaSetResource = this.registry.getByPlural("replicasets", "apps", "v1");
     const statefulSetResource = this.registry.getByPlural("statefulsets", "apps", "v1");
-    const [podList, nodeList, namespaceList, claimList, volumeList, classList, driverList, csiNodeList, attachmentList, capacityList,
+    const [nodeList, namespaceList, claimList, volumeList, classList, driverList, csiNodeList, attachmentList, capacityList,
       serviceList, replicationControllerList, replicaSetList, statefulSetList, disruptionBudgetList] = await Promise.all([
-      this.store.list(podResource),
       this.store.list(nodeResource),
       namespaceResource === undefined ? Promise.resolve(undefined) : this.store.list(namespaceResource),
       claimResource === undefined ? Promise.resolve(undefined) : this.store.list(claimResource),
@@ -1901,7 +2429,6 @@ export class DefaultScheduler {
       statefulSetResource === undefined ? Promise.resolve(undefined) : this.store.list(statefulSetResource),
       disruptionBudgetResource === undefined ? Promise.resolve(undefined) : this.store.list(disruptionBudgetResource),
     ]);
-    const pods = podList.items;
     const nodes = nodeList.items;
     const namespaces = namespaceList?.items ?? [];
     const disruptionBudgets = disruptionBudgetList?.items ?? [];
@@ -1942,41 +2469,19 @@ export class DefaultScheduler {
       assumedVolumeClaims: new Map(),
     };
     const dynamicResourceState = await this.dynamicResourceAllocator.listState(nodes);
-    const usage = new Map<string, ResourceVector>();
+    const usage = this.assignedUsageFor(pods, nodes);
     const usedHostPortsByNode = new Map<string, HostPortReservation[]>();
-    for (const node of nodes) {
-      const name = node.metadata.name;
-      if (name !== undefined) usage.set(name, new Map());
-    }
     for (const pod of pods) {
       const nodeName = record(pod.spec)?.nodeName;
       if (typeof nodeName !== "string") continue;
-      const podHostPorts = hostPortsForPod(pod);
+      const podHostPorts = this.hostPorts(pod);
       if (podHostPorts.length > 0) {
         const used = usedHostPortsByNode.get(nodeName) ?? [];
         used.push(...podHostPorts);
         usedHostPortsByNode.set(nodeName, used);
       }
-      if (podIsTerminal(pod)) continue;
-      const nodeUsage = usage.get(nodeName);
-      if (nodeUsage !== undefined) {
-        const requested = this.schedulingRequests(pod);
-        requested.set("pods", 1n);
-        addResources(nodeUsage, requested);
-      }
     }
 
-    const pendingPods = pods.filter((pod) => {
-      if (pod.metadata.deletionTimestamp !== undefined || podIsTerminal(pod)) return false;
-      const spec = record(pod.spec);
-      if (spec === undefined || typeof spec.nodeName === "string") return false;
-      if (!this.handles(pod)) return false;
-      if (!this.schedulingGatesAllow(pod)) return false;
-      return true;
-    });
-    const deferredPods = this.resizePreemption ? pods.filter((pod) =>
-      typeof record(pod.spec)?.nodeName === "string" && pod.metadata.deletionTimestamp === undefined &&
-      !podIsTerminal(pod) && this.handles(pod) && podResizeDeferred(pod)) : [];
     const groupResource = this.genericWorkload
       ? this.registry.getByPlural("podgroups", "scheduling.k8s.io", "v1beta1") : undefined;
     const groups = groupResource === undefined ? [] : (await this.store.list(groupResource)).items;
@@ -2172,7 +2677,7 @@ export class DefaultScheduler {
     const profile = this.profileForGroups(snapshot, groupIds);
     const options: Array<PlacementOption & { snapshot: SchedulingSnapshot }> = [];
     for (const domain of this.topologyDomains(tree.object, snapshot, groupIds, allowedNodes)) {
-      let assumed = structuredClone(snapshot);
+      let assumed = copySchedulingSnapshot(snapshot);
       const placements: WorkloadPlan["placements"] = [];
       const policy = record(record(tree.object.spec)?.schedulingPolicy);
       const gang = record(policy?.gang);
@@ -2433,16 +2938,15 @@ export class DefaultScheduler {
       const name = objectName(node);
       if (name === undefined || option.domain !== undefined && !option.domain.has(name)) continue;
       nodes.add(name);
-      addResources(capacity, nodeCapacity(node));
+      addResources(capacity, this.nodeCapacityFor(node));
       addResources(allocated, snapshot.usage.get(name) ?? new Map());
     }
     for (const resource of ["cpu", "memory"]) allocated.set(resource, 0n);
-    for (const pod of snapshot.pods) {
-      const node = stringValue(record(pod.spec)?.nodeName);
-      if (node === undefined || !nodes.has(node) || podIsTerminal(pod)) continue;
-      const usage = this.requestsForScoring(pod);
+    const scoringUsage = this.scoringUsageFor(snapshot.pods);
+    for (const node of nodes) {
+      const usage = scoringUsage.get(node);
       for (const resource of ["cpu", "memory"]) {
-        allocated.set(resource, (allocated.get(resource) ?? 0n) + (usage.get(resource) ?? 0n));
+        allocated.set(resource, (allocated.get(resource) ?? 0n) + (usage?.get(resource) ?? 0n));
       }
     }
     let total = 0;
@@ -2465,7 +2969,7 @@ export class DefaultScheduler {
     allowedNodes?: Set<string>,
     rejections?: Set<string>,
   ): Promise<Array<{ pod: KubernetesObject; candidate: CandidateNode }>> {
-    const assumed = structuredClone(snapshot);
+    const assumed = copySchedulingSnapshot(snapshot);
     const placements: Array<{ pod: KubernetesObject; candidate: CandidateNode }> = [];
     for (const pod of pending) {
       const waitingNode = this.volumeBindings.nodeFor(podIdentity(pod));
@@ -2499,22 +3003,23 @@ export class DefaultScheduler {
         continue;
       }
       if (excluded.has(identity)) continue;
-      planning ??= structuredClone(snapshot);
+      planning ??= copySchedulingSnapshot(snapshot);
       this.assumePlacement(planning, pod, reservation.candidate);
     }
     return planning ?? snapshot;
   }
 
   private assumePlacement(assumed: SchedulingSnapshot, pod: KubernetesObject, candidate: CandidateNode): void {
-      const assumedPod = { ...structuredClone(pod), spec: { ...structuredClone(pod.spec), nodeName: candidate.name } };
+      const assumedPod = { ...pod, spec: { ...pod.spec, nodeName: candidate.name } };
       const index = assumed.pods.findIndex((item) => podIdentity(item) === podIdentity(pod));
+      this.updatePodIndexes(assumed.pods, index < 0 ? undefined : assumed.pods[index], assumedPod, index < 0 ? undefined : index);
       if (index >= 0) assumed.pods[index] = assumedPod;
       else assumed.pods.push(assumedPod);
       const usage = assumed.usage.get(candidate.name) ?? new Map();
       addResources(usage, candidate.requested);
       assumed.usage.set(candidate.name, usage);
       const ports = assumed.hostPorts.get(candidate.name) ?? [];
-      ports.push(...hostPortsForPod(pod));
+      ports.push(...this.hostPorts(pod));
       assumed.hostPorts.set(candidate.name, ports);
       const plugins = this.profileFor(pod).plugins;
       const reserveVolumes = pluginEnabled(plugins, "reserve", "VolumeBinding");
@@ -2530,6 +3035,7 @@ export class DefaultScheduler {
         const copy = structuredClone(latest);
         copy.metadata.annotations = { ...copy.metadata.annotations, "volume.kubernetes.io/selected-node": candidate.name };
         assumed.storage.claimsByKey.set(claimKey, copy);
+        volumeStorageChanged(assumed.storage);
       }
       for (const plan of pluginEnabled(plugins, "reserve", "DynamicResources") ? candidate.dynamicResourceClaims : []) {
         if (plan.allocation === undefined) continue;
@@ -2542,15 +3048,13 @@ export class DefaultScheduler {
   }
 
   private withoutPods(snapshot: SchedulingSnapshot, removed: Set<string>): SchedulingSnapshot {
-    const result = structuredClone(snapshot);
+    const result = copySchedulingSnapshot(snapshot, true);
     result.pods = result.pods.filter((pod) => !removed.has(podIdentity(pod)));
-    result.usage.clear();
-    result.hostPorts.clear();
     for (const pod of result.pods) {
       const nodeName = stringValue(record(pod.spec)?.nodeName);
       if (nodeName === undefined) continue;
       const ports = result.hostPorts.get(nodeName) ?? [];
-      ports.push(...hostPortsForPod(pod));
+      ports.push(...this.hostPorts(pod));
       result.hostPorts.set(nodeName, ports);
       if (podIsTerminal(pod)) continue;
       const usage = result.usage.get(nodeName) ?? new Map();
@@ -2668,7 +3172,7 @@ export class DefaultScheduler {
         victims.some((pod) => !units.some((unit) => unit.pods.some((member) => podIdentity(member) === podIdentity(pod)))) ||
         !await feasible(selected)) return;
     }
-    if (victims.length > 0) await this.onPreemptWorkload(preemptor, victims);
+    if (victims.length > 0) await this.onPreemptWorkload(structuredClone(preemptor), structuredClone(victims));
   }
 
   private async groupCondition(group: KubernetesObject, scheduled: boolean, reason: string, message: string): Promise<void> {
@@ -2718,9 +3222,20 @@ export class DefaultScheduler {
     const requested = this.schedulingRequests(pod);
     const podSpec = record(pod.spec) ?? {};
     const profile = this.profileFor(pod);
-    const enabled = (point: Parameters<typeof pluginEnabled>[1], name: string): boolean =>
-      pluginEnabled(profile.plugins, point, name);
-    this.requirePluginCycleState(profile, pod);
+    const pluginNames = new Map<Parameters<typeof pluginEnabled>[1], Set<string>>();
+    const enabled = (point: Parameters<typeof pluginEnabled>[1], name: string): boolean => {
+      if (profile.plugins === undefined) return true;
+      let names = pluginNames.get(point);
+      if (names === undefined) {
+        names = new Set(profile.plugins[point].map((plugin) => plugin.name));
+        pluginNames.set(point, names);
+      }
+      return names.has(name);
+    };
+    const checkResources = enabled("filter", "NodeResourcesFit");
+    const requiredFeatures = profile.nodeDeclaredFeatures !== false && enabled("filter", "NodeDeclaredFeatures")
+      ? requiredNodeFeatures(pod) : [];
+    this.requirePluginCycleState(profile, pod, requiredFeatures);
     const volumeFilters = {
       binding: enabled("preFilter", "VolumeBinding"),
       restrictions: enabled("preFilter", "VolumeRestrictions"),
@@ -2740,29 +3255,46 @@ export class DefaultScheduler {
       }
       return [];
     }
-    const scoringUsage = new Map<string, ResourceVector>();
-    if ((profile.scoreWeights.NodeResourcesFit ?? 0) !== 0) {
-      for (const existing of pods) {
-        const nodeName = stringValue(record(existing.spec)?.nodeName);
-        if (nodeName === undefined || podIsTerminal(existing)) continue;
-        const nodeUsage = scoringUsage.get(nodeName) ?? new Map();
-        const requests = this.requestsForScoring(existing);
-        for (const resource of ["cpu", "memory"]) {
-          nodeUsage.set(resource, (nodeUsage.get(resource) ?? 0n) + (requests.get(resource) ?? 0n));
-        }
-        scoringUsage.set(nodeName, nodeUsage);
-      }
-    }
+    const scoringUsage = (profile.scoreWeights.NodeResourcesFit ?? 0) === 0 ? undefined : this.scoringUsageFor(pods);
+    const emptyUsage: ResourceVector = new Map();
     const scoringRequests = (profile.scoreWeights.NodeResourcesFit ?? 0) === 0 ? requested : this.requestsForScoring(pod);
     const placementNodes = allowedNodes === undefined ? nodes : nodes.filter((node) => allowedNodes.has(objectName(node) ?? ""));
     const imageScores = (profile.scoreWeights.ImageLocality ?? 0) === 0 ? new Map<string, number>() : imageLocalityScores(pod, placementNodes);
     const topologySpreadConstraints = topologySpreadStatesForPod(pod, pods, nodes, defaultSelectorResources,
-      this.registry.taintTolerationComparisonOperators, profile.defaultConstraints);
-    const interPodAffinityState = interPodAffinityStateForPod(pod, pods, nodes, namespaces, profile);
-    const requestedHostPorts = hostPortsForPod(pod);
+      this.registry.taintTolerationComparisonOperators, profile.defaultConstraints, this.topologyPodCountCaches,
+      this.defaultTopologySelectorCaches);
+    const topologyPodLabels = enabled("filter", "PodTopologySpread") &&
+      topologySpreadConstraints.some((constraint) => constraint.whenUnsatisfiable === "DoNotSchedule") ? labelsFor(pod) : undefined;
+    const interPodAffinityState = interPodAffinityStateForPod(pod, pods, nodes, namespaces, profile, this.podsWithAffinity(pods));
+    const requestedHostPorts = this.hostPorts(pod);
+    const volumeChecks = volumeChecksForPod(pod);
+    let nodeVolumeRequest: NodeVolumeRequest | null | undefined;
+    const volumeRequestForPod = (): NodeVolumeRequest | null => {
+      if (nodeVolumeRequest === undefined) nodeVolumeRequest = nodeVolumeRequestForPod(pod, storageState);
+      return nodeVolumeRequest;
+    };
+    let volumeRestrictions: PodVolumeRestrictions | undefined;
+    let volumeIndex: VolumePodIndex | undefined;
+    const indexForVolumes = (): VolumePodIndex => {
+      if (volumeIndex === undefined) {
+        volumeIndex = this.volumePodIndexes.get(pods);
+        if (volumeIndex === undefined) {
+          volumeIndex = new VolumePodIndex(pods);
+          this.volumePodIndexes.set(pods, volumeIndex);
+        }
+      }
+      return volumeIndex;
+    };
+    const volumePodsForNode = (name: string): readonly KubernetesObject[] => {
+      if (pods.length < 128 || nodes.length < 2) return pods;
+      return indexForVolumes().forNode(name);
+    };
+    const volumeClaimIndex = pods.length < 128 || nodes.length < 2 ? undefined : indexForVolumes;
     requested.set("pods", 1n);
+    let requestedStorageClaims: KubernetesObject[] | null | undefined;
+    let nominatedByNode: Map<string, KubernetesObject[]> | undefined;
     let candidates: CandidateNode[] = [];
-    const orderedNodes = nodesInZoneOrder(placementNodes);
+    const orderedNodes = this.nodesInZoneOrderFor(placementNodes);
     const limit = allCandidates ? orderedNodes.length : feasibleNodeLimit(
       orderedNodes.length, profile.percentageOfNodesToScore ?? 0, Object.values(profile.scoreWeights).some((weight) => weight > 0),
     );
@@ -2776,12 +3308,12 @@ export class DefaultScheduler {
         reject("NodeName");
         continue;
       }
-      const nodeFailure = nodeFilterFailure(pod, node, this.registry.taintTolerationComparisonOperators, profile);
+      const nodeFailure = nodeFilterFailure(pod, node, this.registry.taintTolerationComparisonOperators, profile, enabled, requiredFeatures);
       if (nodeFailure !== undefined) {
         reject(nodeFailure);
         continue;
       }
-      if (enabled("filter", "PodTopologySpread") && !topologySpreadAllowsNode(labelsFor(pod), node, topologySpreadConstraints)) {
+      if (topologyPodLabels !== undefined && !topologySpreadAllowsNode(topologyPodLabels, node, topologySpreadConstraints)) {
         reject("PodTopologySpread");
         continue;
       }
@@ -2793,23 +3325,34 @@ export class DefaultScheduler {
         reject("NodePorts");
         continue;
       }
-      if (enabled("filter", "VolumeRestrictions") && !volumeRestrictionsAllow(pod, name, pods, storageState)) {
-        reject("VolumeRestrictions");
-        continue;
+      if (enabled("filter", "VolumeRestrictions") && volumeChecks.restrictions) {
+        volumeRestrictions ??= volumeRestrictionsForPod(pod, pods, storageState, volumeClaimIndex);
+        if (volumeRestrictions.exclusiveConflict || volumeRestrictions.hasInlineVolumes &&
+          !volumeRestrictionsAllow(pod, name, volumePodsForNode(name), storageState, volumeRestrictions)) {
+          reject("VolumeRestrictions");
+          continue;
+        }
       }
-      if (enabled("filter", "NodeVolumeLimits") && !nodeVolumeLimitsAllow(pod, name, pods, storageState, this.volumeLimitScaling)) {
+      if (enabled("filter", "NodeVolumeLimits") && volumeChecks.nodeLimits &&
+        !nodeVolumeLimitsAllow(pod, name, pods, storageState, this.volumeLimitScaling, volumeClaimIndex, volumeRequestForPod)) {
         reject("NodeVolumeLimits");
         continue;
       }
-      if (enabled("filter", "VolumeZone") && !volumeZoneAllows(pod, node, storageState)) {
+      if (enabled("filter", "VolumeZone") && volumeChecks.zone && !volumeZoneAllows(pod, node, storageState)) {
         reject("VolumeZone");
         continue;
       }
-      const nominated = this.nominatedPodsForNode(pod, pods, name);
-      if (nominated.length > 0 && !this.podFitsOnNode(pod, node, [...pods, ...nominated], nodes, namespaces,
-        storageState, dynamicResourceState, defaultSelectorResources)) {
-        reject("NominatedPods");
-        continue;
+      if (nominatedByNode === undefined) {
+        nominatedByNode = this.nominatedPodsByNode(pods);
+      }
+      const nodeNominations = nominatedByNode.get(name);
+      if (nodeNominations !== undefined) {
+        const nominated = this.nominatedPodsForNode(pod, nodeNominations, name);
+        if (nominated.length > 0 && !this.podFitsOnNode(pod, node, [...pods, ...nominated], nodes, namespaces,
+          storageState, dynamicResourceState, defaultSelectorResources)) {
+          reject("NominatedPods");
+          continue;
+        }
       }
       const dynamicResourceClaims = enabled("filter", "DynamicResources")
         ? this.dynamicResourceAllocator.planForNode(pod, node, dynamicResourceState) : [];
@@ -2817,18 +3360,25 @@ export class DefaultScheduler {
         reject("DynamicResources");
         continue;
       }
-      const capacity = nodeCapacity(node);
+      const capacity = this.nodeCapacityFor(node);
       const nodeRequests = requestsForNode(requested, dynamicResourceClaims);
       const score = scoreNode(capacity, usage.get(name) ?? new Map(), nodeRequests, profile,
-        scoringUsage.get(name) ?? new Map(), scoringRequests);
+        scoringUsage?.get(name) ?? emptyUsage, scoringRequests, checkResources);
       if (score === undefined) {
-        for (const reason of insufficientResources(capacity, usage.get(name) ?? new Map(), nodeRequests, profile)) {
+        const failures: string[] = [];
+        insufficientResources(capacity, usage.get(name) ?? emptyUsage, nodeRequests, profile, checkResources, failures);
+        for (const reason of failures) {
           reject("NodeResourcesFit", 1, reason);
         }
         continue;
       }
-      const storagePlan = enabled("filter", "VolumeBinding") ? storagePlanForNode(pod, node, storageState)
-        : { storageClaims: [], staticBindings: [] };
+      let storagePlan: ReturnType<typeof storagePlanForNode>;
+      if (enabled("filter", "VolumeBinding")) {
+        if (requestedStorageClaims === undefined) requestedStorageClaims = storageClaimsForPod(pod, storageState);
+        storagePlan = storagePlanForNode(node, storageState, requestedStorageClaims);
+      } else {
+        storagePlan = { storageClaims: [], staticBindings: [] };
+      }
       if (storagePlan === undefined) {
         reject("VolumeBinding");
         continue;
@@ -2836,7 +3386,6 @@ export class DefaultScheduler {
       candidates.push({
         object: node,
         name,
-        capacity,
         score: 0,
         resourceScore: score,
         preferredNodeAffinityScore: preferredNodeAffinityScore(podSpec, node) +
@@ -2905,7 +3454,7 @@ export class DefaultScheduler {
     if (planning.pods.some((candidate) => record(candidate.spec)?.nodeName === nodeName &&
       this.effectivePodPriority(candidate, planning) < podPriority(pod) && podTerminatingBySchedulerPreemption(candidate))) return;
     const preemption = await this.findPreemptionCandidate(pod, planning, disruptionBudgets, nodeName);
-    if (preemption !== undefined) await this.onPreemptResize(pod, nodeName, preemption.victims);
+    if (preemption !== undefined) await this.onPreemptResize(structuredClone(pod), nodeName, structuredClone(preemption.victims));
   }
 
   private async schedulePod(
@@ -2946,14 +3495,20 @@ export class DefaultScheduler {
         const preemption = await this.findPreemptionCandidate(pod, planning, disruptionBudgets);
         if (preemption !== undefined) {
           if (this.genericWorkload && this.onPreemptWorkload !== undefined) {
-            await this.onPreemptWorkload(pod, preemption.victims, preemption.nodeName);
+            await this.onPreemptWorkload(structuredClone(pod), structuredClone(preemption.victims), preemption.nodeName);
           } else if (this.onPreempt !== undefined) {
-            await this.onPreempt(pod, preemption.nodeName, preemption.victims);
+            await this.onPreempt(structuredClone(pod), preemption.nodeName, structuredClone(preemption.victims));
           }
           const podResource = this.registry.getByPlural("pods", "", "v1");
           if (podResource !== undefined) {
-            const refreshedPods = await this.store.list(podResource);
-            pods.splice(0, pods.length, ...refreshedPods.items);
+            const refreshedPods = await this.podSnapshots.list(podResource);
+            this.affinityPods.delete(pods);
+            this.scoringUsage.delete(pods);
+            this.podNameIndexes.delete(pods);
+            this.nominationIndexes.delete(pods);
+            this.topologyPodCountCaches.delete(pods);
+            this.volumePodIndexes.delete(pods);
+            pods.splice(0, pods.length, ...refreshedPods);
           }
           return;
         }
@@ -2976,12 +3531,11 @@ export class DefaultScheduler {
     const latestPod = await this.store.get(podResource, pod.metadata.namespace, name);
     if (latestPod === undefined || record(latestPod.spec)?.nodeName !== selected.name) return false;
     const usedHostPorts = hostPorts.get(selected.name) ?? [];
-    usedHostPorts.push(...hostPortsForPod(latestPod));
+    usedHostPorts.push(...this.hostPorts(latestPod));
     hostPorts.set(selected.name, usedHostPorts);
     const namespace = stringValue(latestPod.metadata.namespace) ?? "default";
-    const existingIndex = pods.findIndex((existingPod) =>
-      stringValue(existingPod.metadata.name) === name &&
-      (stringValue(existingPod.metadata.namespace) ?? "default") === namespace);
+    const existingIndex = this.podNamesFor(pods).get(namespace)?.get(name) ?? -1;
+    this.updatePodIndexes(pods, existingIndex < 0 ? undefined : pods[existingIndex], latestPod, existingIndex < 0 ? undefined : existingIndex);
     if (existingIndex === -1) pods.push(latestPod);
     else pods[existingIndex] = latestPod;
     return true;
@@ -3091,7 +3645,7 @@ export class DefaultScheduler {
       if (otherId === identity || removed.has(otherId) || record(other.spec)?.nodeName !== nodeName || podIsTerminal(other)) continue;
       addResources(used, this.schedulingRequests(other));
     }
-    return scoreNode(nodeCapacity(node), used, this.schedulingRequests(pod), this.profileFor(pod)) !== undefined;
+    return scoreNode(this.nodeCapacityFor(node), used, this.schedulingRequests(pod), this.profileFor(pod)) !== undefined;
   }
 
   private podFitsAfterPreemption(
@@ -3141,12 +3695,12 @@ export class DefaultScheduler {
       enabled("VolumeZone") && !volumeZoneAllows(pod, node, storageState)) return false;
     const topologySpreadConstraints = topologySpreadStatesForPod(pod, pods, nodes, defaultSelectorResources,
       this.registry.taintTolerationComparisonOperators, this.profileFor(pod).defaultConstraints);
-    const interPodAffinityState = interPodAffinityStateForPod(pod, pods, nodes, namespaces, profile);
+    const interPodAffinityState = interPodAffinityStateForPod(pod, pods, nodes, namespaces, profile, this.podsWithAffinity(pods));
     if (enabled("PodTopologySpread") && !topologySpreadAllowsNode(labelsFor(pod), node, topologySpreadConstraints) ||
         enabled("InterPodAffinity") && !interPodAffinityAllowsNode(node, interPodAffinityState) ||
-        enabled("NodePorts") && hostPortReservationsConflict(hostPortsForPod(pod), pods
+        enabled("NodePorts") && hostPortReservationsConflict(this.hostPorts(pod), pods
           .filter((candidate) => record(candidate.spec)?.nodeName === nodeName)
-          .flatMap(hostPortsForPod))) return false;
+          .flatMap((item) => this.hostPorts(item)))) return false;
 
     const usage: ResourceVector = new Map();
     for (const candidate of pods) {
@@ -3160,8 +3714,8 @@ export class DefaultScheduler {
     const dynamicResourceClaims = enabled("DynamicResources")
       ? this.dynamicResourceAllocator.planForNode(pod, node, dynamicResourceState) : [];
     if (dynamicResourceClaims === undefined ||
-      scoreNode(nodeCapacity(node), usage, requestsForNode(requested, dynamicResourceClaims), profile) === undefined) return false;
-    return !enabled("VolumeBinding") || storagePlanForNode(pod, node, storageState) !== undefined;
+      scoreNode(this.nodeCapacityFor(node), usage, requestsForNode(requested, dynamicResourceClaims), profile) === undefined) return false;
+    return !enabled("VolumeBinding") || storagePlanForNode(node, storageState, storageClaimsForPod(pod, storageState)) !== undefined;
   }
 
   private async clearNominatedNodeName(pod: KubernetesObject): Promise<void> {
@@ -3286,6 +3840,7 @@ export class DefaultScheduler {
         }
         storageState.assumedVolumeClaims.set(staticVolumeName, key);
         storageState.claimsByKey.set(key, claim);
+        volumeStorageChanged(storageState);
         volumesReady = false;
         continue;
       }
@@ -3301,6 +3856,7 @@ export class DefaultScheduler {
       } else {
         storageState.claimsByKey.set(key, claim);
       }
+      volumeStorageChanged(storageState);
       volumesReady = false;
     }
     if (!volumesReady) {

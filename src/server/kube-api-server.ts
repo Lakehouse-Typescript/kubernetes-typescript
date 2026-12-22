@@ -1,19 +1,21 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { compareListCursor, ExpiredListContinuation, ListContinuationTokens, type ListCursor } from "./list-continuation.js";
-import { isIP, Socket } from "node:net";
+import { isIP, Socket, type AddressInfo } from "node:net";
 import os from "node:os";
 import { createServer, IncomingMessage, request as requestHttp, type Server, type ServerResponse } from "node:http";
 import { createServer as createSecureServer, request as requestHttps } from "node:https";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { clonePlainObject } from "../util/clone.js";
 import { parsePodLogOptions } from "../api/pod-log-options.js";
+import { normalizeKubernetesJsonTimes } from "../api/kubernetes-json-times.js";
 import {
-  decodeKubernetesProtobuf, encodeKubernetesProtobuf, encodeKubernetesProtobufWatchEvent, normalizeKubernetesJsonTimes,
-  prefersKubernetesProtobuf, supportsKubernetesProtobuf,
+  decodeKubernetesProtobuf, encodeKubernetesProtobuf, encodeKubernetesProtobufWatchEvent, kubernetesProtobufListEncoder,
+  prefersKubernetesProtobuf, supportsKubernetesProtobuf, supportsKubernetesProtobufList,
 } from "../api/kubernetes-protobuf.js";
 import { defaultCustomResource, pruneCustomResource } from "../api/custom-resource-defaults.js";
 import { initializeResourceGeneration, updateResourceGeneration } from "../api/resource-generation.js";
-import { negotiateResponseRepresentation, projectPartialMetadata, type ResponseRepresentation } from "../api/partial-metadata.js";
+import { negotiateResponseRepresentation, projectOwnedPartialMetadata, projectPartialMetadata, type ResponseRepresentation } from "../api/partial-metadata.js";
 import { supportsTableResponse, tableIncludeObject, tableResponse } from "../api/table-response.js";
 import { normalizeClaimDataSources, validateClaimDataSourceUpdate } from "../api/pvc-data-source.js";
 import { initializePersistentVolumeStatus } from "../api/persistent-volume-status.js";
@@ -33,8 +35,10 @@ import { applyHpaToleranceGate } from "../api/hpa-tolerance.js";
 import { validateHpaSpec, validateHpaStatus } from "../api/hpa-validation.js";
 import { validateCustomResourceCEL, validateCustomResourceCELSchema } from "./custom-resource-cel.js";
 import { connectObjectSelectorMatches, connectWireObject, podConnectKind, podConnectOptions, podConnectUrl, proxyConnectKind } from "../api/connect-options.js";
-import { applyJsonPatch, applyServerSideApply, applyStrategicMergePatch, mergePatch, trackUpdateManagedFields } from "../api/patch.js";
-import { validFieldManager } from "../api/metadata-validation.js";
+import {
+  applyJsonPatch, applyServerSideApply, applyStrategicMergePatch, mergePatch, mergeStatusPatch, trackUpdateManagedFields,
+} from "../api/patch.js";
+import { metadataCauses, validFieldManager } from "../api/metadata-validation.js";
 import {
   addVolumeProtectionFinalizer,
   compositePodGroupProtectionFinalizer,
@@ -73,6 +77,7 @@ import {
   validateResourceQuotaStatus,
   validateCustomResourceStoredVersions,
   validateOpenApiObject,
+  validateResourceSchema,
   ResourceRegistry,
   type FieldValidationMode,
   type ResourceDefinition,
@@ -91,10 +96,12 @@ import {
   type StatusCause,
 } from "../api/types.js";
 import type { ObjectStore, StoreChange, StoreListPage, StoreListPageOptions } from "../storage/object-store.js";
-import { parseStorageRevision, validateListPage } from "../storage/object-store.js";
-import { runWatchLoop } from "../storage/watch-loop.js";
+import { isCorePodResource, parseStorageRevision, validateListPage } from "../storage/object-store.js";
+import { openWatch, runWatchLoop } from "../storage/watch-loop.js";
+import { withAbortSignal } from "../storage/abortable.js";
 import { ReadCachingObjectStore } from "../storage/read-caching-object-store.js";
 import { MemoryObjectStore } from "../storage/memory-object-store.js";
+import { storedObjectByteSize } from "../storage/object-size.js";
 import { RequestAuthenticator, type UserInfo } from "../auth/authentication.js";
 import { impersonateUser } from "../auth/impersonation.js";
 import { StructuredJwtAuthenticator } from "../auth/structured-jwt.js";
@@ -115,6 +122,7 @@ import {
 import { validateFlowControlObject } from "./api-priority-and-fairness-validation.js";
 import {
   AuditLogger,
+  auditRequiresResponseObject,
   captureAuditAnnotation,
   captureAuditRequestObject,
   captureAuditResponseObject,
@@ -146,12 +154,15 @@ import { prepareUpdate } from "./prepare-update.js";
 import { statusUpdateMetadata } from "../api/status-strategy.js";
 import { allowsUnconditionalUpdate } from "./update-strategy.js";
 import { writeWatchChunk } from "./watch-response.js";
+import { writeJsonList, writeJsonListPages } from "./json-list-response.js";
+import { writeProtobufListPages } from "./protobuf-list-response.js";
+import { openStoreListSnapshot } from "../storage/list-snapshot.js";
 import { listWatchOptions } from "./list-watch-options.js";
 import { mergePodResizeFields, replacePodEphemeralContainers } from "./pod-update-validation.js";
 import { validateMirrorPodUpdate, validatePodEphemeralContainersUpdate, validatePodResize, validatePodResourcesImmutable, validatePodEphemeralContainersOnCreate, validatePodSpecUpdate } from "./pod-update-validation.js";
 import { validatePersistentVolumeClaimResize, validatePersistentVolumeClaimAttributesClassUpdate } from "./pvc-update-validation.js";
 import { validatePodCertificateStatus } from "../api/pod-certificate.js";
-import { initializePodStatus, podProbeProtocolCauses, workloadPodSpec } from "../api/pod-defaults.js";
+import { defaultPodStatus, initializePodStatus, podProbeProtocolCauses, workloadPodSpec } from "../api/pod-defaults.js";
 import { dropDisabledGroupPreemptionPolicy } from "../api/workload-preemption-policy.js";
 import { nodeDisablesResizePreemption, podResizeDeferred } from "../cluster/pod-resize.js";
 import { dropDisabledVolumeUserFields, validateVolumeUserFields } from "../api/volume-user-fields.js";
@@ -164,6 +175,7 @@ import { validateEventWrite } from "../api/event-validation.js";
 import { TlsFileReloader } from "./tls-file-reloader.js";
 
 const maximumBodyBytes = 16 * 1024 * 1024;
+const watchInitialBatchSize = 128;
 
 function updateFieldManager(request: IncomingMessage): string {
   const url = new URL(request.url ?? "/", "http://kubernetes.default");
@@ -286,6 +298,8 @@ interface UpdateAdmissionContext {
 }
 
 export interface KubeApiServerOptions {
+  // Disable when the controller manager runs the service account controller.
+  embeddedServiceAccountController?: boolean;
   coordinatedLeaderElection?: boolean;
   strictIPCIDRValidation?: boolean;
   serviceAccountNodeAudienceRestriction?: boolean;
@@ -326,6 +340,7 @@ export interface KubeApiServerOptions {
   podCertificateRequest?: boolean;
   host?: string;
   port?: number;
+  corsAllowedOrigins?: string[];
   advertiseAddress?: string;
   advertisePort?: number;
   nodeStreamScheme?: "http" | "https";
@@ -387,6 +402,8 @@ export interface KubeApiServerOptions {
 
 const responseRepresentations = new WeakMap<ServerResponse, ResponseRepresentation>();
 const tableRepresentations = new WeakMap<ServerResponse, { resource: ResourceDefinition; includeObject: "Metadata" | "Object" | "None" }>();
+const listStreamPageSize = 64;
+const maxListPageBytes = 8 * 1024 * 1024;
 
 function sendJson(
   response: ServerResponse,
@@ -483,13 +500,18 @@ function parseFieldValidation(url: URL): FieldValidationMode {
   return values[0] as FieldValidationMode;
 }
 
+function quoteHeaderText(value: string): string {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (character) =>
+    "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 function warningHeaders(warnings: string[], admissionWarnings: string[] = []): Record<string, string> {
   if (warnings.length === 0 && admissionWarnings.length === 0) return {};
   const values: string[] = [];
   let omitted = false;
   for (const field of new Set(warnings)) {
-    const label = field.length > 256 ? field.slice(0, 256) + "…" : field;
-    const warning = "299 - " + JSON.stringify(label.startsWith("duplicate field ") ? label : "unknown field " + label);
+    const label = field.length > 256 ? field.slice(0, 256) + "..." : field;
+    const warning = "299 - " + quoteHeaderText(label.startsWith("duplicate field ") ? label : "unknown field " + label);
     if (Buffer.byteLength([...values, warning].join(", ")) > 6_000) {
       omitted = true;
       break;
@@ -497,7 +519,7 @@ function warningHeaders(warnings: string[], admissionWarnings: string[] = []): R
     values.push(warning);
   }
   for (const message of new Set(admissionWarnings)) {
-    const warning = "299 - " + JSON.stringify(message.length > 120 ? message.slice(0, 117) + "..." : message);
+    const warning = "299 - " + quoteHeaderText(message.length > 120 ? message.slice(0, 117) + "..." : message);
     if (Buffer.byteLength([...values, warning].join(", ")) > 6_000) {
       omitted = true;
       break;
@@ -859,6 +881,7 @@ export class KubeApiServer {
   private readonly apiAudiences: string[];
   private readonly podBinder: PodBinder;
   private readonly serviceAccountController: ServiceAccountController;
+  private readonly embeddedServiceAccountController: boolean;
   private readonly serviceAccountAdmission: ServiceAccountAdmission;
   private readonly serviceAllocator: ServiceAllocator;
   private readonly authenticator: RequestAuthenticator;
@@ -899,6 +922,7 @@ export class KubeApiServer {
   private readonly backingStore: ObjectStore;
   private readonly registeredDefinitions = new Set<string>();
   private definitionWatch: Promise<void> | undefined;
+  private serviceAccountWatch: Promise<void> | undefined;
   private serviceIPMaintenance: Promise<void> | undefined;
   private readonly activeRequestDrainWaiters = new Set<() => void>();
   private readonly nonLongRunningRequestDrainWaiters = new Set<() => void>();
@@ -906,6 +930,7 @@ export class KubeApiServer {
   private kubernetesServiceEndpoints: KubernetesServiceEndpoints | undefined;
   private readonly advertiseAddress: string | undefined;
   private readonly advertisePort: number | undefined;
+  private readonly corsAllowedOrigins: ReadonlySet<string>;
   private bootstrapped = false;
   private shuttingDown = false;
   private rejectingNewRequests = false;
@@ -914,9 +939,28 @@ export class KubeApiServer {
   private activeNonLongRunningRequests = 0;
   private shutdownPromise: Promise<void> | undefined;
 
+  get address(): AddressInfo | undefined {
+    const address = this.server?.address();
+    return address && typeof address !== "string" ? address : undefined;
+  }
+
   constructor(options: KubeApiServerOptions = {}) {
+    this.embeddedServiceAccountController = options.embeddedServiceAccountController !== false;
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 6443;
+    const corsAllowedOrigins = (options.corsAllowedOrigins ?? []).map((origin) => origin.trim());
+    if (corsAllowedOrigins.some((origin) => {
+      if (origin === "" || origin === "*") return true;
+      try {
+        const parsed = new URL(origin);
+        return (parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== origin;
+      } catch {
+        return true;
+      }
+    })) {
+      throw new Error("API CORS origins must be explicit HTTP or HTTPS origins");
+    }
+    this.corsAllowedOrigins = new Set(corsAllowedOrigins);
     this.advertiseAddress = options.advertiseAddress;
     this.advertisePort = options.advertisePort;
     if (this.advertiseAddress !== undefined && (isIP(this.advertiseAddress) === 0 ||
@@ -1012,7 +1056,10 @@ export class KubeApiServer {
     }
     const backingStore = options.store ?? new MemoryObjectStore();
     this.backingStore = backingStore;
-    const cachedBackingStore = new ReadCachingObjectStore(backingStore, true);
+    // The memory store already maintains local collections and observes writes
+    // synchronously. A second collection cache would duplicate its objects.
+    const cachedBackingStore = new ReadCachingObjectStore(backingStore, true,
+      backingStore.constructor !== MemoryObjectStore);
     this.resourceQuotaController = new ResourceQuotaController(cachedBackingStore, this.registry, {
       podLevelResources: this.podLevelResources,
       fixPodLevelQosClass: this.fixPodLevelQosClass,
@@ -1372,6 +1419,10 @@ export class KubeApiServer {
       await this.kubernetesServiceEndpoints.start();
       this.serviceIPMaintenance = this.serviceAllocator.runMaintenance(this.definitionWatchAbort.signal)
         .catch((error: unknown) => console.error("Service IP maintenance stopped", error));
+      if (this.embeddedServiceAccountController) {
+        this.serviceAccountWatch = this.serviceAccountController.run(this.definitionWatchAbort.signal)
+          .catch((error: unknown) => console.error("Service account controller stopped", error));
+      }
     } catch (error) {
       await this.close();
       throw error;
@@ -1804,8 +1855,19 @@ export class KubeApiServer {
       });
     }
     response.setHeader("x-content-type-options", "nosniff");
-    response.setHeader("access-control-allow-origin", "*");
-    response.setHeader("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    const requestOrigin = request.headers.origin;
+    if (this.corsAllowedOrigins.size > 0 && requestOrigin !== undefined) {
+      const currentVary = response.getHeader("vary");
+      const varyEntries = (Array.isArray(currentVary) ? currentVary.join(",") : currentVary?.toString() ?? "")
+        .split(",").map((entry) => entry.trim()).filter(Boolean);
+      if (!varyEntries.some((entry) => entry.toLowerCase() === "origin")) varyEntries.push("Origin");
+      response.setHeader("vary", varyEntries.join(", "));
+    }
+    const corsOriginAllowed = typeof requestOrigin === "string" && this.corsAllowedOrigins.has(requestOrigin);
+    if (corsOriginAllowed) {
+      response.setHeader("access-control-allow-origin", requestOrigin);
+      response.setHeader("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    }
     const allowedHeaders = new Set([
       "authorization", "content-type", "accept", "audit-id", "impersonate-user", "impersonate-group", "impersonate-uid",
     ]);
@@ -1818,10 +1880,7 @@ export class KubeApiServer {
         if (/^impersonate-extra-[a-z0-9._%+-]+$/.test(header)) allowedHeaders.add(header);
       }
     }
-    response.setHeader(
-      "access-control-allow-headers",
-      [...allowedHeaders].join(", "),
-    );
+    if (corsOriginAllowed) response.setHeader("access-control-allow-headers", [...allowedHeaders].join(", "));
     if (request.method === "OPTIONS" && (request.headers["access-control-request-method"] !== undefined ||
         !isCoreProxyPath(new URL(request.url ?? "/", "http://kubernetes.default").pathname))) {
       auditSession?.setUser(undefined);
@@ -1835,7 +1894,7 @@ export class KubeApiServer {
     let admission: ApiAdmission | undefined;
     const admissionAbort = new AbortController();
     const abortAdmission = (): void => {
-      if (!response.writableEnded && !response.destroyed) admissionAbort.abort();
+      if (!response.writableEnded) admissionAbort.abort();
     };
     request.once("aborted", abortAdmission);
     response.once("close", abortAdmission);
@@ -1875,8 +1934,7 @@ export class KubeApiServer {
       }
       const warning = deprecation?.warning ?? route.resource?.deprecationWarning;
       if (warning !== undefined) {
-        const quoted = JSON.stringify(warning).replace(/[^\x20-\x7e]/g, (character) =>
-          "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+        const quoted = quoteHeaderText(warning);
         response.setHeader("warning", "299 - " + quoted);
       }
       await this.handleResource(request, response, url, route, user, admission.release);
@@ -1912,6 +1970,7 @@ export class KubeApiServer {
     this.authenticator.close();
     this.authorizer.close();
     await this.definitionWatch;
+    await this.serviceAccountWatch;
     await this.serviceIPMaintenance;
     await this.kubernetesServiceEndpoints?.close().catch((error: unknown) =>
       console.error("API service endpoint cleanup failed", error));
@@ -2086,14 +2145,9 @@ export class KubeApiServer {
         }
       }
     }
-    const namespaceResource = this.registry.getByPlural("namespaces");
-    if (namespaceResource !== undefined) {
-      const snapshot = await this.store.list(namespaceResource);
-      for (const namespace of snapshot.items) {
-        const name = namespace.metadata.name;
-        if (typeof name === "string" && name !== "") {
-          await this.serviceAccountController.ensureDefaultServiceAccount(name);
-        }
+    if (namespaces !== undefined) {
+      for (const name of ["default", "kube-node-lease", "kube-public", "kube-system"]) {
+        await this.serviceAccountController.ensureDefaultServiceAccount(name);
       }
     }
     await this.bootstrapSystemPriorityClasses();
@@ -2846,9 +2900,28 @@ export class KubeApiServer {
     const allowStatefulSetRecreateStrategy = oldStrategy?.type === "Recreate";
     const oldRolling = isRecord(oldStrategy?.rollingUpdate) ? oldStrategy.rollingUpdate : undefined;
     const preserveStatefulSetMaxUnavailable = oldRolling?.maxUnavailable != null;
-    if (statusOnly) {
+    if (statusOnly && operation === "UPDATE" && resource.apiVersion === "v1" && resource.kind === "Pod" &&
+        resource.customResourceDefinition === undefined && value === baseline && oldObject !== undefined) {
+      // The prepared spec has already been normalized. Recheck the fields restored by status handling.
+      const fields: KubernetesObject = {
+        apiVersion: value.apiVersion, kind: value.kind,
+        metadata: statusUpdateMetadata(resource, value.metadata, oldObject.metadata),
+      };
+      if (Object.hasOwn(value, "status")) fields.status = structuredClone(value.status);
+      defaultPodStatus(fields, resource.schemaVersion ?? "1.37");
+      const checked = validateResourceSchema(fields, resource, resource.kind, fields.metadata.name, {
+        fieldValidation: "Ignore",
+      }) as KubernetesObject;
+      normalized = { ...value, metadata: checked.metadata };
+      if (Object.hasOwn(checked, "status")) normalized.status = checked.status;
+      else delete normalized.status;
+      const causes = metadataCauses(normalized, resource.namespaced, oldObject);
+      if (causes.length) throw invalid(resource.kind, normalized.metadata.name, causes);
+      resource.validate?.(normalized);
+    } else if (statusOnly) {
       if (oldObject === undefined) throw new ApiError("InternalError", "status update is missing the current object");
-      const statusObject = structuredClone(oldObject);
+      // Normalization copies the object before modifying its fields.
+      const statusObject = { ...oldObject };
       statusObject.metadata = statusUpdateMetadata(resource, value.metadata, oldObject.metadata);
       if (Object.hasOwn(value, "status")) statusObject.status = structuredClone(value.status) as Record<string, unknown>;
       else delete statusObject.status;
@@ -2881,7 +2954,7 @@ export class KubeApiServer {
     ] as const;
     for (const key of protectedMetadata) {
       if (Object.hasOwn(baseline.metadata, key)) {
-        normalized.metadata[key] = structuredClone(baseline.metadata[key]) as never;
+        normalized.metadata[key] = clonePlainObject(baseline.metadata[key]) as never;
       } else {
         delete normalized.metadata[key];
       }
@@ -3356,7 +3429,16 @@ export class KubeApiServer {
       if (object === undefined) throw notFound(resource.kind, route.name, route.namespace);
       sendJson(response, 200, await this.objectForRequest(object, resource, route.namespace));
     } else {
-      await this.listResources(response, url, route, resource);
+      const controller = new AbortController();
+      const abort = (): void => controller.abort();
+      request.once("aborted", abort);
+      response.once("close", abort);
+      if (request.aborted || response.destroyed) abort();
+      try { await this.listResources(response, url, route, resource, controller.signal); }
+      finally {
+        request.removeListener("aborted", abort);
+        response.removeListener("close", abort);
+      }
     }
   }
 
@@ -3595,7 +3677,11 @@ export class KubeApiServer {
     if (current === undefined) throw notFound(resource.kind, route.name, route.namespace);
     const requestCurrent = await this.objectForRequest(current, resource, route.namespace);
     let apply: (object: KubernetesObject) => unknown;
-    if (contentType === "application/merge-patch+json") apply = (object) => mergePatch(object, body);
+    if (contentType === "application/merge-patch+json") {
+      apply = route.subresource === "status" || route.subresource === "approval"
+        ? (object) => mergeStatusPatch(object, body)
+        : (object) => mergePatch(object, body);
+    }
     else if (contentType === "application/strategic-merge-patch+json") {
       if (resource.customResourceDefinition !== undefined) {
         throw new ApiError("UnsupportedMediaType", "strategic merge patch is not supported for custom resources");
@@ -3822,9 +3908,6 @@ export class KubeApiServer {
       created = await createStoredObject();
     }
     const responseObject = await this.objectForRequest(created, resource, route.namespace);
-    if (!dryRun && resource.kind === "Namespace" && responseObject.metadata.name !== undefined) {
-      await this.serviceAccountController.ensureDefaultServiceAccount(responseObject.metadata.name);
-    }
     sendJson(response, 201, responseObject, {
       location: this.objectLocation(resource, route.namespace, responseObject.metadata.name ?? ""),
       ...warningHeaders(warnings, admissionWarnings),
@@ -4293,7 +4376,7 @@ export class KubeApiServer {
       }
     }
     const spec = object.spec;
-    if (spec === undefined) return;
+    if (!isRecord(spec)) return;
     if (object.apiVersion === "v1" && object.kind === "Node" && !this.resizePreemption &&
       previous?.spec?.podPreemptionPolicy == null) delete spec.podPreemptionPolicy;
     if (object.apiVersion === "v1" && object.kind === "Pod") {
@@ -4381,7 +4464,12 @@ export class KubeApiServer {
         prepared.spec ??= {};
         prepared.spec.resources = structuredClone(currentForRequest.spec.resources);
       }
-      prepared = replacePodEphemeralContainers(currentForRequest, prepared, ephemeralContainersOnly);
+      if (statusOnly) {
+        prepared.spec = isRecord(prepared.spec) ? prepared.spec : {};
+        prepared.metadata.resourceVersion = currentForRequest.metadata.resourceVersion;
+      } else {
+        prepared = replacePodEphemeralContainers(currentForRequest, prepared, ephemeralContainersOnly);
+      }
       if (ephemeralContainersOnly) {
         validatePodEphemeralContainersUpdate(prepared, currentForRequest);
         await this.serviceAccountAdmission.validateEphemeral(resource, prepared);
@@ -4588,15 +4676,26 @@ export class KubeApiServer {
     url: URL,
     route: ParsedRoute,
     resource: ResourceDefinition,
+    signal: AbortSignal,
   ): Promise<void> {
     const listOptions = listWatchOptions(url.searchParams, false);
     const labels = parseLabelSelector(url.searchParams.get("labelSelector"));
     const fields = parseFieldSelector(url.searchParams.get("fieldSelector"), resource);
+    const podNodeName = isCorePodResource(resource)
+      ? fields.find((field) => field.key === "spec.nodeName" && field.operator === "equals")?.values[0]
+      : undefined;
+    const storeOptions = { podNodeName, signal };
     const selectRequestedVersion = (resource.customResourceDefinition !== undefined || isEventsV1(resource)) &&
       (labels.length > 0 || fields.length > 0);
-    const selectItems = async (values: KubernetesObject[]): Promise<KubernetesObject[]> => {
+    const selectItems = async (values: KubernetesObject[], consume = false): Promise<KubernetesObject[]> => {
+      if (labels.length === 0 && fields.length === 0) return values;
       const candidates = selectRequestedVersion ? await this.objectsForRequest(values, resource, route.namespace) : values;
-      return candidates.filter((object) => selected(object, labels, fields));
+      if (!consume) return candidates.filter((object) => selected(object, labels, fields));
+      if (candidates !== values) values.length = 0;
+      let count = 0;
+      for (const object of candidates) if (selected(object, labels, fields)) candidates[count++] = object;
+      candidates.length = count;
+      return candidates;
     };
     const selectorKey = JSON.stringify([url.searchParams.get("labelSelector") ?? "", url.searchParams.get("fieldSelector") ?? ""]);
     const requestedLimit = parseNonNegativeInteger(url.searchParams.get("limit"), "limit");
@@ -4617,26 +4716,114 @@ export class KubeApiServer {
     const exact = requested > 0n && (listOptions.resourceVersionMatch === "Exact" ||
       listOptions.resourceVersionMatch === "" && limit !== undefined);
     let resourceVersion = cursor?.resourceVersion ?? (exact ? requested.toString() : undefined);
+    const representation = responseRepresentations.get(response);
+    const json = representation === undefined ? !prefersKubernetesProtobuf(response.req.headers.accept) : representation.format === "json";
+    const listKind = resource.listKind ?? resource.kind + "List";
+    const protobufList = !json && supportsKubernetesProtobufList(
+      representation?.kind === "PartialObjectMetadataList" ? "meta.k8s.io/" + representation.version : resource.apiVersion,
+      representation?.kind === "PartialObjectMetadataList" ? representation.kind : listKind,
+    );
     let page: KubernetesObject[] = [];
     let more = false;
     let totalCount: number | undefined;
     try {
+      if (limit === undefined && (json || protobufList) && !auditRequiresResponseObject(response)) {
+        const directStorage = resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
+          builtinStorageVersion(resource) === undefined;
+        const metadataOnly = directStorage && (representation?.kind === "PartialObjectMetadataList" ||
+          json && response.req.method === "HEAD" && representation?.kind === undefined) &&
+          fields.every((field) => field.key === "metadata.name" || field.key === "metadata.namespace");
+        const labelSelector = directStorage && labels.length > 0 ? url.searchParams.get("labelSelector") ?? undefined : undefined;
+        const snapshot = await withAbortSignal(openStoreListSnapshot(this.backingStore, resource, route.namespace, {
+          revision: resourceVersion, limit: listStreamPageSize, podNodeName, signal,
+          ...(labelSelector === undefined ? {} : { labelSelector }),
+          ...(metadataOnly ? { metadataOnly: true } : {}),
+          after: cursor === undefined ? undefined : { namespace: cursor.lastNamespace, name: cursor.lastName },
+        }), signal);
+        resourceVersion = snapshot.revision;
+        const current = parseStorageRevision(resourceVersion);
+        if (cursor === undefined && requested > current) throw tooLargeResourceVersion(requested, current);
+        const header = { apiVersion: resource.apiVersion, kind: listKind,
+          metadata: { resourceVersion, continue: "" } };
+        const convert = async (batch: KubernetesObject[]): Promise<KubernetesObject[]> => {
+          const selected = await selectItems(batch, true);
+          return selectRequestedVersion ? selected : this.objectsForRequest(selected, resource, route.namespace);
+        };
+        const field = representation?.kind === "Table" ? "rows" : "items";
+        const format = (items: KubernetesObject[]): Record<string, unknown> => {
+          const list = { ...header, items };
+          const table = tableRepresentations.get(response);
+          const value = representation?.kind === "Table" && table !== undefined
+            ? tableResponse(list, table.resource, representation, table.includeObject)
+            : representation === undefined ? list : projectOwnedPartialMetadata(list, representation);
+          if (!isRecord(value) || !Array.isArray(value[field])) throw new Error("invalid list representation");
+          return value;
+        };
+        const selectedPages = (async function* () {
+          for await (const batch of snapshot.pages) {
+            if (response.destroyed || response.writableEnded) return;
+            yield await convert(batch);
+          }
+        })();
+        const initial: KubernetesObject[] = [];
+        try {
+          while (initial.length < 128) {
+            const next = await selectedPages.next();
+            if (next.done) {
+              if (!response.destroyed && !response.writableEnded) sendJson(response, 200, { ...header, items: initial });
+              return;
+            }
+            initial.push(...next.value);
+          }
+          const wireHeader = format([]);
+          delete wireHeader[field];
+          const wirePages = (async function* () {
+            if (json && response.req.method === "HEAD") {
+              yield initial;
+              yield* selectedPages;
+              return;
+            }
+            const first = format(initial)[field] as unknown[];
+            if (first !== initial) initial.length = 0;
+            yield first;
+            for await (const batch of selectedPages) yield format(batch)[field] as unknown[];
+          })();
+          if (json) {
+            await writeJsonListPages(response, wireHeader, wirePages, {
+              field, canonical: representation?.kind === undefined && header.kind === "ControllerRevisionList",
+            });
+          } else {
+            const encoder = kubernetesProtobufListEncoder(wireHeader);
+            if (encoder === undefined) throw new Error("Invalid Protobuf list type");
+            await writeProtobufListPages(response, wireHeader, encoder, wirePages);
+          }
+          return;
+        } finally { await selectedPages.return(undefined); }
+      }
       if (limit === undefined) {
-        const snapshot = resourceVersion === undefined
-          ? await this.backingStore.list(resource, route.namespace)
-          : await this.store.listAtRevision(resource, route.namespace, resourceVersion);
+        const snapshot = await withAbortSignal(resourceVersion === undefined
+          ? this.backingStore.list(resource, route.namespace, undefined, storeOptions)
+          : this.store.listAtRevision(resource, route.namespace, resourceVersion, storeOptions), signal);
         resourceVersion = snapshot.revision;
         const current = parseStorageRevision(resourceVersion);
         if (cursor === undefined && requested > current) {
           throw tooLargeResourceVersion(requested, current);
         }
-        page = await selectItems(snapshot.items);
-        if (cursor !== undefined) page = page.filter((object) => compareListCursor(object, cursor!) > 0);
+        // The store returns caller-owned objects. Reuse the snapshot as the response is written.
+        page = await selectItems(snapshot.items, true);
+        if (cursor !== undefined) {
+          let count = 0;
+          for (const object of page) if (compareListCursor(object, cursor) > 0) page[count++] = object;
+          page.length = count;
+        }
       } else {
         let after = cursor === undefined ? undefined : { namespace: cursor.lastNamespace, name: cursor.lastName };
-        const batchLimit = Math.min(500, Math.max(labels.length > 0 || fields.length > 0 ? 64 : 1, limit + 1));
+        const batchLimit = Math.min(listStreamPageSize, Math.max(labels.length > 0 || fields.length > 0 ? 64 : 1, limit + 1));
+        let pageBytes = 0;
         while (true) {
-          const batch = await this.store.listPage(resource, route.namespace, { revision: resourceVersion, after, limit: batchLimit });
+          const batch = await withAbortSignal(this.store.listPage(resource, route.namespace, {
+            revision: resourceVersion, after, limit: batchLimit, podNodeName, signal,
+          }), signal);
           resourceVersion ??= batch.revision;
           const current = parseStorageRevision(resourceVersion);
           if (cursor === undefined && requested > current) {
@@ -4644,8 +4831,10 @@ export class KubeApiServer {
           }
           totalCount ??= batch.totalCount;
           for (const object of await selectItems(batch.items)) {
-            if (page.length === limit) { more = true; break; }
+            const objectBytes = storedObjectByteSize(object);
+            if (page.length === limit || page.length > 0 && pageBytes + objectBytes > maxListPageBytes) { more = true; break; }
             page.push(object);
+            pageBytes += objectBytes;
           }
           if (more || !batch.more) break;
           const last = batch.items.at(-1);
@@ -4655,7 +4844,7 @@ export class KubeApiServer {
       }
     } catch (error) {
       if (cursor === undefined || !(error instanceof ApiError) || error.reason !== "Gone") throw error;
-      const latest = await this.store.currentRevision();
+      const latest = await this.store.currentRevision(signal);
       if (latest === "0") throw error;
       throw new ExpiredListContinuation(this.continuationTokens.encode({ ...cursor, resourceVersion: latest }));
     }
@@ -4680,6 +4869,10 @@ export class KubeApiServer {
       },
       items: selectRequestedVersion ? page : await this.objectsForRequest(page, resource, route.namespace),
     };
+    if (json && representation?.kind === undefined && response.req.method !== "HEAD" && list.kind !== "ControllerRevisionList" && list.items.length >= 128) {
+      await writeJsonList(response, list);
+      return;
+    }
     sendJson(response, 200, list);
   }
 
@@ -4703,13 +4896,39 @@ export class KubeApiServer {
     const timeoutSecondsValue = parseNonNegativeInteger(url.searchParams.get("timeoutSeconds"), "timeoutSeconds");
     const timeoutSeconds = timeoutSecondsValue === 0 ? undefined : timeoutSecondsValue;
     const includeInitialState = sendInitialEvents === true;
-    const subscription = await this.store.watch({
-      resource,
-      namespace: route.namespace,
-      resourceVersion: requestedRevision === 0n ? undefined : resourceVersion,
-      includeInitialState,
-      allowBookmarks,
-    });
+    const podNodeName = isCorePodResource(resource)
+      ? fields.find((field) => field.key === "spec.nodeName" && field.operator === "equals")?.values[0]
+      : undefined;
+    const opening = new AbortController();
+    const abortOpening = (): void => opening.abort();
+    request.once("aborted", abortOpening);
+    response.once("close", abortOpening);
+    if (request.aborted || response.destroyed) abortOpening();
+    let subscription;
+    try {
+      subscription = await openWatch(this.store, {
+        resource,
+        namespace: route.namespace,
+        resourceVersion: requestedRevision === 0n ? undefined : resourceVersion,
+        includeInitialState,
+        allowBookmarks,
+        podNodeName,
+      }, AbortSignal.any([opening.signal, this.definitionWatchAbort.signal]));
+    } catch (error) {
+      if (this.shuttingDown) throw new ApiError("ServiceUnavailable", "the API server is shutting down");
+      throw error;
+    } finally {
+      request.removeListener("aborted", abortOpening);
+      response.removeListener("close", abortOpening);
+    }
+    if (opening.signal.aborted || request.aborted || response.destroyed) {
+      subscription.close();
+      return;
+    }
+    if (this.shuttingDown) {
+      subscription.close();
+      throw new ApiError("ServiceUnavailable", "the API server is shutting down");
+    }
     const exactPodNodeName = resource.plural === "pods"
       ? exactFieldSelectorValue(url.searchParams.get("fieldSelector"), "spec.nodeName")
       : undefined;
@@ -4804,6 +5023,24 @@ export class KubeApiServer {
         if (object !== undefined && !await writeWatchChunk(response, watchChunk(event.type, object), watchAbort.signal)) break;
       }
     };
+    const writeInitialWatchEvents = async (): Promise<void> => {
+      const initial: Array<StoreChange | undefined> = subscription.initial;
+      subscription.initial = [];
+      try {
+        for (let start = 0; start < initial.length && !closed && !response.writableEnded; start += watchInitialBatchSize) {
+          const end = Math.min(start + watchInitialBatchSize, initial.length);
+          const batch: StoreChange[] = [];
+          for (let index = start; index < end; index++) {
+            const change = initial[index];
+            if (change !== undefined) batch.push(change);
+            initial[index] = undefined;
+          }
+          await sendEvents(batch);
+        }
+      } finally {
+        initial.length = 0;
+      }
+    };
     const sendBookmark = async (revision: string, initial = false): Promise<void> => {
       const bookmark: KubernetesObject = {
         apiVersion: resource.apiVersion,
@@ -4816,7 +5053,7 @@ export class KubeApiServer {
       await writeWatchChunk(response, watchChunk("BOOKMARK", bookmark), watchAbort.signal);
     };
     try {
-      await sendEvents(subscription.initial);
+      await writeInitialWatchEvents();
       if (sendInitialEvents && allowBookmarks) await sendBookmark(subscription.resourceVersion, true);
       releaseRequestSeat();
       for await (const change of subscription.events) {

@@ -1,6 +1,8 @@
 import type { ResourceDefinition } from "../api/resources.js";
-import type { KubernetesObject } from "../api/types.js";
+import { isRecord, type KubernetesObject } from "../api/types.js";
 import { ApiError } from "../api/errors.js";
+import { isDeepStrictEqual } from "node:util";
+import { clonePlainObject } from "../util/clone.js";
 
 export function parseStorageRevision(value: string): bigint {
   if (value.length > 20 || !/^\d+$/.test(value)) throw new ApiError("BadRequest", "resourceVersion must be an opaque version value");
@@ -9,13 +11,35 @@ export function parseStorageRevision(value: string): bigint {
   return revision;
 }
 
+export function encodedListKey(namespace: string, name: string): string {
+  return encodeURIComponent(namespace) + "/" + encodeURIComponent(name);
+}
+
+// Rebuild ordered indexes after a write burst instead of shifting large arrays repeatedly.
+export const orderedIndexWriteLimit = 256;
+
 export function compareListKeys(leftNamespace: string, leftName: string, rightNamespace: string, rightName: string): number {
-  const key = (namespace: string, name: string): string => encodeURIComponent(namespace) + "/" + encodeURIComponent(name);
-  return Buffer.compare(Buffer.from(key(leftNamespace, leftName)), Buffer.from(key(rightNamespace, rightName)));
+  // Encoded components are ASCII, so string order matches UTF-8 byte order.
+  const left = encodedListKey(leftNamespace, leftName);
+  const right = encodedListKey(rightNamespace, rightName);
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export function compareListObjects(left: KubernetesObject, right: KubernetesObject): number {
   return compareListKeys(left.metadata.namespace ?? "", left.metadata.name ?? "", right.metadata.namespace ?? "", right.metadata.name ?? "");
+}
+
+export function orderedListKeyIndex(keys: readonly string[], objects: ReadonlyMap<string, KubernetesObject>, object: KubernetesObject): number {
+  const order = encodedListKey(object.metadata.namespace ?? "", object.metadata.name ?? "");
+  let start = 0, end = keys.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    const other = objects.get(keys[middle] ?? "");
+    const otherOrder = other === undefined ? "" : encodedListKey(other.metadata.namespace ?? "", other.metadata.name ?? "");
+    if (otherOrder < order) start = middle + 1;
+    else end = middle;
+  }
+  return start;
 }
 
 export type ChangeType = "ADDED" | "MODIFIED" | "DELETED";
@@ -32,10 +56,71 @@ export interface StoreList {
   items: KubernetesObject[];
 }
 
-export interface StoreListPageOptions {
+export interface StoreListProjection {
+  metadataFields: readonly string[];
+  specFields?: readonly string[];
+  statusFields?: readonly string[];
+}
+
+export const objectIdentityProjection: StoreListProjection = Object.freeze({
+  metadataFields: Object.freeze(["name", "namespace", "uid", "resourceVersion"]),
+});
+
+export function projectStoreObject(object: KubernetesObject, projection: StoreListProjection): KubernetesObject {
+  if (projection === objectIdentityProjection) {
+    const metadata = object.metadata;
+    const { name, namespace, uid, resourceVersion } = metadata;
+    if (typeof object.apiVersion === "string" && typeof object.kind === "string" && typeof name === "string" &&
+      typeof namespace === "string" && typeof uid === "string" && typeof resourceVersion === "string" &&
+      Object.hasOwn(metadata, "name") && Object.hasOwn(metadata, "namespace") &&
+      Object.hasOwn(metadata, "uid") && Object.hasOwn(metadata, "resourceVersion")) {
+      return { apiVersion: object.apiVersion, kind: object.kind, metadata: { name, namespace, uid, resourceVersion } };
+    }
+  }
+  let scalar = typeof object.apiVersion === "string" && typeof object.kind === "string";
+  const fieldsFrom = (source: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> => {
+    const result: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (!Object.hasOwn(source, field)) continue;
+      const value = source[field];
+      const type = typeof value;
+      if (value !== null && (type === "object" || type === "function" || type === "symbol")) scalar = false;
+      if (field === "__proto__") Object.defineProperty(result, field, { value, writable: true, enumerable: true, configurable: true });
+      else result[field] = value;
+    }
+    return result;
+  };
+  const metadata = fieldsFrom(object.metadata, projection.metadataFields);
+  const spec = isRecord(object.spec) ? object.spec : undefined;
+  const status = isRecord(object.status) ? object.status : undefined;
+  const projected = {
+    apiVersion: object.apiVersion,
+    kind: object.kind,
+    metadata,
+    ...(spec === undefined || projection.specFields === undefined ? {} : { spec: fieldsFrom(spec, projection.specFields) }),
+    ...(status === undefined || projection.statusFields === undefined ? {} : { status: fieldsFrom(status, projection.statusFields) }),
+  };
+  // Scalar fields already belong to the new projection. Nested values need a deep copy.
+  return scalar ? projected : clonePlainObject(projected);
+}
+
+export interface StoreListOptions {
+  // Restrict Pod lists to Pods assigned to this node.
+  podNodeName?: string;
+  signal?: AbortSignal;
+}
+
+export interface StoreListPageOptions extends StoreListOptions {
   revision?: string;
   after?: { namespace: string; name: string };
   limit: number;
+}
+
+export interface StoreListSnapshotOptions extends StoreListPageOptions {
+  // A store may return only apiVersion, kind and metadata for these pages.
+  metadataOnly?: boolean;
+  // A store may omit objects that do not match this label selector.
+  labelSelector?: string;
 }
 
 export interface StoreListPage extends StoreList {
@@ -43,8 +128,14 @@ export interface StoreListPage extends StoreList {
   totalCount?: number;
 }
 
+export interface StoreListSnapshot {
+  revision: string;
+  pages: AsyncIterable<KubernetesObject[]>;
+}
+
 export function validateListPage(resource: ResourceDefinition, namespace: string | undefined, options: StoreListPageOptions): void {
   if (!Number.isSafeInteger(options.limit) || options.limit < 1) throw new ApiError("BadRequest", "list page limit must be positive");
+  validatePodNodeSelector(resource, options.podNodeName);
   const after = options.after;
   if (after === undefined) return;
   if (after.name === "" || after.name === "." || after.name === ".." || after.name.includes("\0") || after.name.includes("/") ||
@@ -56,10 +147,103 @@ export function validateListPage(resource: ResourceDefinition, namespace: string
 
 export interface WatchOptions {
   resource: ResourceDefinition;
+  // Cancel opening the watch or reading its initial snapshot.
+  signal?: AbortSignal;
   namespace?: string;
   resourceVersion?: string;
   includeInitialState: boolean;
   allowBookmarks?: boolean;
+  // Request a bookmark after each complete upstream batch when supported.
+  bookmarkCompleteRevisions?: boolean;
+  // Project each object and its previous version to these metadata fields.
+  metadataFields?: readonly string[];
+  // Skip modifications that leave the projected metadata unchanged.
+  metadataChangesOnly?: boolean;
+  // Project caller-owned initial objects as the snapshot is read. Live events retain their full shape.
+  projectInitialObject?: (object: KubernetesObject) => KubernetesObject;
+  // Project or filter live changes before queuing. Preserve node membership changes for scoped watches.
+  // The function must leave its input unchanged and must not retain it.
+  projectLiveChange?: (change: StoreChange, podNodeName?: string) => Pick<StoreChange, "object" | "previous"> | undefined;
+  // Set when the projection returns independently owned objects.
+  projectedObjectsOwned?: boolean;
+  // Limit Pod snapshots and changes to this node. Changes include both versions
+  // when a Pod moves into or out of the selected node.
+  podNodeName?: string;
+}
+
+export function isCorePodResource(resource: ResourceDefinition): boolean {
+  return resource.group === "" && resource.kind === "Pod" && resource.plural === "pods" &&
+    resource.customResourceDefinition === undefined;
+}
+
+export function podNodeNameFor(object: KubernetesObject): string {
+  const spec = isRecord(object.spec) ? object.spec : undefined;
+  const value = spec !== undefined && Object.hasOwn(spec, "nodeName") ? spec.nodeName : undefined;
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : "";
+}
+
+export function updatePodNodeIndex(
+  index: Map<string, Set<string>>, key: string, previous: KubernetesObject | undefined, current: KubernetesObject | undefined,
+): void {
+  const oldNode = previous === undefined ? undefined : podNodeNameFor(previous);
+  const newNode = current === undefined ? undefined : podNodeNameFor(current);
+  if (oldNode === newNode) return;
+  if (oldNode !== undefined) {
+    const keys = index.get(oldNode);
+    keys?.delete(key);
+    if (keys?.size === 0) index.delete(oldNode);
+  }
+  if (newNode !== undefined) {
+    let keys = index.get(newNode);
+    if (keys === undefined) { keys = new Set(); index.set(newNode, keys); }
+    keys.add(key);
+  }
+}
+
+export function validatePodNodeSelector(resource: ResourceDefinition, nodeName: string | undefined): void {
+  if (nodeName !== undefined && (!isCorePodResource(resource) || typeof nodeName !== "string")) {
+    throw new ApiError("BadRequest", "a Pod node selector requires a core Pod resource and a string node name");
+  }
+}
+
+export function watchMatchesPodNode(change: StoreChange, nodeName: string | undefined): boolean {
+  return nodeName === undefined || podNodeNameFor(change.object) === nodeName ||
+    (change.previous !== undefined && podNodeNameFor(change.previous) === nodeName);
+}
+
+export function projectObjectMetadata(object: KubernetesObject, fields: readonly string[]): KubernetesObject {
+  return projectStoreObject(object, { metadataFields: fields });
+}
+
+export function watchMetadataChanged(change: StoreChange, fields: readonly string[] | undefined): boolean {
+  return fields === undefined || change.type !== "MODIFIED" || change.previous === undefined ||
+    fields.some((field) => !isDeepStrictEqual(change.object.metadata[field], change.previous?.metadata[field]));
+}
+
+/** @internal */
+export class WatchProjectionError extends Error {
+  constructor(cause: unknown) { super("watch projection failed", { cause }); }
+}
+
+export function validateWatchProjection(options: WatchOptions): void {
+  if (options.projectLiveChange !== undefined && (options.metadataFields !== undefined || options.metadataChangesOnly)) {
+    throw new ApiError("BadRequest", "live object projection cannot be combined with metadata projection");
+  }
+  if (options.projectedObjectsOwned && options.projectLiveChange === undefined) {
+    throw new ApiError("BadRequest", "owned objects require a live change projection");
+  }
+}
+
+export function projectWatchChange(
+  change: StoreChange, project: NonNullable<WatchOptions["projectLiveChange"]>, objectsOwned: boolean, podNodeName?: string,
+): StoreChange | undefined {
+  try {
+    const projected = project(change, podNodeName);
+    if (projected === undefined) return undefined;
+    const { object, previous } = projected;
+    return { type: change.type, revision: change.revision, object: objectsOwned ? object : clonePlainObject(object),
+      ...(previous === undefined ? {} : { previous: objectsOwned ? previous : clonePlainObject(previous) }) };
+  } catch (error) { throw new WatchProjectionError(error); }
 }
 
 export interface StoreBookmark {
@@ -88,16 +272,26 @@ export interface StoreUpdateOptions {
 export interface StoreGetOptions {
   minimumRevision?: string;
   signal?: AbortSignal;
+  // Return an independent object containing only the requested fields.
+  projection?: StoreListProjection;
 }
 
 export interface ObjectStore {
+  // Returned objects and watch events belong to the caller and may be mutated.
   initialize?(): Promise<void>;
   close?(): Promise<void>;
-  currentRevision(): Promise<string>;
+  currentRevision(signal?: AbortSignal): Promise<string>;
   get(resource: ResourceDefinition, namespace: string | undefined, name: string, options?: StoreGetOptions): Promise<KubernetesObject | undefined>;
-  list(resource: ResourceDefinition, namespace?: string): Promise<StoreList>;
-  listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string): Promise<StoreList>;
+  // Return an independent copy of an exact local version, or undefined on a cache miss.
+  getCachedVersion?(resource: ResourceDefinition, namespace: string | undefined, name: string, version: string): KubernetesObject | undefined;
+  // Changes whenever the local list changes or is rebuilt. Undefined means no local list is available.
+  getCachedCollectionVersion?(resource: ResourceDefinition): symbol | undefined;
+  // Projected lists contain only the selected fields.
+  list(resource: ResourceDefinition, namespace?: string, projection?: StoreListProjection, options?: StoreListOptions): Promise<StoreList>;
+  listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string, options?: StoreListOptions): Promise<StoreList>;
   listPage(resource: ResourceDefinition, namespace: string | undefined, options: StoreListPageOptions): Promise<StoreListPage>;
+  // Open a stable snapshot whose caller-owned objects are copied a page at a time.
+  openListSnapshot?(resource: ResourceDefinition, namespace: string | undefined, options: StoreListSnapshotOptions): Promise<StoreListSnapshot>;
   count?(resource: ResourceDefinition): Promise<number>;
   estimatedAverageObjectSize?(resource: ResourceDefinition): Promise<number>;
   create(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject>;

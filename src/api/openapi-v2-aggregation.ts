@@ -213,17 +213,17 @@ function mergeDocument(destination: RecordValue, incoming: RecordValue): void {
     .filter(([path]) => !Object.hasOwn(destinationPaths, path)));
   if (Object.keys(pathsToMerge).length === 0) return;
 
-  const source = structuredClone(incoming);
   const incomingPaths = structuredClone(pathsToMerge);
+  const source: RecordValue = { ...incoming, paths: incomingPaths };
   prepareIncomingOperations(incomingPaths, source, destination);
-  source.paths = incomingPaths;
   const destinations = Object.fromEntries(componentSections.map((section) => [section, record(destination[section]) ?? {}])) as
     Record<ComponentSection, RecordValue>;
   const renames = Object.fromEntries(componentSections.map((section) => [section, renameConflicts(
     destinations[section], record(source[section]) ?? {}, section === "definitions" ? definitionsEquivalent : isDeepStrictEqual,
   )])) as ComponentRenames;
   const maxConflictPasses = componentSections.reduce((sum, section) => sum + Object.keys(record(source[section]) ?? {}).length, 1);
-  for (let pass = 0; pass < maxConflictPasses; pass += 1) {
+  const needsRewriting = componentSections.some((section) => renames[section].size > 0);
+  for (let pass = 0; needsRewriting && pass < maxConflictPasses; pass += 1) {
     const rewrittenForConflicts = record(rewriteReferences(source, renames)) ?? source;
     let changed = false;
     for (const section of componentSections) {

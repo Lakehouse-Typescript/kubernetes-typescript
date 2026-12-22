@@ -8,6 +8,7 @@ import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 
 type RecordValue = Record<string, unknown>;
 type ControllerScale = { key: string; replicas: number };
+type ControllerScaleCache = Map<string, Promise<ControllerScale | undefined>>;
 
 const disruptionDeletionTimeoutMs = 2 * 60 * 1_000;
 
@@ -65,7 +66,13 @@ function labelsMatch(selector: unknown, pod: KubernetesObject): boolean {
 function controllerReference(object: KubernetesObject): RecordValue | undefined {
   const references = object.metadata.ownerReferences;
   if (!Array.isArray(references)) return undefined;
-  return references.map(record).find((reference) => reference?.controller === true);
+  return record(references.find((reference) => record(reference)?.controller === true));
+}
+
+function controllerScaleKey(reference: RecordValue, namespace: string): string | undefined {
+  const name = stringValue(reference.name), kind = stringValue(reference.kind);
+  if (name === undefined || kind === undefined) return undefined;
+  return JSON.stringify([namespace, stringValue(reference.apiVersion) ?? "v1", kind, name, stringValue(reference.uid)]);
 }
 
 function intOrPercent(value: unknown, expected: number): number | undefined {
@@ -222,13 +229,14 @@ export class DisruptionBudgetController {
       podsByNamespace.set(namespace, namespacePods);
       await this.clearStaleDisruptionTarget(podsResource, pod);
     }
+    const scales: ControllerScaleCache = new Map();
     for (const budget of budgetList.items) {
       const namespace = budget.metadata.namespace;
       const name = budget.metadata.name;
       if (typeof namespace !== "string" || typeof name !== "string" || budget.metadata.deletionTimestamp !== undefined) continue;
       try {
         const namespacePods = podsByNamespace.get(namespace) ?? [];
-        await this.reconcileBudget(budgetsResource, budget, namespacePods);
+        await this.reconcileBudget(budgetsResource, budget, namespacePods, scales);
       } catch (error) {
         this.reportError(error);
         await this.failClosed(budgetsResource, budget, error);
@@ -271,11 +279,12 @@ export class DisruptionBudgetController {
     resource: ResourceDefinition,
     budget: KubernetesObject,
     namespacePods: KubernetesObject[],
+    scales: ControllerScaleCache = new Map(),
   ): Promise<void> {
     const spec = record(budget.spec) ?? {};
     const selector = spec.selector;
     const pods = namespacePods.filter((pod) => labelsMatch(selector, pod));
-    const { expectedPods, desiredHealthy } = await this.calculateDesiredHealthy(budget, spec, pods);
+    const { expectedPods, desiredHealthy } = await this.calculateDesiredHealthy(budget, spec, pods, scales);
     const generation = objectGeneration(budget);
     const now = new Date().toISOString();
     const disruptedPods = this.activeDisruptions(record(budget.status)?.disruptedPods, pods, Date.now());
@@ -317,6 +326,7 @@ export class DisruptionBudgetController {
     budget: KubernetesObject,
     spec: RecordValue,
     pods: KubernetesObject[],
+    scales: ControllerScaleCache = new Map(),
   ): Promise<{ expectedPods: number; desiredHealthy: number }> {
     if (spec.minAvailable !== undefined && spec.maxUnavailable !== undefined) {
       throw new Error("minAvailable and maxUnavailable cannot both be set");
@@ -325,7 +335,7 @@ export class DisruptionBudgetController {
       return { expectedPods: pods.length, desiredHealthy: spec.minAvailable };
     }
     if (spec.minAvailable !== undefined || spec.maxUnavailable !== undefined) {
-      const expectedPods = await this.expectedPodCount(pods);
+      const expectedPods = await this.expectedPodCount(pods, scales);
       if (spec.maxUnavailable !== undefined) {
         const maxUnavailable = intOrPercent(spec.maxUnavailable, expectedPods);
         if (maxUnavailable === undefined) throw new Error("maxUnavailable is not a valid integer or percentage");
@@ -338,19 +348,37 @@ export class DisruptionBudgetController {
     return { expectedPods: 0, desiredHealthy: 0 };
   }
 
-  private async expectedPodCount(pods: KubernetesObject[]): Promise<number> {
-    const scales = new Map<string, number>();
+  private async expectedPodCount(pods: KubernetesObject[], scales: ControllerScaleCache): Promise<number> {
+    const seen = new Set<string>();
+    const counts = new Map<string, number>();
     for (const pod of pods) {
       const reference = controllerReference(pod);
       if (reference === undefined) continue;
-      const resolved = await this.resolveControllerScale(reference, pod.metadata.namespace ?? "");
+      const namespace = pod.metadata.namespace ?? "";
+      const key = controllerScaleKey(reference, namespace);
+      if (key !== undefined && seen.has(key)) continue;
+      const resolved = await this.resolveControllerScale(reference, namespace, scales);
       if (resolved === undefined) throw new Error(`could not determine the scale of ${String(reference.kind)} ${String(reference.name)}`);
-      scales.set(resolved.key, resolved.replicas);
+      if (key !== undefined) seen.add(key);
+      counts.set(resolved.key, resolved.replicas);
     }
-    return [...scales.values()].reduce((sum, replicas) => sum + replicas, 0);
+    let total = 0;
+    for (const replicas of counts.values()) total += replicas;
+    return total;
   }
 
-  private async resolveControllerScale(reference: RecordValue, namespace: string): Promise<ControllerScale | undefined> {
+  private resolveControllerScale(reference: RecordValue, namespace: string, scales: ControllerScaleCache): Promise<ControllerScale | undefined> {
+    const key = controllerScaleKey(reference, namespace);
+    if (key === undefined) return Promise.resolve(undefined);
+    let pending = scales.get(key);
+    if (pending === undefined) {
+      pending = this.readControllerScale(reference, namespace, scales);
+      scales.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async readControllerScale(reference: RecordValue, namespace: string, scales: ControllerScaleCache): Promise<ControllerScale | undefined> {
     const apiVersion = stringValue(reference.apiVersion) ?? "v1";
     const separator = apiVersion.indexOf("/");
     const group = separator < 0 ? "" : apiVersion.slice(0, separator);
@@ -367,7 +395,7 @@ export class DisruptionBudgetController {
     if (kind === "ReplicaSet") {
       const parent = controllerReference(object);
       if (parent?.kind === "Deployment") {
-        const parentScale = await this.resolveControllerScale(parent, namespace);
+        const parentScale = await this.resolveControllerScale(parent, namespace, scales);
         if (parentScale !== undefined) return parentScale;
       }
     }

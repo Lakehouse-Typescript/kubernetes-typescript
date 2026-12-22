@@ -10,6 +10,8 @@ import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { requestPodDeletion, type PodDeletionHandler } from "./pod-deletion.js";
+import { controllerReference, ControllerObjectIndex } from "./controller-object-index.js";
+import { PodLabelIndex } from "./pod-label-index.js";
 
 type RecordValue = Record<string, unknown>;
 const replicaWorkBatchSize = 16;
@@ -31,6 +33,69 @@ interface ControllerContext {
   template: RecordValue;
   templateLabels: Record<string, string>;
   selectorMatches: (labels: Record<string, string>) => boolean;
+}
+
+interface ListedController {
+  target: ControllerTarget;
+  object: KubernetesObject;
+}
+
+class ReplicaPodIndex extends ControllerObjectIndex {
+  private namespaces?: Map<string, Set<KubernetesObject>>;
+  private labels?: PodLabelIndex;
+  private readonly validatedNamespaces = new Set<string>();
+
+  matching(namespace: string, selector: Record<string, string>): KubernetesObject[] {
+    if (this.labels === undefined) {
+      const groups = new Map<string, Set<KubernetesObject>>();
+      for (const pod of this.objects) {
+        const key = objectNamespace(pod);
+        if (key === undefined) continue;
+        let group = groups.get(key);
+        if (group === undefined) { group = new Set(); groups.set(key, group); }
+        group.add(pod);
+      }
+      this.namespaces = groups;
+      this.labels = new PodLabelIndex((key) => groups.get(key) ?? [], (key) => groups.get(key)?.size ?? 0);
+    }
+    if (!this.validatedNamespaces.has(namespace)) {
+      for (const pod of this.namespaces?.get(namespace) ?? []) stringMap(pod.metadata.labels, "Pod metadata.labels");
+      this.validatedNamespaces.add(namespace);
+    }
+    return this.labels.matching(namespace, selector);
+  }
+
+  override add(pod: KubernetesObject): void {
+    super.add(pod);
+    this.track(undefined, pod);
+  }
+
+  override replaceAt(index: number, next?: KubernetesObject): void {
+    const previous = this.objects[index];
+    super.replaceAt(index, next);
+    if (previous !== undefined) this.track(previous, next);
+  }
+
+  private track(previous: KubernetesObject | undefined, current: KubernetesObject | undefined): void {
+    if (this.namespaces === undefined) return;
+    const before = previous === undefined ? undefined : objectNamespace(previous);
+    if (before !== undefined && previous !== undefined) {
+      const group = this.namespaces.get(before);
+      group?.delete(previous);
+      if (group?.size === 0) this.namespaces.delete(before);
+    }
+    const after = current === undefined ? undefined : objectNamespace(current);
+    if (after !== undefined && current !== undefined) {
+      const rawLabels = current.metadata.labels, labels = record(rawLabels);
+      if (rawLabels != null && (labels === undefined || Object.values(labels).some((value) => typeof value !== "string"))) {
+        this.validatedNamespaces.delete(after);
+      }
+      let group = this.namespaces.get(after);
+      if (group === undefined) { group = new Set(); this.namespaces.set(after, group); }
+      group.add(current);
+    }
+    this.labels?.update(previous, current);
+  }
 }
 
 
@@ -58,12 +123,6 @@ function objectName(object: KubernetesObject): string | undefined {
 
 function objectNamespace(object: KubernetesObject): string | undefined {
   return stringValue(object.metadata.namespace);
-}
-
-function controllerReference(object: KubernetesObject): OwnerReference | undefined {
-  const references = object.metadata.ownerReferences;
-  if (!Array.isArray(references)) return undefined;
-  return references.find((reference) => record(reference)?.controller === true) as OwnerReference | undefined;
 }
 
 function ownedBy(object: KubernetesObject, context: ControllerContext): boolean {
@@ -346,22 +405,46 @@ function contextFor(target: ControllerTarget, object: KubernetesObject): Control
   return { target, object, name, namespace, uid, desiredReplicas, minReadySeconds, template, templateLabels, selectorMatches };
 }
 
-function relatedPodsFor(context: ControllerContext, controllers: Array<{ target: ControllerTarget; object: KubernetesObject }>,
-  pods: KubernetesObject[]): KubernetesObject[] {
+function relatedControllerKey(kind: ControllerTarget["kind"], namespace: string, uid: string): string {
+  return [kind, namespace, uid].join("\0");
+}
+
+function groupRelatedControllers(controllers: ListedController[]): Map<string, ListedController[]> {
+  const groups = new Map<string, ListedController[]>();
+  for (const entry of controllers) {
+    const namespace = objectNamespace(entry.object), uid = controllerReference(entry.object)?.uid;
+    if (namespace === undefined || typeof uid !== "string") continue;
+    const key = relatedControllerKey(entry.target.kind, namespace, uid);
+    let group = groups.get(key);
+    if (group === undefined) { group = []; groups.set(key, group); }
+    group.push(entry);
+  }
+  return groups;
+}
+
+function relatedPodsFor(context: ControllerContext, controllers: () => ReadonlyMap<string, ListedController[]>,
+  pods: ReplicaPodIndex): KubernetesObject[] {
   const owner = controllerReference(context.object);
   if (owner?.uid === undefined) return [];
-  const selectors: ControllerContext["selectorMatches"][] = [];
-  for (const { target, object } of controllers) {
-    if (target.kind !== context.target.kind || objectNamespace(object) !== context.namespace ||
-      controllerReference(object)?.uid !== owner.uid) continue;
+  const selected = new Set<KubernetesObject>();
+  const siblings = controllers().get(relatedControllerKey(context.target.kind, context.namespace, owner.uid)) ?? [];
+  for (const { target, object } of siblings) {
+    let sibling: ControllerContext;
     try {
-      selectors.push(contextFor(target, object).selectorMatches);
+      sibling = contextFor(target, object);
     } catch {
       // Invalid selectors do not match Pods.
+      continue;
+    }
+    const spec = record(object.spec) ?? {};
+    const labels = target.kind === "ReplicationController"
+      ? spec.selector === undefined || spec.selector === null ? sibling.templateLabels : stringMap(spec.selector, "spec.selector")
+      : stringMap(record(spec.selector)?.matchLabels, "spec.selector.matchLabels");
+    for (const pod of pods.matching(context.namespace, labels)) {
+      if (sibling.selectorMatches(stringMap(pod.metadata.labels, "Pod metadata.labels"))) selected.add(pod);
     }
   }
-  return pods.filter((pod) => objectNamespace(pod) === context.namespace &&
-    selectors.some((matches) => matches(stringMap(pod.metadata.labels, "Pod metadata.labels"))));
+  return [...selected];
 }
 
 function controllerTargets(registry: ResourceRegistry): ControllerTarget[] {
@@ -494,6 +577,7 @@ export class ReplicaController {
       ...targets.map((target) => this.store.list(target.resource, namespace)),
     ]);
     const pods = podList.items;
+    const claims = new ReplicaPodIndex(pods);
     const controllers = targets.flatMap((target, index) =>
       (controllerLists[index]?.items ?? []).map((object) => ({ target, object })));
     const liveControllerKeys = new Set(controllers.map(({ target, object }) => controllerKey(target, object)));
@@ -510,9 +594,11 @@ export class ReplicaController {
         (objectNamespace(left.object) ?? "").localeCompare(objectNamespace(right.object) ?? "") ||
         (objectName(left.object) ?? "").localeCompare(objectName(right.object) ?? "");
     });
+    let relatedControllers: Map<string, ListedController[]> | undefined;
+    const getRelatedControllers = (): ReadonlyMap<string, ListedController[]> => relatedControllers ??= groupRelatedControllers(controllers);
     for (const entry of controllers) {
       try {
-          await this.reconcileController(entry.target, entry.object, pods, podsResource, controllers);
+        await this.reconcileController(entry.target, entry.object, claims, podsResource, getRelatedControllers);
       } catch (error) {
         if (error instanceof ApiError && error.reason === "Conflict") throw error;
         this.onError(error);
@@ -523,9 +609,9 @@ export class ReplicaController {
   private async reconcileController(
     target: ControllerTarget,
     listed: KubernetesObject,
-    pods: KubernetesObject[],
+    claims: ReplicaPodIndex,
     podsResource: ResourceDefinition,
-    controllers: Array<{ target: ControllerTarget; object: KubernetesObject }>,
+    controllers: () => ReadonlyMap<string, ListedController[]>,
   ): Promise<void> {
     const name = objectName(listed);
     const namespace = objectNamespace(listed);
@@ -540,28 +626,26 @@ export class ReplicaController {
       return;
     }
     const context = contextFor(target, current);
-    const owned = await this.claimPods(context, pods, podsResource);
+    const owned = await this.claimPods(context, claims, podsResource);
     const active = owned.filter(activePod);
     let manageError: unknown;
     try {
-      if (!(await this.manageReplicas(context, active, pods, controllers))) return;
+      if (!(await this.manageReplicas(context, active, claims, controllers))) return;
     } catch (error) {
       manageError = error;
     }
-    const currentOwned = pods.filter((pod) => objectNamespace(pod) === context.namespace && ownedBy(pod, context));
+    const currentOwned = claims.owned(context.namespace, context.uid).filter((pod) => ownedBy(pod, context));
     await this.updateStatus(context, currentOwned, manageError);
     if (manageError !== undefined) throw manageError;
   }
 
   private async claimPods(
     context: ControllerContext,
-    pods: KubernetesObject[],
+    claims: ControllerObjectIndex,
     podsResource: ResourceDefinition,
   ): Promise<KubernetesObject[]> {
     const owned: KubernetesObject[] = [];
-    for (let index = 0; index < pods.length; index += 1) {
-      const pod = pods[index] as KubernetesObject;
-      if (objectNamespace(pod) !== context.namespace) continue;
+    for (const pod of claims.candidates(context.namespace, context.uid)) {
       const labels = stringMap(pod.metadata.labels, "Pod metadata.labels");
       const selected = context.selectorMatches(labels);
       if (ownedBy(pod, context)) {
@@ -572,7 +656,7 @@ export class ReplicaController {
         else {
           const released = withoutControllerReference(pod, context);
           const saved = await this.store.update(podsResource, released, pod.metadata.resourceVersion);
-          pods[index] = saved;
+          claims.replace(pod, saved);
         }
         continue;
       }
@@ -587,7 +671,7 @@ export class ReplicaController {
       ) continue;
       const adopted = withControllerReference(pod, context);
       const saved = await this.store.update(podsResource, adopted, pod.metadata.resourceVersion);
-      pods[index] = saved;
+      claims.replace(pod, saved);
       owned.push(saved);
     }
     return owned;
@@ -596,8 +680,8 @@ export class ReplicaController {
   private async manageReplicas(
     context: ControllerContext,
     active: KubernetesObject[],
-    pods: KubernetesObject[],
-    controllers: Array<{ target: ControllerTarget; object: KubernetesObject }>,
+    claims: ReplicaPodIndex,
+    controllers: () => ReadonlyMap<string, ListedController[]>,
   ): Promise<boolean> {
     if (active.length < context.desiredReplicas) {
       const count = Math.min(context.desiredReplicas - active.length, this.burstReplicas);
@@ -611,7 +695,7 @@ export class ReplicaController {
           if (isNamespaceTerminating(error)) return true;
           throw error;
         }
-        pods.push(created);
+        claims.add(created);
         if ((index + 1) % replicaWorkBatchSize === 0 && index + 1 < count &&
           !(await this.continueReplicaWork(context))) return false;
       }
@@ -622,9 +706,9 @@ export class ReplicaController {
     if (podResource === undefined) throw new Error("core Pod API is not registered");
     const count = Math.min(active.length - context.desiredReplicas, this.burstReplicas);
     const victims = count === active.length ? active :
-      sortPodsForDeletion(active, relatedPodsFor(context, controllers, pods), Date.now(), this.podDeletionCost).slice(0, count);
+      sortPodsForDeletion(active, relatedPodsFor(context, controllers, claims), Date.now(), this.podDeletionCost).slice(0, count);
     for (const [index, victim] of victims.entries()) {
-      await this.deletePod(victim, pods, podResource);
+      await this.deletePod(victim, claims, podResource);
       if ((index + 1) % replicaWorkBatchSize === 0 && index + 1 < victims.length &&
         !(await this.continueReplicaWork(context))) return false;
     }
@@ -643,9 +727,10 @@ export class ReplicaController {
 
   private async deletePod(
     pod: KubernetesObject,
-    pods: KubernetesObject[],
+    claims: ControllerObjectIndex,
     podResource: ResourceDefinition,
   ): Promise<void> {
+    const pods = claims.objects;
     const name = objectName(pod);
     const namespace = objectNamespace(pod);
     if (name === undefined) return;
@@ -653,8 +738,8 @@ export class ReplicaController {
     if (deletion.handled) {
       const index = pods.findIndex((item) => item.metadata.uid === pod.metadata.uid);
       if (index >= 0) {
-        if (deletion.deleted) pods.splice(index, 1);
-        else if (deletion.current !== undefined) pods[index] = deletion.current;
+        if (deletion.deleted) claims.replaceAt(index);
+        else if (deletion.current !== undefined) claims.replaceAt(index, deletion.current);
       }
       return;
     }
@@ -664,13 +749,13 @@ export class ReplicaController {
       deleting.metadata.deletionTimestamp = new Date().toISOString();
       const saved = await this.store.update(podResource, deleting, pod.metadata.resourceVersion);
       const index = pods.findIndex((item) => item.metadata.uid === pod.metadata.uid);
-      if (index >= 0) pods[index] = saved;
+      if (index >= 0) claims.replaceAt(index, saved);
       return;
     }
     try {
       await this.store.delete(podResource, namespace, name, pod.metadata.resourceVersion);
       const index = pods.findIndex((item) => item.metadata.uid === pod.metadata.uid);
-      if (index >= 0) pods.splice(index, 1);
+      if (index >= 0) claims.replaceAt(index);
     } catch (error) {
       if (!(error instanceof ApiError) || error.reason !== "NotFound") throw error;
     }

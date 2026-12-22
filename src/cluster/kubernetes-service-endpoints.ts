@@ -6,6 +6,7 @@ import { record } from "../api/json.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
+import { withAbortSignal } from "../storage/abortable.js";
 
 const leaseResource: ResourceDefinition = {
   apiVersion: "internal.kubernetes.typescript/v1",
@@ -35,6 +36,7 @@ export class KubernetesServiceEndpoints {
   private readonly id = randomUUID();
   private timer: NodeJS.Timeout | undefined;
   private refreshPromise: Promise<void> | undefined;
+  private readonly refreshAbort = new AbortController();
   private stopped = false;
 
   constructor(
@@ -52,54 +54,68 @@ export class KubernetesServiceEndpoints {
   async start(): Promise<void> {
     await this.refresh();
     this.timer = setInterval(() => {
-      void this.refresh().catch((error: unknown) => console.error("API service endpoint reconciliation failed", error));
+      void this.refresh().catch((error: unknown) => {
+        if (!this.stopped) console.error("API service endpoint reconciliation failed", error);
+      });
     }, leaseDurationMs / 3);
     this.timer.unref();
   }
 
-  async close(): Promise<void> {
+  async close(signal = AbortSignal.timeout(1_000)): Promise<void> {
     this.stopped = true;
     clearInterval(this.timer);
-    await this.refreshPromise?.catch(() => undefined);
-    const lease = await this.store.get(leaseResource, undefined, this.id);
-    if (lease !== undefined) {
-      try { await this.store.delete(leaseResource, undefined, this.id, lease.metadata.resourceVersion); }
-      catch (error) { if (!isConflict(error)) throw error; }
+    this.refreshAbort.abort();
+    try {
+      if (this.refreshPromise !== undefined) await withAbortSignal(this.refreshPromise.catch(() => undefined), signal);
+      const lease = await this.during(signal, () => this.store.get(leaseResource, undefined, this.id, { signal }));
+      if (lease !== undefined) {
+        try { await this.during(signal, () => this.store.delete(leaseResource, undefined, this.id, lease.metadata.resourceVersion)); }
+        catch (error) { if (!isConflict(error)) throw error; }
+      }
+      await this.reconcile(signal);
+    } catch (error) {
+      // The lease expires automatically if storage is unavailable during shutdown.
+      if (!signal.aborted) throw error;
     }
-    await this.reconcile();
+  }
+
+  private during<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    return withAbortSignal(operation(), signal);
   }
 
   private async refresh(): Promise<void> {
     if (this.stopped) return;
     if (this.refreshPromise !== undefined) return this.refreshPromise;
     this.refreshPromise = (async () => {
-      const current = await this.store.get(leaseResource, undefined, this.id);
+      const signal = this.refreshAbort.signal;
+      const current = await this.during(signal, () => this.store.get(leaseResource, undefined, this.id, { signal }));
       const lease: KubernetesObject = {
         apiVersion: leaseResource.apiVersion, kind: leaseResource.kind,
         metadata: current?.metadata ?? { name: this.id, uid: this.id, creationTimestamp: new Date().toISOString() },
         spec: { address: this.address, port: this.port, expiresAt: Date.now() + leaseDurationMs },
       };
-      if (current === undefined) await this.store.create(leaseResource, lease);
-      else await this.store.update(leaseResource, lease, current.metadata.resourceVersion);
-      await this.reconcile();
+      if (current === undefined) await this.during(signal, () => this.store.create(leaseResource, lease));
+      else await this.during(signal, () => this.store.update(leaseResource, lease, current.metadata.resourceVersion));
+      await this.reconcile(signal);
     })().finally(() => { this.refreshPromise = undefined; });
     return this.refreshPromise;
   }
 
-  private async reconcile(): Promise<void> {
+  private async reconcile(signal: AbortSignal): Promise<void> {
     const serviceResource = this.registry.getByPlural("services");
     const endpointsResource = this.registry.getByPlural("endpoints");
     const sliceResource = this.registry.getByPlural("endpointslices", "discovery.k8s.io", "v1");
     if (serviceResource === undefined || endpointsResource === undefined) return;
-    const service = await this.store.get(serviceResource, "default", "kubernetes");
+    const service = await this.during(signal, () => this.store.get(serviceResource, "default", "kubernetes", { signal }));
     if (service === undefined) return;
     const endpoints = new Map<string, Endpoint>();
-    for (const lease of (await this.store.list(leaseResource)).items) {
+    for (const lease of (await this.during(signal, () => this.store.list(leaseResource, undefined, undefined, { signal }))).items) {
       const spec = record(lease.spec);
       const name = lease.metadata.name;
       if (typeof spec?.expiresAt !== "number" || spec.expiresAt <= Date.now()) {
         if (name !== undefined) {
-          try { await this.store.delete(leaseResource, undefined, name, lease.metadata.resourceVersion); }
+          try { await this.during(signal, () => this.store.delete(leaseResource, undefined, name, lease.metadata.resourceVersion)); }
           catch (error) { if (!isConflict(error)) throw error; }
         }
         continue;
@@ -121,7 +137,7 @@ export class KubernetesServiceEndpoints {
       apiVersion: "v1", kind: "Endpoints", metadata: {
         name: "kubernetes", namespace: "default", labels: { "endpoints.kubernetes.io/managed-by": manager },
       }, subsets,
-    }, "subsets");
+    }, "subsets", signal);
     if (sliceResource === undefined) return;
     const slices = new Map<string, { family: "IPv4" | "IPv6"; port: number; addresses: string[] }>();
     for (const endpoint of endpoints.values()) {
@@ -142,25 +158,25 @@ export class KubernetesServiceEndpoints {
             name: "kubernetes", uid: service.metadata.uid, controller: true, blockOwnerDeletion: true }] }) },
         addressType: slice.family, ports: [{ name: "https", protocol: "TCP", port: slice.port }],
         endpoints: slice.addresses.sort().map((address) => ({ addresses: [address], conditions: { ready: true } })),
-      }, "slice");
+      }, "slice", signal);
     }
-    for (const slice of (await this.store.list(sliceResource, "default")).items) {
+    for (const slice of (await this.during(signal, () => this.store.list(sliceResource, "default", undefined, { signal }))).items) {
       const name = slice.metadata.name;
       if (name !== undefined && slice.metadata.labels?.[managerLabel] === manager &&
           slice.metadata.labels?.[serviceLabel] === "kubernetes" && !desired.has(name)) {
-        try { await this.store.delete(sliceResource, "default", name, slice.metadata.resourceVersion); }
+        try { await this.during(signal, () => this.store.delete(sliceResource, "default", name, slice.metadata.resourceVersion)); }
         catch (error) { if (!isConflict(error)) throw error; }
       }
     }
   }
 
-  private async upsert(resource: ResourceDefinition, desired: KubernetesObject, projection: "subsets" | "slice"): Promise<void> {
+  private async upsert(resource: ResourceDefinition, desired: KubernetesObject, projection: "subsets" | "slice", signal: AbortSignal): Promise<void> {
     const name = desired.metadata.name as string;
-    const current = await this.store.get(resource, "default", name);
+    const current = await this.during(signal, () => this.store.get(resource, "default", name, { signal }));
     if (current === undefined) {
       desired.metadata.uid = randomUUID();
       desired.metadata.creationTimestamp = new Date().toISOString();
-      try { await this.store.create(resource, desired); }
+      try { await this.during(signal, () => this.store.create(resource, desired)); }
       catch (error) { if (!isConflict(error)) throw error; }
       return;
     }
@@ -169,8 +185,8 @@ export class KubernetesServiceEndpoints {
         isDeepStrictEqual(current.metadata.labels, desired.metadata.labels) &&
         (projection !== "slice" || isDeepStrictEqual(current.metadata.ownerReferences, desired.metadata.ownerReferences))) return;
     try {
-      await this.store.update(resource, { ...current, ...desired, metadata: { ...current.metadata, ...desired.metadata } },
-        current.metadata.resourceVersion);
+      await this.during(signal, () => this.store.update(resource, { ...current, ...desired, metadata: { ...current.metadata, ...desired.metadata } },
+        current.metadata.resourceVersion));
     } catch (error) { if (!isConflict(error)) throw error; }
   }
 }

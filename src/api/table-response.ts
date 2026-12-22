@@ -134,7 +134,7 @@ function podCells(pod: Record<string, unknown>, age: string): unknown[] {
     const terminated = object(state.terminated);
     const waiting = object(state.waiting);
     if (state.terminated !== undefined) {
-      reason = "Init:" + (terminated.reason || (terminated.signal ? "Signal:" + String(terminated.signal) : "ExitCode:" + String(terminated.exitCode ?? 0)));
+      reason = "Init:" + (terminated.reason || (terminated.signal ? "Signal:" + String(terminated.signal) : "ExitCode:" + String(terminated.exitCode)));
     } else if (waiting.reason && waiting.reason !== "PodInitializing") reason = "Init:" + String(waiting.reason);
     else reason = "Init:" + index + "/" + init.length;
     initializing = true;
@@ -297,9 +297,12 @@ function jsonPathValue(value: unknown, path: string): unknown {
   if (tokens.map((token) => token[0]).join("") !== path) return undefined;
   let current = value;
   for (const token of tokens) {
-    const key = (token[1] ?? token[2] ?? token[4] ?? token[5])?.replace(/\\(.)/g, "$1");
-    if (token[3] === "*" || key === "*") current = Array.isArray(current) ? current[0] : Object.values(object(current))[0];
-    else if (key === undefined) return undefined;
+    if (token[3] === "*") {
+      current = Array.isArray(current) ? current[0] : Object.values(object(current))[0];
+      continue;
+    }
+    const key = (token[1] ?? token[2] ?? token[4] ?? token[5])!.replace(/\\(.)/g, "$1");
+    if (key === "*") current = Array.isArray(current) ? current[0] : Object.values(object(current))[0];
     else if (Array.isArray(current)) {
       const index = Number(key);
       current = current[index < 0 ? current.length + index : index];
@@ -357,6 +360,6 @@ export function tableResponse(
     typeof value.metadata.resourceVersion === "string" ? { resourceVersion: value.metadata.resourceVersion } : {};
   return { apiVersion: "meta.k8s.io/" + representation.version, kind: "Table", metadata,
     columnDefinitions: noHeaders ? null : definitions.map((column) => ({
-      name: column.name, type: column.type, format: column.format ?? "", description: column.description ?? "", priority: column.priority ?? 0,
+      name: column.name, type: column.type, format: column.format ?? "", description: column.description!, priority: column.priority ?? 0,
     })), rows };
 }

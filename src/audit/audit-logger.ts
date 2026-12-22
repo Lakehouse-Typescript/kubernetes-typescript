@@ -82,6 +82,15 @@ export function captureAuditResponseObject(response: ServerResponse, value: unkn
   requestSessions.get(response.req)?.setResponseObject(value);
 }
 
+// The caller transfers an immutable response to the audit session.
+export function captureOwnedAuditResponseObject(response: ServerResponse, value: unknown): void {
+  requestSessions.get(response.req)?.setResponseObject(value, true);
+}
+
+export function auditRequiresResponseObject(response: ServerResponse): boolean {
+  return requestSessions.get(response.req)?.requiresResponseObject() ?? false;
+}
+
 export function recordAuditResponseStarted(response: ServerResponse): void {
   requestSessions.get(response.req)?.responseStarted(response);
 }
@@ -91,6 +100,7 @@ export class AuditRequestSession {
   private impersonatedUser: UserInfo | undefined;
   private requestObject: unknown;
   private responseObject: unknown;
+  private ownsResponseObject = false;
   private readonly annotations: Record<string, string> = {};
   private requestRule: ReturnType<typeof matchingAuditRule> | undefined;
 
@@ -115,9 +125,14 @@ export class AuditRequestSession {
     this.updateObjectReference(value);
   }
 
-  setResponseObject(value: unknown): void {
+  setResponseObject(value: unknown, owned = false): void {
     this.responseObject = value;
+    this.ownsResponseObject = owned;
     this.updateObjectReference(value);
+  }
+
+  requiresResponseObject(): boolean {
+    return this.context.match.nonResourceURL === undefined && this.rule().level === "RequestResponse";
   }
 
   addAnnotation(key: string, value: string): void {
@@ -160,7 +175,9 @@ export class AuditRequestSession {
         event.requestObject = withoutManagedFields(this.requestObject, rule.omitManagedFields ?? this.policy.omitManagedFields);
       }
       if (rule.level === "RequestResponse" && this.responseObject !== undefined) {
-        event.responseObject = withoutManagedFields(this.responseObject, rule.omitManagedFields ?? this.policy.omitManagedFields);
+        const omitManagedFields = rule.omitManagedFields ?? this.policy.omitManagedFields;
+        event.responseObject = this.ownsResponseObject && !omitManagedFields
+          ? this.responseObject : withoutManagedFields(this.responseObject, omitManagedFields);
       }
     }
     this.sinks.record(event);

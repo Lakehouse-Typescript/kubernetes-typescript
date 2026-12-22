@@ -24,11 +24,12 @@ export function proxyableAddress(address: string): boolean {
 
 export function splitProxyName(value: string): { scheme: string; name: string; port: string } {
   const parts = value.split(":");
-  const [scheme, name, port] = parts.length === 3 ? parts : parts.length === 2 ? ["", ...parts] : ["", parts[0], ""];
-  if (parts.length > 3 || !name || !["", "http", "https"].includes(scheme ?? "")) {
+  const [scheme, name, port] = parts.length === 3 ? parts as [string, string, string]
+    : parts.length === 2 ? ["", parts[0]!, parts[1]!] : ["", parts[0]!, ""];
+  if (parts.length > 3 || !name || !["", "http", "https"].includes(scheme)) {
     throw new ApiError("BadRequest", "invalid proxy resource name");
   }
-  return { scheme: scheme ?? "", name, port: port ?? "" };
+  return { scheme, name, port };
 }
 
 function portNumber(value: string): number {
@@ -47,6 +48,8 @@ export interface CoreProxyTarget {
   skipTLSVerification?: boolean;
 }
 
+type NodeAddressLookup = (host: string) => Promise<string[]>;
+
 function targetURL(scheme: string, address: string, port: number | undefined, route: ParsedRoute, source: URL): URL {
   const host = isIP(address) === 6 ? "[" + address + "]" : address;
   const target = new URL((scheme || "http") + "://" + host + (port === undefined ? "" : ":" + port));
@@ -57,7 +60,12 @@ function targetURL(scheme: string, address: string, port: number | undefined, ro
 }
 
 export class CoreApiProxy {
-  constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry) {}
+  constructor(
+    private readonly store: ObjectStore,
+    private readonly registry: ResourceRegistry,
+    private readonly resolveNodeAddresses: NodeAddressLookup = async (host) =>
+      (await lookup(host, { all: true, verbatim: true })).map((entry) => entry.address),
+  ) {}
 
   async target(
     route: ParsedRoute, source: URL, nodeTarget: (name: string) => Promise<URL>,
@@ -72,7 +80,7 @@ export class CoreApiProxy {
       const base = await nodeTarget(name);
       const host = base.hostname.replace(/^\[|\]$/g, "");
       let addresses: string[];
-      try { addresses = isIP(host) ? [host] : (await lookup(host, { all: true, verbatim: true })).map((entry) => entry.address); }
+      try { addresses = isIP(host) ? [host] : await this.resolveNodeAddresses(host); }
       catch { throw new ApiError("ServiceUnavailable", "node proxy address could not be resolved"); }
       if (addresses.length === 0 || addresses.some((address) => !proxyableAddress(address))) {
         throw new ApiError("BadRequest", "node proxy address is not allowed");
