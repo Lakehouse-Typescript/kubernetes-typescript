@@ -5,3 +5,5 @@ coverage/
 *.log
 __pycache__/
 *.pyc
+.coverage-*/
+/tmp/
