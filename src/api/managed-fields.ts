@@ -66,8 +66,21 @@ function managerIdentity(entry: ManagedFieldsEntry): string {
   return JSON.stringify([entry.manager ?? "", entry.operation, entry.operation === "Apply" ? "" : entry.apiVersion ?? "", entry.subresource ?? ""]);
 }
 
+/** Tells whether a set of fields is written the way this server writes it. Clients can store anything in managedFields. */
+function isWellFormed(fields: unknown): boolean {
+  if (!isRecord(fields)) return false;
+  const elements = Object.keys(fields);
+  if (elements.length === 1 && elements[0] === ".") return false;
+  return elements.every((element) => element === "." ? isRecord(fields[element]) && Object.keys(fields[element]).length === 0
+    : /^[fkvi]:/.test(element) && isWellFormed(fields[element]));
+}
+
 function readManagers(entries: readonly ManagedFieldsEntry[], schema: FieldSchema): Map<string, Manager> {
-  return new Map(entries.map((entry) => [managerIdentity(entry), new Manager(entry, schema)]));
+  return new Map(entries.map((entry) => {
+    if (isWellFormed(entry.fieldsV1)) return [managerIdentity(entry), new Manager(entry, schema)];
+    const fields = parseFieldSet(entry.fieldsV1, schema);
+    return [managerIdentity(entry), new Manager(fields === undefined ? entry : { ...entry, fieldsV1: formatFieldSet(fields) }, schema, { fields })];
+  }));
 }
 
 function newManager(
@@ -199,7 +212,7 @@ export function trackUpdateManagedFields(
   }
   const schema = FieldSchema.of(resource);
   const change = compareValues(ownedPart(current, resource, subresource), ownedPart(updated, resource, subresource), schema);
-  if (change === undefined && entries === live && live.length <= maximumUpdateManagers) {
+  if (change === undefined && live.length <= maximumUpdateManagers && (entries === live || equalValues(entries, live))) {
     updated.metadata.managedFields = [...live];
     return;
   }

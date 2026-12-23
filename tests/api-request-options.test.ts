@@ -277,9 +277,8 @@ test("apply conflicts name each manager and the fields it owns", async () => wit
   assert.equal(single.json().message, 'Apply failed with 1 conflict: conflict with "deployer": .spec.replicas');
   await call("PATCH", deployments + "/web?fieldManager=scaler", { spec: { replicas: 5 } }, mergePatch);
   const several = (await apply("other", manifest(2, "web:2"))).json();
-  assert.match(several.message, new RegExp('^Apply failed with 2 conflicts: conflicts with "deployer":\\n' +
-    '- \\.spec\\.template\\.spec\\.containers\\[name="web"\\]\\.image\\n' +
-    'conflicts with "scaler" using apps/v1 at \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ:\\n- \\.spec\\.replicas$'));
+  assert.equal(several.message, 'Apply failed with 2 conflicts: conflicts with "deployer":\n' +
+    '- .spec.template.spec.containers[name="web"].image\nconflicts with "scaler" using apps/v1:\n- .spec.replicas');
   assert.deepEqual(several.details.causes.map((cause: { field: string }) => cause.field),
     ['.spec.template.spec.containers[name="web"].image', ".spec.replicas"]);
 }));
