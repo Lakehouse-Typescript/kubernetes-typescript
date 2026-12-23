@@ -19,13 +19,13 @@ function claimNamespace(claim: KubernetesObject): string | undefined {
   return stringValue(claim.metadata.namespace);
 }
 
-function claimReferenceMatches(reference: unknown, claim: KubernetesObject): boolean {
+export function claimReferenceMatches(reference: unknown, claim: KubernetesObject): boolean {
   const candidate = record(reference);
   const name = claimName(claim);
   const namespace = claimNamespace(claim);
   if (candidate === undefined || name === undefined || namespace === undefined) return false;
   if (candidate.name !== name || candidate.namespace !== namespace) return false;
-  const referenceUid = stringValue(candidate.uid);
+  const referenceUid = stringValue(candidate.uid) || undefined;
   const uid = stringValue(claim.metadata.uid);
   return referenceUid === undefined || uid === undefined || referenceUid === uid;
 }
@@ -111,7 +111,7 @@ export function getDefaultStorageClassName(classes: KubernetesObject[]): string 
   })[0];
 }
 
-function persistentVolumeStorageClass(volume: KubernetesObject): string {
+export function persistentVolumeStorageClass(volume: KubernetesObject): string {
   const spec = record(volume.spec) ?? {};
   if (typeof spec.storageClassName === "string") return spec.storageClassName;
   const annotations = record(volume.metadata.annotations) ?? {};
@@ -124,41 +124,57 @@ export function persistentVolumeStorageBytes(volume: KubernetesObject): bigint |
   return parseResourceQuantity(capacity.storage, "storage");
 }
 
-function requestedStorageBytes(claim: KubernetesObject): bigint | undefined {
+export function persistentVolumeStorageRequest(claim: KubernetesObject): bigint | undefined {
   const spec = record(claim.spec) ?? {};
   const resources = record(spec.resources) ?? {};
   const requests = record(resources.requests) ?? {};
   return parseResourceQuantity(requests.storage, "storage");
 }
 
-export function persistentVolumeMatchesClaim(volume: KubernetesObject, claim: KubernetesObject): boolean {
+export function persistentVolumeSupportsAccessModes(volume: KubernetesObject, claim: KubernetesObject): boolean {
+  const requiredModes = stringValues(record(claim.spec)?.accessModes);
+  const supportedModes = new Set(stringValues(record(volume.spec)?.accessModes));
+  return requiredModes.length > 0 && requiredModes.every((mode) => supportedModes.has(mode));
+}
+
+function volumeFitsClaim(volume: KubernetesObject, claim: KubernetesObject): boolean {
   if (volume.metadata.deletionTimestamp !== undefined) return false;
   const volumeSpec = record(volume.spec) ?? {};
   const claimSpec = record(claim.spec) ?? {};
-  const volumeName = stringValue(volume.metadata.name);
-  const selectedVolumeName = persistentVolumeClaimVolumeName(claim);
-  if (volumeName === undefined || selectedVolumeName !== undefined && selectedVolumeName !== volumeName) return false;
-
-  const claimReference = volumeSpec.claimRef;
-  if (claimReference !== undefined && claimReference !== null && !claimReferenceMatches(claimReference, claim)) return false;
   const claimAttributesClass = stringValue(claimSpec.volumeAttributesClassName) ?? "";
   const volumeAttributesClass = stringValue(volumeSpec.volumeAttributesClassName) ?? "";
   if (claimAttributesClass !== volumeAttributesClass) return false;
-  const requiredBytes = requestedStorageBytes(claim);
+  const requiredBytes = persistentVolumeStorageRequest(claim);
   const availableBytes = persistentVolumeStorageBytes(volume);
   if (requiredBytes === undefined || availableBytes === undefined || availableBytes < requiredBytes) return false;
 
   const claimMode = stringValue(claimSpec.volumeMode) ?? "Filesystem";
   const volumeMode = stringValue(volumeSpec.volumeMode) ?? "Filesystem";
-  if (claimMode !== volumeMode) return false;
-  if (claimReferenceMatches(claimReference, claim)) return true;
+  return claimMode === volumeMode;
+}
+
+/** Checks a volume that the claim asks for by name. As upstream, its selector and the volume phase do not apply. */
+export function persistentVolumeSatisfiesClaim(volume: KubernetesObject, claim: KubernetesObject): boolean {
+  return volumeFitsClaim(volume, claim) &&
+    persistentVolumeClaimStorageClass(claim) === persistentVolumeStorageClass(volume) &&
+    persistentVolumeSupportsAccessModes(volume, claim);
+}
+
+export function persistentVolumeMatchesClaim(volume: KubernetesObject, claim: KubernetesObject): boolean {
+  const volumeName = stringValue(volume.metadata.name);
+  const selectedVolumeName = persistentVolumeClaimVolumeName(claim);
+  if (volumeName === undefined || selectedVolumeName !== undefined && selectedVolumeName !== volumeName) return false;
+
+  const claimReference = record(volume.spec)?.claimRef;
+  const reserved = claimReferenceMatches(claimReference, claim);
+  if (claimReference !== undefined && claimReference !== null && !reserved) return false;
+  if (!volumeFitsClaim(volume, claim)) return false;
+  if (reserved) return true;
   const phase = stringValue(record(volume.status)?.phase);
   if (phase !== undefined && phase !== "Available") return false;
-  if (persistentVolumeClaimStorageClass(claim) !== persistentVolumeStorageClass(volume)) return false;
-  const requiredModes = stringValues(claimSpec.accessModes);
-  const supportedModes = new Set(stringValues(volumeSpec.accessModes));
-  return requiredModes.length > 0 && requiredModes.every((mode) => supportedModes.has(mode)) &&
-    matchesLabelSelector(objectLabels(volume), claimSpec.selector);
+  return persistentVolumeClaimStorageClass(claim) === persistentVolumeStorageClass(volume) &&
+    persistentVolumeSupportsAccessModes(volume, claim) &&
+    matchesLabelSelector(objectLabels(volume), record(claim.spec)?.selector);
 }
 
 export function persistentVolumeNodeAffinityMatches(volume: KubernetesObject, node: KubernetesObject): boolean {

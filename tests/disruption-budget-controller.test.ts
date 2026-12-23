@@ -150,3 +150,17 @@ test("invalid budgets fail closed and recover when their specification changes",
     assert.equal((recovered.status?.conditions as Array<{ reason: string }>)[0]?.reason, "SufficientPods");
   } finally { await store.close(); }
 });
+
+test("disruption budget reconciliation uses its default error reporter", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const errors: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  const controller = new DisruptionBudgetController(store, registry) as unknown as {
+    reportError(error: unknown): void;
+  };
+  const failure = new Error("reconciliation failed");
+  try {
+    controller.reportError(failure);
+    assert.deepEqual(errors, [["PodDisruptionBudget reconciliation failed", failure]]);
+  } finally { await store.close(); }
+});

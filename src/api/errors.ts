@@ -81,6 +81,10 @@ export function notFound(kind: string, name: string, namespace?: string): ApiErr
   });
 }
 
+export function objectModified(kind: string, name: string | undefined): ApiError {
+  return new ApiError("Conflict", "the object has been modified; please apply your changes to the latest version and try again", { name, kind });
+}
+
 export function namespaceTerminating(name: string): ApiError {
   return new ApiError("Forbidden", "unable to create new content in namespace " + name + " because it is being terminated", {
     causes: [{ reason: "NamespaceTerminating", message: "namespace " + name + " is being terminated", field: "metadata.namespace" }],
@@ -108,8 +112,9 @@ export function invalid(
   causes: StatusCause[],
   message?: string,
 ): ApiError {
-  const fields = causes.map((cause) => [cause.field, cause.message].filter((part) => part !== undefined && part !== "").join(": ")).filter(Boolean);
-  const description = kind + " " + JSON.stringify(name ?? "") + " is invalid" + (fields.length ? ": " + fields.join(", ") : "");
+  const fields = [...new Set(causes.map((cause) => [cause.field, cause.message].filter((part) => part !== undefined && part !== "").join(": ")).filter(Boolean))];
+  const description = kind + " " + JSON.stringify(name ?? "") + " is invalid" +
+    (fields.length === 0 ? "" : fields.length === 1 ? ": " + fields[0] : ": [" + fields.join(", ") + "]");
   return new ApiError("Invalid", message ?? description, {
     name,
     kind,

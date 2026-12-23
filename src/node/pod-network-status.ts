@@ -1,16 +1,9 @@
 import { isIP } from "node:net";
-import { canonicalIPAddress } from "../api/service-cidr.js";
-import { ipAddressNumber } from "./ip-address.js";
+import { hostAddress } from "./host-address.js";
 import { records } from "../api/json.js";
 
 function canonicalAddress(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.includes("%")) return undefined;
-  const address = ipAddressNumber(value);
-  if (address === undefined) return undefined;
-  if (address.family === 6 && address.value >> 32n === 65535n) {
-    return [24n, 16n, 8n, 0n].map((shift) => String(address.value >> shift & 255n)).join(".");
-  }
-  return canonicalIPAddress(value);
+  return hostAddress(value)?.address;
 }
 
 export function orderedNodeIps(addresses: readonly string[]): string[] {

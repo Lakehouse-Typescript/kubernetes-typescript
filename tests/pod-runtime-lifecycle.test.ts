@@ -18,9 +18,10 @@ test("runtime reconciles due probes, restarts and image pulls", async (context) 
       { containerStatuses: [{ name: "app", containerID: "cri://1", started: true, state: { running: {} } }] })];
   const reconciled: string[] = [];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
-    activePods: new Map(items.map((item) => [item.metadata.uid, item])),
+    activePods: new Map(items.map((item) => [item.metadata.uid, item])), reconciliations: new Map(),
     imagePullCoordinator: { duePods: () => new Set(["image"]) },
-    probeStates: new Map([["ready/app/readiness", { containerId: "cri://1", nextProbeAt: now + 1_000 }]]),
+    probeStates: new Map([["ready/app/readiness", { containerId: "cri://1", nextProbeAt: now + 1_000, target: { type: "readiness", pod: items[4] } }]]),
+    cri: { async listContainers() { return { containers: [{ id: "1", state: "CONTAINER_RUNNING" }] }; } },
     retryStates: new Map([["restart/app", { retryAt: now }], ["later/app", { retryAt: now + 1_000 }]]),
     async reconcile(item: KubernetesObject) { reconciled.push(String(item.metadata.name)); },
   }) as unknown as PodRuntimeReconciler;
@@ -66,7 +67,7 @@ test("new Pods are rejected consistently while the node shuts down", async () =>
   await runtime.reconcile(pod("elsewhere", { nodeName: "other" }, { phase: "Pending" }));
   await runtime.reconcile(pod("finished", { nodeName: "node" }, { phase: "Succeeded" }));
   await runtime.reconcile({ ...pending, metadata: { ...pending.metadata, uid: undefined } });
-  assert.deepEqual(writes, []);
+  assert.deepEqual<typeof writes>(writes, []);
   await runtime.reconcile(pending);
   assert.equal(writes[0]?.status.phase, "Failed");
   assert.equal(writes[0]?.status.reason, "NodeShutdown");

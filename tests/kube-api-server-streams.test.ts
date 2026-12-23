@@ -1,11 +1,122 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { request as httpRequest } from "node:http";
 import { PassThrough } from "node:stream";
 import type { Duplex } from "node:stream";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
+import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+interface StreamWatchAccess {
+  streamWatch(request: IncomingMessage, response: ServerResponse, url: URL, route: object,
+    resource: ResourceDefinition, releaseRequestSeat: () => void): Promise<void>;
+  shuttingDown: boolean;
+}
+
+function streamRequest(aborted: boolean): IncomingMessage {
+  const request = new EventEmitter() as unknown as IncomingMessage;
+  Object.defineProperties(request, {
+    aborted: { value: aborted, writable: true, configurable: true },
+    headers: { value: { accept: "application/json" }, configurable: true },
+  });
+  return request;
+}
+
+function streamResponse(failHeaders = false): ServerResponse {
+  const emitter = new EventEmitter();
+  const response = emitter as unknown as ServerResponse;
+  Object.assign(response, { destroyed: false, writableEnded: false, req: { method: "GET" }, statusCode: 0 });
+  Object.assign(response, {
+    write: (chunk: string | Buffer) => { chunks.push(Buffer.from(chunk)); return true; },
+    end: () => { (response as unknown as { writableEnded: boolean }).writableEnded = true; emitter.emit("close"); return response; },
+  });
+  const chunks: Buffer[] = [];
+  Object.assign(response, { chunks });
+  response.setHeader = () => {
+    if (failHeaders) throw new Error("watch headers failed");
+    return response;
+  };
+  response.flushHeaders = () => {};
+  return response;
+}
+
+test("watch opening reports shutdown after a client abort", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("events", "events.k8s.io", "v1")!;
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store }) as unknown as StreamWatchAccess;
+  api.shuttingDown = true;
+  try {
+    await assert.rejects(api.streamWatch(streamRequest(true), streamResponse(),
+      new URL("http://kubernetes.default/apis/events.k8s.io/v1/events?timeoutSeconds=0"),
+      { namespace: "default" }, resource, () => {}), (error: unknown) => error instanceof ApiError &&
+      error.reason === "ServiceUnavailable");
+  } finally { await store.close(); }
+});
+
+test("watch closes a subscription when the request disconnects during open", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("events", "events.k8s.io", "v1")!;
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store }) as unknown as StreamWatchAccess;
+  const request = streamRequest(false);
+  let abortedReads = 0;
+  Object.defineProperty(request, "aborted", { get: () => ++abortedReads > 1, configurable: true });
+  try {
+    await api.streamWatch(request, streamResponse(),
+      new URL("http://kubernetes.default/apis/events.k8s.io/v1/events?timeoutSeconds=0"),
+      { namespace: "default" }, resource, () => {});
+    assert.equal(abortedReads, 2);
+  } finally { await store.close(); }
+});
+
+test("watch opening stops when shutdown begins after the subscription is ready", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("configmaps", "", "v1")!;
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store }) as unknown as StreamWatchAccess;
+  api.shuttingDown = true;
+  try {
+    await assert.rejects(api.streamWatch(streamRequest(false), streamResponse(),
+      new URL("http://kubernetes.default/api/v1/namespaces/default/configmaps?watch=1"),
+      { namespace: "default" }, resource, () => {}), (error: unknown) => error instanceof ApiError &&
+      error.reason === "ServiceUnavailable");
+  } finally { await store.close(); }
+});
+
+test("watch header failures close the subscription and surface the original error", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("configmaps", "", "v1")!;
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store }) as unknown as StreamWatchAccess;
+  try {
+    await assert.rejects(api.streamWatch(streamRequest(false), streamResponse(true),
+      new URL("http://kubernetes.default/api/v1/namespaces/default/configmaps?watch=1"),
+      { namespace: "default" }, resource, () => {}), /watch headers failed/);
+  } finally { await store.close(); }
+});
+
+test("ControllerRevision initial watch events use canonical JSON", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const resource = registry.getByPlural("controllerrevisions", "apps", "v1")!;
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store }) as unknown as StreamWatchAccess;
+  await store.create(resource, { apiVersion: "apps/v1", kind: "ControllerRevision",
+    metadata: { name: "revision", namespace: "default" }, data: { value: 1 }, revision: 1 });
+  const response = streamResponse();
+  try {
+    await api.streamWatch(streamRequest(false), response,
+      new URL("http://kubernetes.default/apis/apps/v1/namespaces/default/controllerrevisions?sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true&timeoutSeconds=0"),
+      { namespace: "default" }, resource, () => setImmediate(() => response.emit("close")));
+    const chunks = (response as unknown as { chunks: Buffer[] }).chunks.map((chunk) => chunk.toString("utf8"));
+    assert.ok(chunks.some((chunk) => chunk.startsWith('{"object":') && chunk.includes('"type":"ADDED"')));
+    assert.ok(chunks.some((chunk) => chunk.includes('"type":"BOOKMARK"')));
+  } finally { await store.close(); }
+});
 
 test("node streaming target validates node data and selects a usable address and port", async () => {
   let resourceAvailable = false;
@@ -87,8 +198,8 @@ test("Pod log streaming stops quietly after disconnects and preserves pre-header
   const disconnected = {
     destroyed: false,
     headersSent: false,
-    writeHead() { this.destroyed = true; throw new Error("client disconnected"); },
-    destroy() { this.destroyed = true; },
+    writeHead(this: { destroyed: boolean }) { this.destroyed = true; throw new Error("client disconnected"); },
+    destroy(this: { destroyed: boolean }) { this.destroyed = true; },
   } as unknown as ServerResponse;
   await createServer(disconnectedUpstream).handlePodLogs(disconnected, url, {}, "GET", () => {});
 
@@ -96,7 +207,7 @@ test("Pod log streaming stops quietly after disconnects and preserves pre-header
   const committed = {
     destroyed: false,
     headersSent: false,
-    writeHead() { this.headersSent = true; },
+    writeHead(this: { headersSent: boolean }) { this.headersSent = true; },
     destroy(error?: Error) { destroyCalls.push(error); },
   } as unknown as ServerResponse;
   await createServer(new PassThrough()).handlePodLogs(committed, url, {}, "GET", () => {});
@@ -171,6 +282,58 @@ test("API streaming upgrades complete audit events when authentication fails", a
   assert.equal(api.activeRequests, 0);
 });
 
+test("API streaming upgrades audit client IDs, URL defaults, and impersonation", async () => {
+  const authenticatedUser = { username: "front-proxy", groups: ["system:authenticated"] };
+  for (const scenario of [
+    { name: "preserves a supplied audit ID", url: "/healthz", auditId: "provided-audit-id", impersonate: false },
+    { name: "falls back from an empty audit ID and missing URL", url: undefined, auditId: "", impersonate: true },
+  ]) {
+    const events: string[] = [];
+    const contexts: Array<{ auditID: string; path: string }> = [];
+    let released = 0;
+    const session = {
+      setUser(user: unknown) { events.push(user === authenticatedUser ? "authenticated-user" : "anonymous-user"); },
+      setImpersonatedUser(user: unknown) { events.push(user === undefined ? "no-impersonation" : "impersonated-user"); },
+      record(stage: string) { events.push(stage); },
+    };
+    const api = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+      rejectingNewRequests: false,
+      activeRequests: 0,
+      activeUpgradeSockets: new Set<Duplex>(),
+      auditLogger: { enabled: true, start() { events.push("audit-started"); return session; } },
+      async auditRequestContext(_request: IncomingMessage, url: URL, auditID: string) {
+        contexts.push({ auditID, path: url.pathname });
+        return { auditID };
+      },
+      authenticator: { async authenticate() { return authenticatedUser; } },
+      async impersonateRequestUser() {
+        return scenario.impersonate ? { username: "requested-user", groups: [] } : authenticatedUser;
+      },
+      apiPriorityAndFairness: { async admit() { return { release() { released++; } }; } },
+      authorizer: { async authorize() { throw new ApiError("Forbidden", "stream authorization denied"); } },
+      notifyRequestDrainWaiters() {},
+    }) as unknown as {
+      handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
+    };
+    const socket = new PassThrough();
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const ended = new Promise<void>((resolve) => socket.once("end", resolve));
+
+    await api.handleUpgrade({ url: scenario.url, headers: { "audit-id": scenario.auditId } } as unknown as IncomingMessage,
+      socket, Buffer.alloc(0));
+    await ended;
+
+    assert.match(Buffer.concat(chunks).toString("utf8"), /^HTTP\/1\.1 403 Forbidden/m, scenario.name);
+    assert.equal(contexts.length, 1);
+    assert.equal(contexts[0]?.path, scenario.url ?? "/");
+    assert.equal(contexts[0]?.auditID === "provided-audit-id", scenario.auditId !== "", scenario.name);
+    assert.ok(events.includes(scenario.impersonate ? "impersonated-user" : "no-impersonation"));
+    assert.ok(events.includes("ResponseComplete"));
+    assert.equal(released, 1);
+  }
+});
+
 test("API streaming boundary returns InternalError when upgrade handling fails unexpectedly", async () => {
   const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
   const internal = api as unknown as {
@@ -206,6 +369,54 @@ test("API streaming boundary returns InternalError when upgrade handling fails u
     assert.match(response.body, /InternalError/);
   } finally {
     console.error = originalError;
+    await api.close();
+  }
+});
+
+test("API request boundary respects completed and committed responses after handler failures", async (context) => {
+  context.mock.method(console, "error", () => {});
+  const api = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "admin-token" });
+  const internal = api as unknown as {
+    handle(request: IncomingMessage, response: ServerResponse): Promise<void>;
+    server: { listeners(event: string): unknown[] };
+  };
+  internal.handle = async () => { throw new Error("unexpected request failure"); };
+  try {
+    await api.listen();
+    const handler = internal.server.listeners("request")[0] as
+      ((request: IncomingMessage, response: ServerResponse) => void) | undefined;
+    assert.ok(handler);
+    const request = { method: "GET", headers: { accept: "application/json" } } as unknown as IncomingMessage;
+    const invoke = async (response: ServerResponse): Promise<void> => {
+      handler(request, response);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+
+    await invoke({ writableEnded: true, destroyed: false } as ServerResponse);
+    await invoke({ writableEnded: false, destroyed: true } as ServerResponse);
+
+    let destroyCalls = 0;
+    await invoke({
+      writableEnded: false,
+      destroyed: false,
+      headersSent: true,
+      destroy() { destroyCalls++; },
+    } as unknown as ServerResponse);
+    assert.equal(destroyCalls, 1);
+
+    let body = "";
+    let ended = false;
+    await invoke({
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+      req: { method: "GET", headers: { accept: "application/json" } },
+      setHeader() {},
+      end(value?: string) { body = value ?? ""; ended = true; },
+    } as unknown as ServerResponse);
+    assert.equal(ended, true);
+    assert.match(body, /InternalError/);
+  } finally {
     await api.close();
   }
 });
@@ -386,7 +597,7 @@ test("Pod connect admission rejects invalid routes, methods, and dry-run request
 
 test("stream admission reinvokes policies after webhook changes and validates proxy options", async () => {
   const reinvocations: boolean[] = [];
-  let mutateWebhookResult = (object: KubernetesObject) => ({ ...object, command: ["echo"] });
+  let mutateWebhookResult = (object: KubernetesObject): KubernetesObject => ({ ...object, command: ["echo"] });
   const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
     async runMutatingAdmissionPolicies(...args: unknown[]) {
       const reinvocable = args[9] as Set<string>;

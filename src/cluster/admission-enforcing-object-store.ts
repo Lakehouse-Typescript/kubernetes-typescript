@@ -1,3 +1,4 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import type { ServiceAccountAdmission } from "./service-account-admission.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { ApiError, namespaceTerminating, notFound } from "../api/errors.js";
@@ -29,9 +30,10 @@ import { RuntimeClassAdmission } from "./runtime-class-admission.js";
 import type { DefaultIngressClassAdmission } from "./default-ingress-class-admission.js";
 import { addDefaultTolerations } from "./default-tolerations.js";
 import type { PodSecurityAdmission } from "./pod-security-admission.js";
+import { writtenSubresource, type DynamicAdmission } from "./dynamic-admission.js";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
 
 const maxQuotaReservationAttempts = 5;
 
@@ -57,6 +59,8 @@ function storedObjectKey(resource: ResourceDefinition, object: KubernetesObject)
 }
 
 export class AdmissionEnforcingObjectStore implements ObjectStore {
+  private readonly reads = new AdmissionReadBatch<KubernetesObject | undefined>();
+
   constructor(
     private readonly inner: ObjectStore,
     private readonly resourceQuotaController: ResourceQuotaController,
@@ -68,17 +72,78 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     private readonly namespaceResource?: ResourceDefinition,
     private readonly podQosOptions: PodQosOptions = {},
     private readonly defaultIngressClassAdmission?: DefaultIngressClassAdmission,
+    private readonly dynamicAdmission?: DynamicAdmission,
   ) {}
 
   private async validateNamespaceCreate(resource: ResourceDefinition, object: KubernetesObject): Promise<void> {
     if (!resource.namespaced || this.namespaceResource === undefined) return;
     const name = object.metadata.namespace;
     if (typeof name !== "string" || name === "") throw new ApiError("Invalid", "metadata.namespace is required");
-    const namespace = await this.inner.get(this.namespaceResource, undefined, name);
+    const namespace = await this.reads.read(name, () => this.inner.get(this.namespaceResource!, undefined, name));
     if (namespace === undefined) throw notFound("Namespace", name);
     if (namespace.metadata.deletionTimestamp !== undefined || namespace.status?.phase === "Terminating") {
       throw namespaceTerminating(name);
     }
+  }
+
+  /** Running this again on an object that already has the defaults changes nothing. */
+  private async applyCreateDefaults(resource: ResourceDefinition, object: KubernetesObject, ingressClassApplied = false): Promise<void> {
+    initializeCreatedMetadata(resource, object);
+    if (resource.group === "") addVolumeProtectionFinalizer(resource.kind, object.metadata);
+    if (!ingressClassApplied) await this.defaultIngressClassAdmission?.mutateForCreate(resource, object);
+    await this.serviceAccountAdmission?.mutateForCreate(resource, object);
+    await this.runtimeClassAdmission.mutateForCreate(resource, object);
+    addDefaultTolerations(resource, object);
+    await this.limitRangeAdmission.mutateForCreate(resource, object);
+    await this.priorityAdmission.mutateForCreate(resource, object);
+    defaultCreatedPod(resource, object, this.podQosOptions);
+  }
+
+  private async validateCreate(resource: ResourceDefinition, object: KubernetesObject): Promise<void> {
+    await this.serviceAccountAdmission?.validateCreate(resource, object);
+    await this.runtimeClassAdmission.validateWrite(resource, object, undefined, "create");
+    await this.limitRangeAdmission.validateWrite(resource, object, undefined, "create");
+    await this.priorityAdmission.validateWrite(resource, object, undefined, "create");
+    await this.podSecurityAdmission?.admit(resource, object);
+  }
+
+  /**
+   * Runs admission policies and webhooks. This happens before the namespace lock is taken, because a webhook can write
+   * to the same namespace while it decides.
+   */
+  private async admitDynamically(operation: StoreTransactionOperation, subresource?: string): Promise<KubernetesObject> {
+    const { resource, object } = operation, admission = this.dynamicAdmission;
+    if (admission === undefined || !(await admission.enabled())) return object;
+    const namespace = resource.namespaced ? object.metadata.namespace : undefined;
+    if (operation.type === "delete") {
+      if (typeof object.metadata.name === "string") await this.admitDynamicDelete(resource, namespace, object.metadata.name);
+      return object;
+    }
+    const prepared = copyPlainObject(object);
+    if (operation.type === "create") {
+      await this.validateNamespaceCreate(resource, prepared);
+      await this.applyCreateDefaults(resource, prepared);
+      return admission.admitCreate(resource, prepared, (changed) => this.applyCreateDefaults(resource, changed));
+    }
+    const current = typeof object.metadata.name === "string" ? await this.inner.get(resource, namespace, object.metadata.name) : undefined;
+    if (current === undefined) return object;
+    if (subresource === "binding") {
+      await admission.admitBinding(resource, prepared);
+      return object;
+    }
+    // Controllers start a graceful deletion by storing the deletion time themselves.
+    if (current.metadata.deletionTimestamp === undefined && object.metadata.deletionTimestamp !== undefined) {
+      await admission.admitDelete(resource, current);
+      return object;
+    }
+    return admission.admitUpdate(resource, prepared, current, subresource ?? writtenSubresource(resource, prepared, current));
+  }
+
+  private async admitDynamicDelete(resource: ResourceDefinition, namespace: string | undefined, name: string): Promise<void> {
+    if (this.dynamicAdmission === undefined || !(await this.dynamicAdmission.enabled())) return;
+    const current = await this.inner.get(resource, namespace, name);
+    // The request that set the deletion time was admitted already. This only finishes it.
+    if (current !== undefined && current.metadata.deletionTimestamp === undefined) await this.dynamicAdmission.admitDelete(resource, current);
   }
 
   async initialize(): Promise<void> {
@@ -123,23 +188,12 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     resource: ResourceDefinition, object: KubernetesObject, options?: { ingressClassAdmissionApplied?: boolean },
   ): Promise<KubernetesObject> {
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
-    return this.resourceQuotaController.withNamespaceLock(namespace, async () => {
-      await this.validateNamespaceCreate(resource, object);
-      const prepared = clonePlainObject(object);
-      initializeCreatedMetadata(resource, prepared);
-      if (resource.group === "") addVolumeProtectionFinalizer(resource.kind, prepared.metadata);
-      if (!options?.ingressClassAdmissionApplied) await this.defaultIngressClassAdmission?.mutateForCreate(resource, prepared);
-      await this.serviceAccountAdmission?.mutateForCreate(resource, prepared);
-      await this.runtimeClassAdmission.mutateForCreate(resource, prepared);
-      addDefaultTolerations(resource, prepared);
-      await this.limitRangeAdmission.mutateForCreate(resource, prepared);
-      await this.priorityAdmission.mutateForCreate(resource, prepared);
-      defaultCreatedPod(resource, prepared, this.podQosOptions);
-      await this.serviceAccountAdmission?.validateCreate(resource, prepared);
-      await this.runtimeClassAdmission.validateWrite(resource, prepared, undefined, "create");
-      await this.limitRangeAdmission.validateWrite(resource, prepared, undefined, "create");
-      await this.priorityAdmission.validateWrite(resource, prepared, undefined, "create");
-      await this.podSecurityAdmission?.admit(resource, prepared);
+    const admitted = await this.admitDynamically({ type: "create", resource, object });
+    return this.resourceQuotaController.withWriteLock(resource, namespace, async () => {
+      await this.validateNamespaceCreate(resource, admitted);
+      const prepared = copyPlainObject(admitted);
+      await this.applyCreateDefaults(resource, prepared, options?.ingressClassAdmissionApplied);
+      await this.validateCreate(resource, prepared);
       return (await this.transactWithQuotaReservations(
         [{ type: "create", resource, object: prepared }],
         [{ operation: "create", resource, object: prepared }],
@@ -154,8 +208,10 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     options?: StoreUpdateOptions,
   ): Promise<KubernetesObject> {
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
-    return this.resourceQuotaController.withNamespaceLock(namespace, async () => {
-      const prepared = clonePlainObject(object);
+    const admitted = await this.admitDynamically(
+      { type: "update", resource, object, expectedResourceVersion: expectedResourceVersion ?? "" }, options?.subresource);
+    return this.resourceQuotaController.withWriteLock(resource, namespace, async () => {
+      const prepared = copyPlainObject(admitted);
       const name = prepared.metadata.name;
       const current = typeof name === "string"
         ? await this.inner.get(resource, namespace, name)
@@ -170,11 +226,11 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
       await this.priorityAdmission.validateWrite(resource, prepared, current, "update");
       await this.podSecurityAdmission?.admit(resource, prepared, current);
       if (resource.kind !== "PersistentVolumeClaim" || !isDeepStrictEqual(current.spec, prepared.spec)) {
-        await this.limitRangeAdmission.validateWrite(resource, prepared, current, "update");
+        await this.limitRangeAdmission.validateWrite(resource, prepared, current, "update", options?.subresource);
       }
       const expected = expectedResourceVersion ?? current.metadata.resourceVersion ?? "";
       return (await this.transactWithQuotaReservations(
-        [{ type: "update", resource, object: prepared, expectedResourceVersion: expected }],
+        [{ type: "update", resource, object: prepared, expectedResourceVersion: expected, previous: current }],
         [{
           operation: "update",
           resource,
@@ -186,13 +242,14 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
     });
   }
 
-  delete(
+  async delete(
     resource: ResourceDefinition,
     namespace: string | undefined,
     name: string,
     expectedResourceVersion?: string,
   ): Promise<KubernetesObject> {
-    return this.resourceQuotaController.withNamespaceLock(namespace, async () => {
+    await this.admitDynamicDelete(resource, namespace, name);
+    return this.resourceQuotaController.withWriteLock(resource, namespace, async () => {
       const previous = await this.inner.get(resource, namespace, name);
       if (previous === undefined) return this.inner.delete(resource, namespace, name, expectedResourceVersion);
       const expected = expectedResourceVersion ?? previous.metadata.resourceVersion;
@@ -218,10 +275,10 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
   }
 
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
-    const preparedOperations = operations.map((operation): StoreTransactionOperation => ({
-      ...operation,
-      object: clonePlainObject(operation.object),
-    }));
+    const preparedOperations: StoreTransactionOperation[] = [];
+    for (const operation of operations) {
+      preparedOperations.push({ ...operation, object: copyPlainObject(await this.admitDynamically(operation)) });
+    }
     const namespaces = [...new Set(preparedOperations.flatMap((operation) => {
       const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
       return typeof namespace === "string" && namespace !== "" ? [namespace] : [];
@@ -231,20 +288,8 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
       for (const operation of preparedOperations) {
         if (operation.type === "create") {
           await this.validateNamespaceCreate(operation.resource, operation.object);
-          initializeCreatedMetadata(operation.resource, operation.object);
-          if (operation.resource.group === "") addVolumeProtectionFinalizer(operation.resource.kind, operation.object.metadata);
-          await this.defaultIngressClassAdmission?.mutateForCreate(operation.resource, operation.object);
-          await this.serviceAccountAdmission?.mutateForCreate(operation.resource, operation.object);
-          await this.runtimeClassAdmission.mutateForCreate(operation.resource, operation.object);
-          addDefaultTolerations(operation.resource, operation.object);
-          await this.limitRangeAdmission.mutateForCreate(operation.resource, operation.object);
-          await this.priorityAdmission.mutateForCreate(operation.resource, operation.object);
-          defaultCreatedPod(operation.resource, operation.object, this.podQosOptions);
-          await this.serviceAccountAdmission?.validateCreate(operation.resource, operation.object);
-          await this.runtimeClassAdmission.validateWrite(operation.resource, operation.object, undefined, "create");
-          await this.limitRangeAdmission.validateWrite(operation.resource, operation.object, undefined, "create");
-          await this.priorityAdmission.validateWrite(operation.resource, operation.object, undefined, "create");
-          await this.podSecurityAdmission?.admit(operation.resource, operation.object);
+          await this.applyCreateDefaults(operation.resource, operation.object);
+          await this.validateCreate(operation.resource, operation.object);
           mutations.push({ operation: "create", resource: operation.resource, object: operation.object });
           continue;
         }
@@ -255,6 +300,7 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
           : undefined;
         if (previous === undefined) continue;
         if (operation.type === "update") {
+          operation.previous = previous;
           updateResourceGeneration(operation.resource, operation.object, previous);
           if (!isDeepStrictEqual(previous.spec, operation.object.spec)) addDefaultTolerations(operation.resource, operation.object);
           this.priorityAdmission.mutateForUpdate(operation.resource, operation.object, previous);
@@ -291,9 +337,10 @@ export class AdmissionEnforcingObjectStore implements ObjectStore {
   ): Promise<KubernetesObject[]> {
     for (let attempt = 0; attempt < maxQuotaReservationAttempts; attempt += 1) {
       const reservations = await this.resourceQuotaController.reserveWrites(mutations);
-      const transactionOperations = operations.map((operation): StoreTransactionOperation => ({
+      // Only quota reservations change these objects, and a retry needs them as they were.
+      const transactionOperations = reservations.length === 0 ? operations : operations.map((operation): StoreTransactionOperation => ({
         ...operation,
-        object: clonePlainObject(operation.object),
+        object: copyPlainObject(operation.object),
       }));
       const originalOperationsByKey = new Map(
         transactionOperations.map((operation) => [storedObjectKey(operation.resource, operation.object), operation]),

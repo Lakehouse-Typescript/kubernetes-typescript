@@ -10,7 +10,14 @@ function watchEventByteSize(event: StoreWatchEvent): number {
   return storedChangeByteSize(event);
 }
 
+// The stored versions remember their shape, so copy them rather than the event that wraps them.
+function copyWatchEvent(event: StoreWatchEvent): StoreWatchEvent {
+  if (event.type === "BOOKMARK") return { ...event };
+  return { ...event, object: cloneStoredObject(event.object),
+    ...(event.previous === undefined ? {} : { previous: cloneStoredObject(event.previous) }) };
+}
+
 export function createWatchQueue(copyEvents = false): AsyncQueue<StoreWatchEvent> {
   return new AsyncQueue({ maxBufferedBytes: defaultWatchQueueByteLimit, sizeOf: watchEventByteSize,
-    ...(copyEvents ? { copy: cloneStoredObject } : {}) });
+    ...(copyEvents ? { copy: copyWatchEvent } : {}) });
 }

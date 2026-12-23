@@ -21,7 +21,7 @@ test("foreground deletion completes for cyclic owner references", { timeout: 20_
   const base = `http://127.0.0.1:${port}/api/v1/namespaces/default/pods`;
   const headers = { authorization: "Bearer test", "content-type": "application/merge-patch+json" };
   try {
-    const pods = [];
+    const pods: Array<Record<string, unknown>> = [];
     for (const name of ["one", "two", "three"]) {
       const response = await fetch(base, { method: "POST", headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify({ apiVersion: "v1", kind: "Pod", metadata: { name },

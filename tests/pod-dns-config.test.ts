@@ -56,7 +56,7 @@ test("Pod DNS validation checks policy, nameservers, searches and option names",
   const emptyNameservers = podDnsCauses({ dnsPolicy: "None", dnsConfig: { nameservers: [] } });
   assert.equal(emptyNameservers[0]?.reason, "FieldValueRequired");
   const longSearch = podDnsCauses({ dnsConfig: { searches: ["a".repeat(2049)] } });
-  assert.ok(longSearch.some((cause) => cause.field === "spec.dnsConfig.searches" && /2048/.test(cause.message)));
+  assert.ok(longSearch.some((cause) => cause.field === "spec.dnsConfig.searches" && /2048/.test(cause.message ?? "")));
 });
 
 test("Pod DNS validation covers numeric nameservers and oversized search lists", () => {

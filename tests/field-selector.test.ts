@@ -41,3 +41,23 @@ test("custom resource field selectors allow namespace metadata and reject unknow
   const object: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "worker" } };
   assert.equal(matchesFields(object, [{ key: "metadata.name", operator: "unsupported", values: ["worker"] } as never]), false);
 });
+
+test("field selector defaults handle empty terms, absent status and non-scalar values", () => {
+  assert.deepEqual(parseFieldSelector(",,metadata.name=worker,,"), [
+    { key: "metadata.name", operator: "equals", values: ["worker"] },
+  ]);
+
+  const replicaController: KubernetesObject = { apiVersion: "v1", kind: "ReplicationController", metadata: { name: "rc" } };
+  assert.equal(matchesFields(replicaController, parseFieldSelector("status.replicas=0")), true);
+
+  const unusual: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: false as unknown as string },
+    spec: { labels: { nested: true } } };
+  assert.equal(matchesFields(unusual, parseFieldSelector("metadata.name=false")), true);
+  assert.equal(matchesFields(unusual, parseFieldSelector("spec.labels=")), true);
+});
+
+test("Event source selectors fall back to the reporting component", () => {
+  const event: KubernetesObject = { apiVersion: "v1", kind: "Event", metadata: { name: "event" },
+    source: {}, reportingComponent: "controller" };
+  assert.equal(matchesFields(event, parseFieldSelector("source=controller")), true);
+});

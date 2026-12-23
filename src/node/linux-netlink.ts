@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { endianness } from "node:os";
 import { createInterface } from "node:readline";
 import { LinuxNetlinkError } from '../error-definitions.js';
+import { hasStreams } from "./child-streams.js";
 
 
 const little = endianness() === "LE";
@@ -102,13 +103,17 @@ export class LinuxNetlinkTransport {
   constructor(python: string, signal: AbortSignal, protocol = 16) {
     this.child = spawn(python, ["-u", "-c", transport, String(protocol)], { stdio: "pipe", signal });
     let stderr = "";
-    this.child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
     const fail = (error: Error): void => {
-      this.failure = error;
+      this.failure ??= error;
       this.pending?.reject(error);
       this.pending = undefined;
     };
     this.child.on("error", fail);
+    if (!hasStreams(this.child)) {
+      this.failure = new Error("Linux netlink bridge could not be started");
+      return;
+    }
+    this.child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4096); });
     this.child.on("exit", (code) => fail(new Error("Linux netlink bridge exited (" + code + "): " + stderr)));
     this.child.stdin.on("error", fail);
     createInterface({ input: this.child.stdout }).on("line", (line) => {
@@ -179,7 +184,7 @@ export class LinuxNetlinkTransport {
   }
 
   close(): void {
-    this.child.stdin.end();
+    if (hasStreams(this.child)) this.child.stdin.end();
   }
 }
 

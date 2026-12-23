@@ -98,23 +98,28 @@ export class StorageVersionMigrationController {
       group.push(migration);
       groups.set(key, group);
     }
+    let failure: { error: unknown } | undefined;
     for (const group of groups.values()) {
       if (signal.aborted) return;
-      const finishing = group.find(({ object }) => conditionIsTrue(object, "Running") &&
-        (conditionIsTrue(object, "Succeeded") || conditionIsTrue(object, "Failed")));
-      if (finishing !== undefined) {
-        await this.finish(finishing);
-        continue;
+      try {
+        await this.advance(group, signal);
+      } catch (error) {
+        // The migrations of other resources go on while this one waits for its retry.
+        failure ??= { error };
       }
-      const active = group.find(({ object }) => conditionIsTrue(object, "Running")) ??
-        group.find(({ object }) => !conditionIsTrue(object, "Succeeded") && !conditionIsTrue(object, "Failed"));
-      if (active === undefined) continue;
-      if (!conditionIsTrue(active.object, "Running")) {
-        await this.markRunning(active);
-        continue;
-      }
-      await this.migrate(active, signal);
     }
+    if (failure !== undefined) throw failure.error;
+  }
+
+  private async advance(group: Migration[], signal: AbortSignal): Promise<void> {
+    const finishing = group.find(({ object }) => conditionIsTrue(object, "Running") &&
+      (conditionIsTrue(object, "Succeeded") || conditionIsTrue(object, "Failed")));
+    if (finishing !== undefined) return this.finish(finishing);
+    const active = group.find(({ object }) => conditionIsTrue(object, "Running")) ??
+      group.find(({ object }) => !conditionIsTrue(object, "Succeeded") && !conditionIsTrue(object, "Failed"));
+    if (active === undefined) return;
+    if (!conditionIsTrue(active.object, "Running")) return this.markRunning(active);
+    await this.migrate(active, signal);
   }
 
   private async crdFor(object: KubernetesObject): Promise<KubernetesObject | undefined> {

@@ -1,6 +1,7 @@
 export { ApiError } from './api/errors.js';
 
 export { TopologyAffinityError } from './node/topology-manager.js';
+export { LeadershipLostError } from './cluster/leader-fence.js';
 export {
   ApiPriorityAndFairnessError,
 } from './server/api-priority-and-fairness.js';

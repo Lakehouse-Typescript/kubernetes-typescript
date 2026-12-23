@@ -95,6 +95,8 @@ test("FlexVolume normalizes optional response fields and reports malformed respo
   await assert.rejects(invalidJson.call("mount", []), /Invalid FlexVolume mount response/);
   const invalidStatus = new FlexVolumeDriver(driverName, "unused", async () => JSON.stringify({ status: "Failure" }));
   await assert.rejects(invalidStatus.call("mount", []), /FlexVolume mount failed: Failure/);
+  const missingStatus = new FlexVolumeDriver(driverName, "unused", async () => JSON.stringify({}));
+  await assert.rejects(missingStatus.call("mount", []), /FlexVolume mount failed: invalid status/);
 });
 
 test("FlexVolume skips non-file plugins and surfaces unexpected filesystem errors", async () => {

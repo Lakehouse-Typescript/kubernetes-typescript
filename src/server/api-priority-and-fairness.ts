@@ -1,3 +1,4 @@
+import { parallelBatch } from "../cluster/slow-start-batch.js";
 import { record } from "../api/json.js";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -677,15 +678,16 @@ export async function bootstrapApiPriorityAndFairness(store: ObjectStore, regist
   const flowSchemas = registry.getByPlural("flowschemas", flowControlGroup, flowControlVersion);
   if (priorityLevels === undefined || flowSchemas === undefined) return;
   for (const [resource, defaults] of [[priorityLevels, defaultPriorityLevels()], [flowSchemas, defaultFlowSchemas()]] as const) {
-    for (const object of defaults) {
+    await parallelBatch(defaults.length, async (index) => {
+      const object = defaults[index]!;
       const name = object.metadata.name;
-      if (name === undefined || await store.get(resource, undefined, name) !== undefined) continue;
+      if (name === undefined || await store.get(resource, undefined, name) !== undefined) return;
       try {
         await store.create(resource, object);
       } catch (error) {
         if (!(error instanceof ApiError) || error.reason !== "AlreadyExists") throw error;
       }
-    }
+    });
   }
 }
 

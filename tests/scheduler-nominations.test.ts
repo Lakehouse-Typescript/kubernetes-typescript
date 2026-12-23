@@ -11,14 +11,14 @@ test("scheduler clears stale nominations and waits for terminating preemption vi
   let preemptions = 0;
   const scheduler = new DefaultScheduler(store, registry, { async onPreempt() { preemptions += 1; } });
   const reconcile = () => (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
-  const pending = (name: string): KubernetesObject => ({ apiVersion: "v1", kind: "Pod",
+  const pending = (name: string, cpu: string): KubernetesObject => ({ apiVersion: "v1", kind: "Pod",
     metadata: { name, namespace: "ns", uid: name },
-    spec: { priority: 100, containers: [{ name: "app", resources: { requests: { cpu: "2" } } }] },
+    spec: { priority: 100, containers: [{ name: "app", resources: { requests: { cpu } } }] },
     status: { nominatedNodeName: "node" } });
   try {
     await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "node" },
       status: { allocatable: { cpu: "1", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
-    await store.create(pods, pending("stale"));
+    await store.create(pods, pending("stale", "2"));
     await reconcile();
     assert.equal((await store.get(pods, "ns", "stale"))?.status?.nominatedNodeName, undefined);
     await store.delete(pods, "ns", "stale");
@@ -27,7 +27,7 @@ test("scheduler clears stale nominations and waits for terminating preemption vi
       deletionTimestamp: "2026-01-01T00:00:00Z" }, spec: { nodeName: "node", priority: 1,
       containers: [{ name: "app", resources: { requests: { cpu: "1" } } }] }, status: { phase: "Running",
       conditions: [{ type: "DisruptionTarget", status: "True", reason: "PreemptionByScheduler" }] } });
-    await store.create(pods, pending("waiting"));
+    await store.create(pods, pending("waiting", "1"));
     await reconcile();
     assert.equal((await store.get(pods, "ns", "waiting"))?.status?.nominatedNodeName, "node");
     assert.equal(preemptions, 0);

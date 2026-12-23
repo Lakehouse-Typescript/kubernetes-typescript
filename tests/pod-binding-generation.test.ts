@@ -96,5 +96,16 @@ test("Pod binding validates the target and leaves dry-run Pods unassigned", asyn
     assert.equal(assigned.status?.nominatedNodeName, undefined);
     assert.equal((await post("app", binding)).status, 409);
     assert.equal((await post("terminating", { ...binding, metadata: { name: "terminating" } })).status, 409);
+
+    // What kube-scheduler sends, and the same through the older collection.
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "next", namespace: "default", uid: "next" }, spec: { containers: [] } });
+    const sent = { apiVersion: "v1", kind: "Binding", metadata: { name: "next", namespace: "default", uid: "previous" }, target: { kind: "Node", name: "worker" } };
+    assert.equal((await post("next", sent)).status, 409);
+    const collection = await fetch(base.replace(/pods\/$/, "bindings"), { method: "POST",
+      headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+      body: JSON.stringify({ ...sent, metadata: { ...sent.metadata, uid: "next" } }) });
+    assert.equal(collection.status, 201);
+    assert.equal((await collection.json() as KubernetesObject).kind, "Status");
+    assert.equal((await store.get(pods, "default", "next"))?.spec?.nodeName, "worker");
   } finally { await server.close(); await store.close(); }
 });

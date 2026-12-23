@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
+import type { KubernetesObject } from "../src/api/types.js";
 import { NodeCidrController } from "../src/cluster/node-cidr-controller.js";
 import { formatIpNetwork, parseIpNetwork } from "../src/cluster/ip-cidr.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -30,6 +31,23 @@ test("Node CIDRs preserve existing allocations, skip Service ranges and reuse re
   await create("replacement");
   await new NodeCidrController(store, registry, options).reconcile(signal);
   assert.deepEqual((await store.get(nodes, undefined, "replacement"))?.spec?.podCIDRs, assigned.spec?.podCIDRs);
+});
+
+test("Node CIDR allocation handles a Service range shared with an existing node block", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry(), nodes = registry.getByPlural("nodes")!;
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "existing" },
+    spec: { podCIDR: "10.2.0.0/24" } });
+  await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "pending" } });
+
+  try {
+    await new NodeCidrController(store, registry, {
+      clusterCidrs: ["10.2.0.0/22"],
+      serviceCidrs: ["10.2.0.0/24"],
+    }).reconcile(new AbortController().signal);
+    assert.equal((await store.get(nodes, undefined, "pending"))?.spec?.podCIDR, "10.2.1.0/24");
+  } finally {
+    await store.close();
+  }
 });
 
 test("Node CIDR configuration rejects invalid and duplicate address ranges", () => {
@@ -229,7 +247,7 @@ test("concurrent Node CIDR allocators coordinate through an atomic record", asyn
   assert.deepEqual(cidrs.sort(), ["10.0.0.0/24", "10.0.1.0/24"]);
 });
 
-test("Node CIDR allocation stops on overlapping or invalid existing assignments", async () => {
+test("Node CIDR allocation reports overlapping assignments and still serves other Nodes", async () => {
   const store = new MemoryObjectStore(), registry = new ResourceRegistry(), nodes = registry.getByPlural("nodes")!;
   for (const name of ["a", "b"]) await store.create(nodes, {
     apiVersion: "v1", kind: "Node", metadata: { name }, spec: { podCIDRs: ["10.0.0.0/24"] },
@@ -237,7 +255,7 @@ test("Node CIDR allocation stops on overlapping or invalid existing assignments"
   await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "pending" } });
   const controller = new NodeCidrController(store, registry, { clusterCidrs: ["10.0.0.0/16"] });
   await assert.rejects(controller.reconcile(new AbortController().signal), /overlap/);
-  assert.equal((await store.get(nodes, undefined, "pending"))?.spec, undefined);
+  assert.equal((await store.get(nodes, undefined, "pending"))?.spec?.podCIDR, "10.0.1.0/24");
   assert.throws(() => new NodeCidrController(store, registry, { clusterCidrs: ["fd00::/32"] }), /mask/);
 });
 

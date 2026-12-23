@@ -15,8 +15,7 @@ export function parseIpNetwork(value: string): IpNetwork | undefined {
   if (family !== 4 && family !== 6) return undefined;
   const bits = family === 4 ? 32 : 128, prefix = Number(prefixText);
   if (!Number.isSafeInteger(prefix) || prefix > bits) return undefined;
-  const bytes = family === 4 ? ipv4Bytes(address) : ipv6Bytes(address);
-  if (bytes === undefined) return undefined;
+  const bytes = family === 4 ? ipv4Bytes(address)! : ipv6Bytes(address)!;
   const shift = BigInt(bits - prefix);
   return { family, bits, prefix, network: BigInt("0x" + bytes.toString("hex")) >> shift << shift };
 }
@@ -29,7 +28,7 @@ export function parseLegacyIpNetwork(value: string): IpNetwork | undefined {
   const tail = address.slice(tailStart);
   if (tail.includes(".")) {
     const parts = tail.split(".");
-    if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return undefined;
+    if (parts.length !== 4 || parts.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) return undefined;
     normalized = address.slice(0, tailStart) + parts.map(Number).join(".");
   }
   const length = Number(prefix);
@@ -46,7 +45,7 @@ export function parseLegacyIpNetwork(value: string): IpNetwork | undefined {
 export function strictIpNetworkError(value: string): string | undefined {
   if (parseLegacyIpNetwork(value) === undefined) return "must be a valid CIDR";
   const [address, prefix] = value.split("/");
-  const parsed = address === undefined ? undefined : ipAddressNumber(address);
+  const parsed = ipAddressNumber(address!);
   const network = parseIpNetwork(value);
   if (parsed === undefined || network === undefined || prefix === undefined || String(Number(prefix)) !== prefix) {
     return "must not have leading 0s in IP or prefix length";

@@ -105,6 +105,11 @@ test("CSI provisioning checks driver capabilities before allocating a volume", a
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], clone), /CLONE_VOLUME/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, undefined,
       { metadata: { name: "claim" }, spec: { resources: { requests: { storage: "0" } } } }), /positive storage quantity/);
+    await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, undefined,
+      { metadata: { name: "claim" }, spec: { resources: { requests: { storage: "1Gi" } } } }), /has no accessModes/);
+    await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, undefined,
+      { metadata: { name: "claim" }, spec: { accessModes: ["Unknown"], resources: { requests: { storage: "1Gi" } } } }),
+    /unsupported PersistentVolumeClaim access mode Unknown/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, { metadata: { name: "other" }, driverName: "other.csi.test" }), /different CSI driver/);
     await assert.rejects(attempt(["CREATE_DELETE_VOLUME"], undefined, { metadata: { name: "fast" }, driverName: "example.csi.test" }), /MODIFY_VOLUME/);
   } finally { await store.close(); }
@@ -250,8 +255,14 @@ test("CSI storage provisioner annotations preserve migration and conflict states
   try {
     const migratedClaim = await createClaim("migrated");
     const migrated = await internal.ensureStorageProvisionerAnnotation(claims, migratedClaim, "example.com/provisioner", "example.csi.test");
-    assert.equal(migrated?.metadata.annotations?.["volume.kubernetes.io/storage-provisioner"], "example.com/provisioner");
-    assert.equal(migrated?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], "example.csi.test");
+    assert.equal(migrated?.metadata.annotations?.["volume.kubernetes.io/storage-provisioner"], "example.csi.test");
+    assert.equal(migrated?.metadata.annotations?.["volume.beta.kubernetes.io/storage-provisioner"], "example.csi.test");
+    assert.equal(migrated?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], undefined);
+
+    const annotatedClaim = await createClaim("annotated", { "volume.kubernetes.io/storage-provisioner": "example.com/provisioner" });
+    const annotated = await internal.ensureStorageProvisionerAnnotation(claims, annotatedClaim, "example.com/provisioner", "example.csi.test");
+    assert.equal(annotated?.metadata.annotations?.["volume.kubernetes.io/storage-provisioner"], "example.com/provisioner");
+    assert.equal(annotated?.metadata.annotations?.["pv.kubernetes.io/migrated-to"], "example.csi.test");
 
     const directClaim = await createClaim("direct");
     const direct = await internal.ensureStorageProvisionerAnnotation(claims, directClaim, "example.csi.test", "example.csi.test");

@@ -18,20 +18,29 @@ test("scales active ReplicaSets proportionally during and while pausing a rollou
     assert.equal(response.status, 201, await response.clone().text());
     return record(await response.json())!;
   };
-  const cases = [
-    { name: "up", desired: 30, paused: false, sizes: [20, 13] },
-    { name: "paused-up", desired: 30, paused: true, sizes: [20, 13] },
-    { name: "paused-down", desired: 4, paused: true, sizes: [4, 3] },
-    { name: "zero", desired: 0, paused: true, sizes: [0, 0] },
+  const cases: Array<{
+    name: string;
+    desired: number;
+    paused: boolean;
+    maxSurge: number | string;
+    maxUnavailable: number | string;
+    maxReplicas: number;
+    sizes?: number[];
+  }> = [
+    { name: "up", desired: 30, paused: false, maxSurge: 3, maxUnavailable: 2, maxReplicas: 33, sizes: [20, 13] },
+    { name: "paused-up", desired: 30, paused: true, maxSurge: 3, maxUnavailable: 2, maxReplicas: 33, sizes: [20, 13] },
+    { name: "paused-down", desired: 4, paused: true, maxSurge: 3, maxUnavailable: 2, maxReplicas: 7, sizes: [4, 3] },
+    { name: "zero", desired: 0, paused: true, maxSurge: 3, maxUnavailable: 2, maxReplicas: 3, sizes: [0, 0] },
+    { name: "percentage-rounding", desired: 7, paused: true, maxSurge: "25%", maxUnavailable: "25%", maxReplicas: 9 },
   ];
   try {
-    for (const { name, desired, paused } of cases) {
+    for (const { name, desired, paused, maxSurge, maxUnavailable } of cases) {
       const template = (image: string) => ({ metadata: { labels: { app: name } },
         spec: { containers: [{ name: "web", image }] } });
       const selector = { matchLabels: { app: name } };
       const deployment = await create("/deployments", { apiVersion: "apps/v1", kind: "Deployment",
         metadata: { name }, spec: { replicas: desired, paused, selector, template: template("new"),
-          strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 3, maxUnavailable: 2 } } } });
+          strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge, maxUnavailable } } } });
       const owner = { apiVersion: "apps/v1", kind: "Deployment", name,
         uid: record(deployment.metadata)?.uid, controller: true };
       for (const [index, image, replicas] of [[0, "old", 8], [1, "new", 5]] as const) {
@@ -48,13 +57,14 @@ test("scales active ReplicaSets proportionally during and while pausing a rollou
     const deadline = Date.now() + 10_000;
     for (;;) {
       let ready = true;
-      for (const { name, desired, sizes } of cases) {
-        for (let index = 0; index < sizes.length; index += 1) {
+      for (const { name, desired, sizes, maxReplicas } of cases) {
+        for (let index = 0; index < 2; index += 1) {
           const set = await server.controllerStore.get(resource, "default", `${name}-${index}`);
           const annotations = record(set?.metadata.annotations);
-          if (record(set?.spec)?.replicas !== sizes[index] ||
+          const expectedSize = sizes?.[index];
+          if ((expectedSize !== undefined && record(set?.spec)?.replicas !== expectedSize) ||
             annotations?.["deployment.kubernetes.io/desired-replicas"] !== String(desired) ||
-            annotations?.["deployment.kubernetes.io/max-replicas"] !== String(desired + 3)) ready = false;
+            annotations?.["deployment.kubernetes.io/max-replicas"] !== String(maxReplicas)) ready = false;
         }
       }
       if (ready) break;

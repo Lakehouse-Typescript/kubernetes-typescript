@@ -1,3 +1,4 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { record } from "../api/json.js";
 import { ApiError, invalid } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
@@ -62,6 +63,8 @@ function immutablePodField(pod: KubernetesObject, field: string): ApiError {
 }
 
 export class PriorityAdmission {
+  private readonly reads = new AdmissionReadBatch<KubernetesObject[]>();
+
   constructor(
     private readonly store: ObjectStore,
     private readonly registry: ResourceRegistry,
@@ -188,7 +191,7 @@ export class PriorityAdmission {
   private async priorityClasses(): Promise<KubernetesObject[]> {
     const resource = this.registry.getByPlural("priorityclasses", "scheduling.k8s.io", "v1");
     if (resource === undefined) return [];
-    return (await this.store.list(resource)).items;
+    return this.reads.read("", async () => (await this.store.list(resource)).items);
   }
 
   private defaultPriorityClass(classes: KubernetesObject[]): KubernetesObject | undefined {

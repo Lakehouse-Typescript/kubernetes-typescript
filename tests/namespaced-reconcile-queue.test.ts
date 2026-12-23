@@ -93,3 +93,20 @@ test("queue ignores requests after cancellation", async () => {
   await queue.request("default");
   assert.deepEqual(reconciled, []);
 });
+
+test("targeted changes coalesce and full requests take precedence in either order", async () => {
+  const stop = new AbortController();
+  const passes: unknown[] = [];
+  const queue = new NamespacedReconcileQueue(stop.signal, async (namespace, targets) => {
+    passes.push([namespace, targets && [...targets]]);
+  }, (error) => { throw error; });
+  void queue.request("one", "a");
+  void queue.request("one", "a");
+  void queue.request("one", "b");
+  void queue.request("two", "c");
+  void queue.request("two");
+  void queue.request("three");
+  await queue.request("three", "d");
+  assert.deepEqual(passes, [["one", ["a", "b"]], ["two", undefined], ["three", undefined]]);
+  stop.abort();
+});

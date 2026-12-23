@@ -29,7 +29,7 @@ function fixture(failStop = false) {
     },
     async writeStatus(_pod: KubernetesObject, status: Record<string, unknown>) { writes.push(status); pod.status = status; },
     requestReconciliation() { calls.push("reconcile"); },
-  }) as unknown as { restartAllContainers(pod: KubernetesObject, sandbox: string): Promise<void> };
+  }) as unknown as { restartAllContainers(pod: KubernetesObject, sandbox: string, signal?: AbortSignal): Promise<void> };
   return { pod, runtime, calls, writes };
 }
 

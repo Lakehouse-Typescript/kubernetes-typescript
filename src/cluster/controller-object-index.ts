@@ -7,8 +7,15 @@ export function controllerReference(object: KubernetesObject): OwnerReference | 
   return references.find((reference) => record(reference)?.controller === true) as OwnerReference | undefined;
 }
 
+// Kinds repeat across API groups, so a kind alone does not identify an owner.
+export function isOwnerKind(reference: OwnerReference | undefined, apiGroup: string, kind: string): reference is OwnerReference {
+  if (reference?.kind !== kind || typeof reference.apiVersion !== "string") return false;
+  const slash = reference.apiVersion.indexOf("/");
+  return (slash < 0 ? "" : reference.apiVersion.slice(0, slash)) === apiGroup;
+}
+
 interface ControllerObjectIndexOptions {
-  ownerKind?: string;
+  owner?: { apiGroup: string; kind: string };
   includeOrphans?: boolean;
 }
 
@@ -61,7 +68,7 @@ export class ControllerObjectIndex {
 
   private index(object: KubernetesObject, order: number): void {
     const bucket = this.bucket(object, true);
-    if (bucket === undefined && (this.options.ownerKind !== undefined || this.options.includeOrphans === false)) return;
+    if (bucket === undefined && (this.options.owner !== undefined || this.options.includeOrphans === false)) return;
     this.order.set(object, order);
     bucket?.add(object);
   }
@@ -71,7 +78,8 @@ export class ControllerObjectIndex {
     if (typeof namespace !== "string") return undefined;
     const reference = controllerReference(object);
     if (reference === undefined && this.options.includeOrphans === false) return undefined;
-    if (reference !== undefined && this.options.ownerKind !== undefined && reference.kind !== this.options.ownerKind) return undefined;
+    const owner = this.options.owner;
+    if (reference !== undefined && owner !== undefined && !isOwnerKind(reference, owner.apiGroup, owner.kind)) return undefined;
     const uid = reference?.uid;
     if (reference !== undefined && typeof uid !== "string") return undefined;
     const buckets = reference === undefined ? this.orphans : this.owners;

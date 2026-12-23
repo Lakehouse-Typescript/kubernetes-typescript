@@ -1,10 +1,28 @@
 import type { Environment } from "@marcbachmann/cel-js";
 import { Duration, UnsignedInt } from "@marcbachmann/cel-js/evaluator";
+import { countCelVisits } from "./kubernetes-cel-cost.js";
+import { celEquals, type Evaluator } from "./kubernetes-values-cel.js";
 
 const comparable = ["int", "uint", "double", "bool", "google.protobuf.Duration", "google.protobuf.Timestamp", "string", "bytes"] as const;
 const summable = ["int", "uint", "double", "google.protobuf.Duration"] as const;
 const minInt = -(1n << 63n);
+/** Upstream stops much larger lists with its cost limit. */
+const maximumRange = 100_000n;
 const maxInt = (1n << 63n) - 1n;
+
+function codeUnitRank(unit: number): number {
+  return unit >= 0xe000 ? unit - 0x800 : unit >= 0xd800 ? unit + 0x2000 : unit;
+}
+
+/** Orders texts like their UTF-8 encodings, where the characters outside of the basic plane come last. */
+function compareCodePoints(a: string, b: string): number {
+  const length = Math.min(a.length, b.length);
+  for (let index = 0; index < length; index++) {
+    const left = a.charCodeAt(index), right = b.charCodeAt(index);
+    if (left !== right) return codeUnitRank(left) - codeUnitRank(right);
+  }
+  return a.length - b.length;
+}
 
 function compare(a: unknown, b: unknown): number {
   if (a instanceof UnsignedInt) a = a.value;
@@ -14,7 +32,7 @@ function compare(a: unknown, b: unknown): number {
     return a < b ? -1 : a > b ? 1 : 0;
   }
   if (typeof a === "boolean" && typeof b === "boolean") return a < b ? -1 : a > b ? 1 : 0;
-  if (typeof a === "string" && typeof b === "string") return Buffer.compare(Buffer.from(a), Buffer.from(b));
+  if (typeof a === "string" && typeof b === "string") return compareCodePoints(a, b);
   if (a instanceof Uint8Array && b instanceof Uint8Array) return Buffer.compare(a, b);
   if (a instanceof Date && b instanceof Date) return compare(a.getTime(), b.getTime());
   if (a instanceof Duration && b instanceof Duration) {
@@ -22,6 +40,38 @@ function compare(a: unknown, b: unknown): number {
   }
   return 0;
 }
+
+/** Sorts values by keys of a single comparable type. */
+export function sortByKeys<T>(values: T[], keys: unknown[]): T[] {
+  if (keys.length > 0 && !isComparable(keys[0])) throw new Error("list elements must be comparable");
+  const type = (value: unknown): unknown => typeof value === "object" && value !== null ? value.constructor : typeof value;
+  if (keys.some((key) => type(key) !== type(keys[0]))) throw new Error("list elements must have the same type");
+  countCelVisits(values.length * Math.log2(values.length + 1) * 4);
+  return values.map((_value, index) => index).sort((a, b) => compare(keys[a], keys[b])).map((index) => values[index]!);
+}
+
+function flatten(values: unknown[], depth: bigint): unknown[] {
+  if (depth < 0n) throw new Error("level must be non-negative");
+  const result: unknown[] = [];
+  const collect = (list: unknown[], remaining: bigint): void => {
+    for (const value of list) {
+      if (remaining > 0n && Array.isArray(value)) collect(value, remaining - 1n);
+      else result.push(value);
+    }
+  };
+  collect(values, depth);
+  return result;
+}
+
+function slice(values: unknown[], start: bigint, end: bigint): unknown[] {
+  const problem = start < 0n || end < 0n ? "negative indexes not supported"
+    : start > end ? "start index must be less than or equal to end index"
+    : BigInt(values.length) < end ? `list is length ${values.length}` : undefined;
+  if (problem !== undefined) throw new Error(`cannot slice(${start}, ${end}), ${problem}`);
+  return values.slice(Number(start), Number(end));
+}
+
+class ListsNamespace {}
 
 function isComparable(value: unknown): boolean {
   return typeof value === "bigint" || typeof value === "number" || typeof value === "boolean" || typeof value === "string" ||
@@ -64,6 +114,21 @@ function sum(values: unknown[], type: typeof summable[number]): unknown {
 }
 
 export function registerKubernetesListsCel(environment: Environment): void {
+  environment.registerType("KubernetesListsNamespace", { ctor: ListsNamespace, fields: {} })
+    .registerConstant("lists", "KubernetesListsNamespace", new ListsNamespace())
+    .registerFunction("KubernetesListsNamespace.range(int): list<int>", (_ns: unknown, size: bigint) => {
+      if (size < 0n) throw new Error(`lists.range: size must be non-negative, got ${size}`);
+      if (size > maximumRange) throw new Error(`lists.range: size ${size} exceeds maximum allowed (${maximumRange})`);
+      return Array.from({ length: Number(size) }, (_value, index) => BigInt(index));
+    })
+    .registerFunction("list<T>.reverse(): list<T>", (values: unknown[]) => [...values].reverse())
+    .registerFunction("list<T>.slice(int, int): list<T>", slice)
+    .registerFunction("list<T>.sort(): list<T>", (values: unknown[]) => sortByKeys(values, values))
+    .registerFunction("list<T>.distinct(): list<T>", function (this: Evaluator, values: unknown[]) {
+      return values.filter((value, index) => values.findIndex((other) => celEquals(value, other, this)) === index);
+    })
+    .registerFunction("list<dyn>.flatten(): list<dyn>", (values: unknown[]) => flatten(values, 1n))
+    .registerFunction("list<dyn>.flatten(int): list<dyn>", flatten);
   for (const type of comparable) {
     environment.registerFunction(`list<${type}>.isSorted(): bool`, (values: unknown[]) => {
       if (values.some((value) => !isComparable(value))) throw new Error("no matching overload for list comparison");
@@ -84,14 +149,13 @@ export function registerKubernetesListsCel(environment: Environment): void {
     }
   }
   for (const type of summable) environment.registerFunction(`list<${type}>.sum(): ${type}`, (values: unknown[]) => sum(values, type));
-  const equal = environment.parse("left == right");
-  const matches = (left: unknown, right: unknown): boolean => {
-    try { return equal({ left, right }) === true; } catch { return false; }
-  };
-  environment.registerFunction("list<T>.indexOf(T): int", (values: unknown[], item: unknown) =>
-    BigInt(values.findIndex((value) => matches(value, item))));
-  environment.registerFunction("list<T>.lastIndexOf(T): int", (values: unknown[], item: unknown) =>
-    BigInt(values.findLastIndex((value) => matches(value, item))));
-  environment.registerFunction("dyn.includes(dyn): bool", (value: unknown, item: unknown) =>
-    Array.isArray(value) ? value.some((entry: unknown) => matches(entry, item)) : matches(value, item));
+  environment.registerFunction("list<T>.indexOf(T): int", function (this: Evaluator, values: unknown[], item: unknown) {
+    return BigInt(values.findIndex((value) => celEquals(value, item, this)));
+  });
+  environment.registerFunction("list<T>.lastIndexOf(T): int", function (this: Evaluator, values: unknown[], item: unknown) {
+    return BigInt(values.findLastIndex((value) => celEquals(value, item, this)));
+  });
+  environment.registerFunction("dyn.includes(dyn): bool", function (this: Evaluator, value: unknown, item: unknown) {
+    return Array.isArray(value) ? value.some((entry: unknown) => celEquals(entry, item, this)) : celEquals(value, item, this);
+  });
 }

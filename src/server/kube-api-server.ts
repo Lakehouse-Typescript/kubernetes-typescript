@@ -6,14 +6,17 @@ import { createServer, IncomingMessage, request as requestHttp, type Server, typ
 import { createServer as createSecureServer, request as requestHttps } from "node:https";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
 import { parsePodLogOptions } from "../api/pod-log-options.js";
+import { generateJobSelector } from "../api/job-selector.js";
 import { normalizeKubernetesJsonTimes } from "../api/kubernetes-json-times.js";
 import {
   decodeKubernetesProtobuf, encodeKubernetesProtobuf, encodeKubernetesProtobufWatchEvent, kubernetesProtobufListEncoder,
   prefersKubernetesProtobuf, supportsKubernetesProtobuf, supportsKubernetesProtobufList,
 } from "../api/kubernetes-protobuf.js";
 import { defaultCustomResource, pruneCustomResource } from "../api/custom-resource-defaults.js";
+import { customResourceDefinitionSchemaCauses } from "../api/custom-resource-definition-schema.js";
+import { validateCustomResourceListTypes } from "../api/custom-resource-list-types.js";
 import { initializeResourceGeneration, updateResourceGeneration } from "../api/resource-generation.js";
 import { negotiateResponseRepresentation, projectOwnedPartialMetadata, projectPartialMetadata, type ResponseRepresentation } from "../api/partial-metadata.js";
 import { supportsTableResponse, tableIncludeObject, tableResponse } from "../api/table-response.js";
@@ -24,6 +27,7 @@ import { initializeApiServiceStatus } from "../api/api-service-status.js";
 import {
   prepareCertificateSigningRequestCreate,
   prepareCertificateSigningRequestUpdate,
+  restrictCertificateSubject,
   validateCertificateSigningRequest,
 } from "../api/certificate-signing-request.js";
 import type { Duplex } from "node:stream";
@@ -34,11 +38,23 @@ import { ApiError, invalid, namespaceTerminating, notFound, tooLargeResourceVers
 import { applyHpaToleranceGate } from "../api/hpa-tolerance.js";
 import { validateHpaSpec, validateHpaStatus } from "../api/hpa-validation.js";
 import { validateCustomResourceCEL, validateCustomResourceCELSchema } from "./custom-resource-cel.js";
+import { CelCostBudget, celMatchConditionCostBudget, shareCelBudget } from "./kubernetes-cel-cost.js";
+import {
+  customResourceCleanupFinalizer,
+  definitionApprovalCauses,
+  definitionConditionIsTrue,
+  definitionGroup,
+  definitionNameCauses,
+  definitionStatus,
+  markDefinitionTerminating,
+  servedDefinition,
+  setTerminating,
+} from "./custom-resource-definition-status.js";
 import { connectObjectSelectorMatches, connectWireObject, podConnectKind, podConnectOptions, podConnectUrl, proxyConnectKind } from "../api/connect-options.js";
 import {
   applyJsonPatch, applyServerSideApply, applyStrategicMergePatch, mergePatch, mergeStatusPatch, trackUpdateManagedFields,
 } from "../api/patch.js";
-import { metadataCauses, validFieldManager } from "../api/metadata-validation.js";
+import { metadataCauses } from "../api/metadata-validation.js";
 import {
   addVolumeProtectionFinalizer,
   compositePodGroupProtectionFinalizer,
@@ -48,7 +64,7 @@ import {
   podGroupProtectionFinalizer,
 } from "../api/finalizers.js";
 import { OpenApiV3Service } from "../api/openapi-v3.js";
-import { PodBinder } from "../cluster/pod-binder.js";
+import { nodeTopologyLabels, PodBinder } from "../cluster/pod-binder.js";
 import { ServiceAccountController } from "../cluster/service-account-controller.js";
 import { ServiceAccountAdmission } from "../cluster/service-account-admission.js";
 import { LegacyTokenTracking } from "../cluster/legacy-token-tracking.js";
@@ -62,6 +78,7 @@ import { addDefaultTolerations } from "../cluster/default-tolerations.js";
 import { PodSecurityAdmission, readPodSecurityConfiguration } from "../cluster/pod-security-admission.js";
 import type { PodSecurityConfiguration } from "../cluster/pod-security-policy.js";
 import { AdmissionEnforcingObjectStore } from "../cluster/admission-enforcing-object-store.js";
+import type { DynamicAdmission } from "../cluster/dynamic-admission.js";
 import {
   AdmissionPolicyAuthorizer,
   ValidatingAdmissionPolicyAdmission,
@@ -92,7 +109,6 @@ import {
 import {
   isRecord,
   type KubernetesObject,
-  type KubernetesStatus,
   type StatusCause,
 } from "../api/types.js";
 import type { ObjectStore, StoreChange, StoreListPage, StoreListPageOptions } from "../storage/object-store.js";
@@ -136,23 +152,31 @@ import { builtinDeprecation } from "../api/api-deprecation.js";
 import { RuntimeApiConfig } from "../api/runtime-config.js";
 import { ServedResourceRegistry } from "../api/served-resource-registry.js";
 import { parseEmulationVersion, type EmulationVersion } from "../config/effective-version.js";
-import { parseDocument } from "yaml";
-import { duplicateFields, recordJsonDuplicates } from "../api/request-decoding.js";
+import { stringify as stringifyYaml } from "yaml";
+import {
+  copyDuplicateFields, decodeJson, decodeYaml, duplicateFieldProblems, duplicateFields,
+} from "../api/request-decoding.js";
 import { ApiServiceProxy, type ApiServiceProbeResult } from "./api-service-proxy.js";
 import type { NamespaceResourceClient } from "../api/namespace-resources.js";
 import type { ScaleResourceClient } from "../api/scale-resources.js";
 import { ApiDiscoveryHandler } from "./api-discovery-handler.js";
 import { ResourceMetricsHandler } from "./resource-metrics-handler.js";
-import { evictPod as evictPodRequest } from "./pod-eviction.js";
+import { budgetBeingProcessed, checkBudgetAllowsEviction, evictPod as evictPodRequest } from "./pod-eviction.js";
 import { isTruthy, parseResourceRoute, type ParsedRoute } from "./request-route.js";
 import { requestAuthorizationAttributes } from "./request-authorization.js";
 import { validateImmutableResourceFields } from "./immutable-resource-fields.js";
 import { WebhookClient, type WebhookClientConfig } from "./webhook-client.js";
 import { checkAdmissionPolicyExpression, evaluatePolicyExpression } from "./admission-cel.js";
 import { validateAdmissionWebhookConfiguration } from "./admission-webhook-validation.js";
+import { isJob, jobOrphanWarning, orphansDependentsByDefault, rejectProtectedNamespaceDeletion, returnsDeletedObject } from "./delete-strategy.js";
+import { resourceRequestError } from "./error-status.js";
 import { prepareUpdate } from "./prepare-update.js";
+import {
+  deleteRequestOptions, deletionGracePeriod, deletionPropagationPolicy, isApplyRequest, requestFieldManager, requestMediaType,
+  validateDeletePreconditions, validateInputMediaType, writeRequestOptions, type DeletionPropagationPolicy,
+} from "./request-options.js";
 import { statusUpdateMetadata } from "../api/status-strategy.js";
-import { allowsUnconditionalUpdate } from "./update-strategy.js";
+import { allowsCreateOnUpdate, allowsUnconditionalUpdate } from "./update-strategy.js";
 import { writeWatchChunk } from "./watch-response.js";
 import { writeJsonList, writeJsonListPages } from "./json-list-response.js";
 import { writeProtobufListPages } from "./protobuf-list-response.js";
@@ -160,8 +184,10 @@ import { openStoreListSnapshot } from "../storage/list-snapshot.js";
 import { listWatchOptions } from "./list-watch-options.js";
 import { mergePodResizeFields, replacePodEphemeralContainers } from "./pod-update-validation.js";
 import { validateMirrorPodUpdate, validatePodEphemeralContainersUpdate, validatePodResize, validatePodResourcesImmutable, validatePodEphemeralContainersOnCreate, validatePodSpecUpdate } from "./pod-update-validation.js";
-import { validatePersistentVolumeClaimResize, validatePersistentVolumeClaimAttributesClassUpdate } from "./pvc-update-validation.js";
+import { admitPersistentVolumeClaimResize, validatePersistentVolumeClaimResize, validatePersistentVolumeClaimAttributesClassUpdate } from "./pvc-update-validation.js";
 import { validatePodCertificateStatus } from "../api/pod-certificate.js";
+import { keepUnchangedFieldTimes } from "../api/managed-fields.js";
+import { podNetworkStatusCauses } from "../api/pod-ip-validation.js";
 import { defaultPodStatus, initializePodStatus, podProbeProtocolCauses, workloadPodSpec } from "../api/pod-defaults.js";
 import { dropDisabledGroupPreemptionPolicy } from "../api/workload-preemption-policy.js";
 import { nodeDisablesResizePreemption, podResizeDeferred } from "../cluster/pod-resize.js";
@@ -170,77 +196,25 @@ import { defaultPodLevelResources, fixedPodLevelDefaults, podLevelDefaultsEnable
 import { podLevelResizeFeature, podLevelResizeNeedsNodeFeature } from "../api/node-declared-features.js";
 import { validateStorageVersionMigration } from "../api/storage-version-migration.js";
 import { builtinStorageVersion, convertBuiltinToStorage, convertBuiltinVersion } from "../api/builtin-version-conversion.js";
-import { isEventsV1 } from "../api/event-version-conversion.js";
+import { coreEventForResponse, isCoreEvent, isEventsV1 } from "../api/event-version-conversion.js";
 import { validateEventWrite } from "../api/event-validation.js";
 import { TlsFileReloader } from "./tls-file-reloader.js";
 
-const maximumBodyBytes = 16 * 1024 * 1024;
+// The limit of the upstream API server.
+const maximumBodyBytes = 3 * 1024 * 1024;
 const watchInitialBatchSize = 128;
-
-function updateFieldManager(request: IncomingMessage): string {
-  const url = new URL(request.url ?? "/", "http://kubernetes.default");
-  const supplied = url.searchParams.get("fieldManager");
-  const agent = request.headers["user-agent"]?.split("/")[0]?.trim();
-  const manager = supplied === null || supplied === "" ? agent || "unknown" : supplied;
-  if (!validFieldManager(manager)) {
-    throw new ApiError("BadRequest", "fieldManager must contain at most 128 printable bytes");
-  }
-  return manager;
-}
-
-type DeletionPropagationPolicy = "Background" | "Foreground" | "Orphan";
-
-function deleteOptionsFromQuery(url: URL): Record<string, unknown> {
-  const options: Record<string, unknown> = {};
-  const grace = url.searchParams.get("gracePeriodSeconds");
-  if (grace !== null) {
-    if (!/^[+-]?\d+$/.test(grace) || !Number.isSafeInteger(Number(grace)) || Number(grace) < 0) {
-      throw new ApiError("BadRequest", "gracePeriodSeconds must be a non-negative integer");
-    }
-    options.gracePeriodSeconds = Number(grace);
-  }
-  const orphan = url.searchParams.get("orphanDependents");
-  if (orphan !== null) {
-    if (!["1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"].includes(orphan)) {
-      throw new ApiError("BadRequest", "orphanDependents must be a boolean");
-    }
-    options.orphanDependents = ["1", "t", "T", "TRUE", "true", "True"].includes(orphan);
-  }
-  const policy = url.searchParams.get("propagationPolicy");
-  if (policy !== null) options.propagationPolicy = policy;
-  return options;
-}
-
-function deletionPropagationPolicy(options: unknown): DeletionPropagationPolicy | undefined {
-  if (!isRecord(options)) return undefined;
-  const hasLegacyPolicy = options.orphanDependents !== undefined && options.orphanDependents !== null;
-  const hasPolicy = options.propagationPolicy !== undefined && options.propagationPolicy !== null;
-  if (hasLegacyPolicy && hasPolicy) {
-    throw new ApiError("BadRequest", "orphanDependents and propagationPolicy cannot both be set");
-  }
-  if (hasLegacyPolicy) {
-    if (typeof options.orphanDependents !== "boolean") {
-      throw new ApiError("BadRequest", "orphanDependents must be a boolean");
-    }
-    return options.orphanDependents ? "Orphan" : "Background";
-  }
-  if (!hasPolicy) return undefined;
-  if (options.propagationPolicy !== "Background" && options.propagationPolicy !== "Foreground" && options.propagationPolicy !== "Orphan") {
-    throw new ApiError("BadRequest", "propagationPolicy must be Background, Foreground, or Orphan");
-  }
-  return options.propagationPolicy;
-}
 
 function deletionFinalizers(
   current: KubernetesObject,
   requestedPolicy: DeletionPropagationPolicy | undefined,
+  orphanByDefault: boolean,
 ): string[] {
   const existing = current.metadata.finalizers ?? [];
   const policy = requestedPolicy ?? (existing.includes(orphanDependentsFinalizer)
     ? "Orphan"
     : existing.includes(foregroundDeletionFinalizer)
       ? "Foreground"
-      : "Background");
+      : orphanByDefault ? "Orphan" : "Background");
   const next = existing.filter((finalizer) =>
     finalizer !== orphanDependentsFinalizer && finalizer !== foregroundDeletionFinalizer,
   );
@@ -258,26 +232,6 @@ function deletionIsBlocked(resource: ResourceDefinition, object: KubernetesObjec
 function podPriority(pod: KubernetesObject): number {
   const priority = isRecord(pod.spec) ? pod.spec.priority : undefined;
   return typeof priority === "number" && Number.isSafeInteger(priority) ? priority : 0;
-}
-
-function validateDeletePreconditions(options: unknown, current: KubernetesObject): void {
-  if (!isRecord(options) || options.preconditions === undefined || options.preconditions === null) return;
-  if (!isRecord(options.preconditions)) throw new ApiError("BadRequest", "preconditions must be an object");
-  const preconditions = options.preconditions;
-  if (preconditions.uid !== undefined && preconditions.uid !== null) {
-    if (typeof preconditions.uid !== "string") throw new ApiError("BadRequest", "preconditions.uid must be a string");
-    if (preconditions.uid !== current.metadata.uid) {
-      throw new ApiError("Conflict", "UID precondition failed", { name: current.metadata.name, kind: current.kind });
-    }
-  }
-  if (preconditions.resourceVersion !== undefined && preconditions.resourceVersion !== null) {
-    if (typeof preconditions.resourceVersion !== "string") {
-      throw new ApiError("BadRequest", "preconditions.resourceVersion must be a string");
-    }
-    if (preconditions.resourceVersion !== current.metadata.resourceVersion) {
-      throw new ApiError("Conflict", "resourceVersion precondition failed", { name: current.metadata.name, kind: current.kind });
-    }
-  }
 }
 
 interface UpdateAdmissionContext {
@@ -400,6 +354,7 @@ export interface KubeApiServerOptions {
   registry?: ResourceRegistry;
 }
 
+const requestBodies = new WeakMap<IncomingMessage, unknown>();
 const responseRepresentations = new WeakMap<ServerResponse, ResponseRepresentation>();
 const tableRepresentations = new WeakMap<ServerResponse, { resource: ResourceDefinition; includeObject: "Metadata" | "Object" | "None" }>();
 const listStreamPageSize = 64;
@@ -426,10 +381,14 @@ function sendJson(
   const useProtobuf = representation === undefined ? prefersKubernetesProtobuf(response.req.headers.accept) : representation.format === "protobuf";
   const protobuf = useProtobuf ? encodeKubernetesProtobuf(value) : undefined;
   if (protobuf === undefined) value = normalizeKubernetesJsonTimes(value);
+  const yaml = protobuf === undefined && responseRepresentations.get(response)?.format === "yaml";
   if (protobuf !== undefined) response.setHeader("content-type", "application/vnd.kubernetes.protobuf");
+  else if (yaml) response.setHeader("content-type", "application/yaml");
   const kind = isRecord(value) ? value.kind : undefined;
-  const body = protobuf ?? (kind === "ControllerRevision" || kind === "ControllerRevisionList"
-    ? canonicalJson(value) : JSON.stringify(value));
+  const body = protobuf ?? (yaml
+    // YAML 1.1 rules quote words such as "yes" and "on", which Go clients would otherwise read as booleans.
+    ? stringifyYaml(value, { sortMapEntries: true, lineWidth: 0, aliasDuplicateObjects: false, version: "1.1" })
+    : kind === "ControllerRevision" || kind === "ControllerRevisionList" ? canonicalJson(value) : JSON.stringify(value));
   captureAuditResponseObject(response, value);
   response.end(response.req.method === "HEAD" ? undefined : body);
 }
@@ -454,14 +413,13 @@ function auditSourceIPs(request: IncomingMessage): string[] {
   return sourceIPs;
 }
 
-function successStatus(message: string, code = 200): KubernetesStatus {
+function deletedStatus(resource: ResourceDefinition, object: KubernetesObject): Record<string, unknown> {
   return {
-    apiVersion: "v1",
-    kind: "Status",
-    metadata: {},
-    status: "Success",
-    message,
-    code,
+    kind: "Status", apiVersion: "v1", metadata: {}, status: "Success",
+    details: {
+      name: object.metadata.name, ...(resource.group === "" ? {} : { group: resource.group }),
+      kind: resource.plural, uid: object.metadata.uid,
+    },
   };
 }
 
@@ -491,15 +449,6 @@ function parseNonNegativeInteger(value: string | null, label: string): number | 
   return parsed;
 }
 
-function parseFieldValidation(url: URL): FieldValidationMode {
-  const values = url.searchParams.getAll("fieldValidation");
-  if (values.length === 0) return "Warn";
-  if (values.length !== 1 || !["Ignore", "Warn", "Strict"].includes(values[0] ?? "")) {
-    throw new ApiError("BadRequest", "fieldValidation must be Ignore, Warn, or Strict");
-  }
-  return values[0] as FieldValidationMode;
-}
-
 function quoteHeaderText(value: string): string {
   return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (character) =>
     "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -511,7 +460,7 @@ function warningHeaders(warnings: string[], admissionWarnings: string[] = []): R
   let omitted = false;
   for (const field of new Set(warnings)) {
     const label = field.length > 256 ? field.slice(0, 256) + "..." : field;
-    const warning = "299 - " + quoteHeaderText(label.startsWith("duplicate field ") ? label : "unknown field " + label);
+    const warning = "299 - " + quoteHeaderText(label);
     if (Buffer.byteLength([...values, warning].join(", ")) > 6_000) {
       omitted = true;
       break;
@@ -534,6 +483,7 @@ function admissionKind(resource: ResourceDefinition, route: ParsedRoute): { grou
   const connectKind = proxyConnectKind(resource, route.subresource) ??
     (resource.group === "" && resource.plural === "pods" ? podConnectKind(route.subresource) : undefined);
   if (connectKind !== undefined) return { group: "", version: "v1", kind: connectKind };
+  if (route.subresource === "binding") return { group: "", version: "v1", kind: "Binding" };
   return route.subresource === "eviction"
     ? { group: "policy", version: "v1", kind: "Eviction" }
     : { group: resource.group, version: resource.version, kind: resource.kind };
@@ -656,44 +606,38 @@ function parseBody(request: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let length = 0;
+    const refuse = (): void => {
+      chunks.length = 0;
+      reject(new ApiError("RequestEntityTooLarge", `Request entity too large: limit is ${maximumBodyBytes}`));
+    };
+    if (Number(request.headers["content-length"]) > maximumBodyBytes) {
+      refuse();
+      return;
+    }
     request.on("data", (chunk: Buffer | string) => {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       length += buffer.length;
-      if (length > maximumBodyBytes) {
-        reject(new ApiError("BadRequest", "request body exceeds the 16 MiB limit"));
-        request.destroy();
-        return;
-      }
-      chunks.push(buffer);
+      if (length > maximumBodyBytes) refuse();
+      else chunks.push(buffer);
     });
     request.on("end", () => {
+      if (length > maximumBodyBytes) return;
       if (length === 0) {
         resolve(undefined);
         return;
       }
       try {
-        const contentType = (request.headers["content-type"] ?? "application/json").split(";")[0]?.trim();
+        const contentType = requestMediaType(request);
         const bytes = Buffer.concat(chunks);
         const body = contentType === "application/vnd.kubernetes.protobuf" ? "" : bytes.toString("utf8");
-        const mode = new URL(request.url ?? "/", "http://localhost").searchParams.get("fieldValidation");
+        const mode = new URL(request.url ?? "/", "http://localhost").searchParams.get("fieldValidation") === "Ignore" ? "Ignore" : "Record";
         let value: unknown;
         if (contentType === "application/vnd.kubernetes.protobuf") value = decodeKubernetesProtobuf(bytes);
         else if (contentType === "application/apply-patch+yaml" || contentType === "application/yaml" || contentType === "text/yaml") {
-          const document = parseDocument(body, { uniqueKeys: mode === "Strict" });
-          const duplicate = document.errors.find((error) => error.code === "DUPLICATE_KEY");
-          if (duplicate !== undefined) {
-            const offset = duplicate.pos[0];
-            const line = body.slice(0, offset).split("\n").length;
-            const key = /^(?:"([^"]+)"|'([^']+)'|([^\s:]+))/.exec(body.slice(offset));
-            throw new ApiError("BadRequest", `yaml: unmarshal errors:\n  line ${line}: key "${key?.[1] ?? key?.[2] ?? key?.[3] ?? ""}" already set in map`);
-          }
-          if (document.errors.length) throw document.errors[0];
-          value = document.toJS() as unknown;
-        } else {
-          value = JSON.parse(body) as unknown;
-          if (mode !== "Ignore") recordJsonDuplicates(body, value);
-        }
+          value = decodeYaml(body, mode);
+        } else value = decodeJson(body, mode);
         captureAuditRequestObject(request, value);
+        requestBodies.set(request, value);
         resolve(value);
       } catch (error) {
         if (error instanceof ApiError) { reject(error); return; }
@@ -853,6 +797,8 @@ export class KubeApiServer {
   readonly port: number;
   readonly store: AdmissionEnforcingObjectStore;
   readonly controllerStore: ObjectStore;
+  readonly schedulerStore: ObjectStore;
+  private readonly controllerAdmission: DynamicAdmission;
   readonly registry: ResourceRegistry;
   private readonly servedRegistry: ResourceRegistry;
   private readonly emulationVersion: EmulationVersion;
@@ -921,6 +867,8 @@ export class KubeApiServer {
   private readonly definitionWatchAbort = new AbortController();
   private readonly backingStore: ObjectStore;
   private readonly registeredDefinitions = new Set<string>();
+  private readonly terminatingDefinitions = new Map<string, { timer: ReturnType<typeof setTimeout>; due: number } | undefined>();
+  private definitionWork: Promise<unknown> = Promise.resolve();
   private definitionWatch: Promise<void> | undefined;
   private serviceAccountWatch: Promise<void> | undefined;
   private serviceIPMaintenance: Promise<void> | undefined;
@@ -1075,7 +1023,7 @@ export class KubeApiServer {
     const podSecurityConfiguration = options.podSecurityConfigFile === undefined
       ? options.podSecurityConfiguration
       : readPodSecurityConfiguration(options.podSecurityConfigFile);
-    this.podSecurityAdmission = new PodSecurityAdmission(cachedBackingStore, this.registry, podSecurityConfiguration);
+    this.podSecurityAdmission = new PodSecurityAdmission(cachedBackingStore, this.registry, podSecurityConfiguration, this.emulationVersion);
     this.serviceAccountAdmission = new ServiceAccountAdmission(cachedBackingStore, this.registry);
     const namespaceResource = this.registry.getByPlural("namespaces");
     this.store = new AdmissionEnforcingObjectStore(
@@ -1090,7 +1038,8 @@ export class KubeApiServer {
       { podLevelResources: this.podLevelResources, fixPodLevelQosClass: this.fixPodLevelQosClass },
       this.defaultIngressClassAdmission,
     );
-    this.controllerStore = new AdmissionEnforcingObjectStore(
+    this.controllerAdmission = this.dynamicAdmissionFor("system:kube-controller-manager");
+    const controllerStore = (admission: DynamicAdmission): ObjectStore => new AdmissionEnforcingObjectStore(
       cachedBackingStore,
       this.resourceQuotaController,
       this.limitRangeAdmission,
@@ -1101,7 +1050,10 @@ export class KubeApiServer {
       namespaceResource,
       { podLevelResources: this.podLevelResources, fixPodLevelQosClass: this.fixPodLevelQosClass },
       this.defaultIngressClassAdmission,
+      admission,
     );
+    this.controllerStore = controllerStore(this.controllerAdmission);
+    this.schedulerStore = controllerStore(this.dynamicAdmissionFor("system:kube-scheduler"));
     this.webhookClient = new WebhookClient(this.store, this.registry);
     this.resourceMetrics = new ResourceMetricsHandler({
       store: this.store,
@@ -1374,6 +1326,14 @@ export class KubeApiServer {
       this.apiServiceProxy.setClientCredentials(configuration.certificate, configuration.key);
     });
     this.server.on("upgrade", (request, socket, head) => {
+      // Node removes its own error listener before this event. A reset must not end the process.
+      socket.on("error", () => socket.destroy());
+      this.activeUpgradeSockets.add(socket);
+      socket.once("close", () => this.activeUpgradeSockets.delete(socket));
+      if (socket.destroyed) {
+        this.activeUpgradeSockets.delete(socket);
+        return;
+      }
       void this.handleUpgrade(request, socket, head).catch((error: unknown) => {
         console.error("API streaming request boundary failed", error);
         if (!socket.destroyed) {
@@ -1395,6 +1355,7 @@ export class KubeApiServer {
       server.once("error", reject);
       server.listen(this.port, this.host, () => {
         server.removeListener("error", reject);
+        server.on("error", (error) => console.error("API listener failed to accept a connection", error));
         resolve();
       });
     }).catch((error: unknown) => {
@@ -1526,12 +1487,11 @@ export class KubeApiServer {
       responseStarted = true;
     };
     const abortAdmission = (): void => admissionAbort.abort();
-    this.activeUpgradeSockets.add(socket);
-    socket.once("close", () => this.activeUpgradeSockets.delete(socket));
     socket.once("close", abortAdmission);
     try {
+      if (socket.destroyed) throw new ApiError("ServiceUnavailable", "the streaming client disconnected");
       const authenticatedUser = await this.authenticator.authenticate(request);
-      const user = await this.impersonateRequestUser(request, authenticatedUser);
+      const user = await this.impersonateRequestUser(request, authenticatedUser, url);
       auditSession?.setUser(authenticatedUser);
       auditSession?.setImpersonatedUser(user === authenticatedUser ? undefined : user);
       auditSession?.record("RequestReceived");
@@ -1819,14 +1779,28 @@ export class KubeApiServer {
     }
   }
 
-  private async impersonateRequestUser(request: IncomingMessage, authenticatedUser: UserInfo): Promise<UserInfo> {
+  private async requestAttributes(request: IncomingMessage, url: URL): Promise<{ attributes: AuthorizationAttributes; routeError?: unknown }> {
+    try {
+      return { attributes: await requestAuthorizationAttributes(request, url, decodePath(url.pathname), this.servedRegistry,
+        (group, version) => this.apiServiceFor(group, version)) };
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.reason !== "NotFound") throw error;
+      return { routeError: error, attributes: {
+        verb: request.method === "HEAD" ? "get" : (request.method ?? "GET").toLowerCase(),
+        nonResourceURL: url.pathname,
+      } };
+    }
+  }
+
+  private async impersonateRequestUser(request: IncomingMessage, authenticatedUser: UserInfo, url: URL): Promise<UserInfo> {
     const headerEntries: Array<[string, string]> = [];
     for (let index = 0; index + 1 < request.rawHeaders.length; index += 2) {
       const name = request.rawHeaders[index];
       const value = request.rawHeaders[index + 1];
       if (name !== undefined && value !== undefined) headerEntries.push([name, value]);
     }
-    return impersonateUser(authenticatedUser, headerEntries, (user, attributes) => this.authorizer.authorize(user, attributes));
+    return impersonateUser(authenticatedUser, headerEntries, (user, attributes) => this.authorizer.authorize(user, attributes),
+      async () => (await this.requestAttributes(request, url)).attributes);
   }
 
   private async handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -1900,24 +1874,13 @@ export class KubeApiServer {
     response.once("close", abortAdmission);
     try {
       const authenticatedUser = await this.authenticator.authenticate(request);
-      const user = await this.impersonateRequestUser(request, authenticatedUser);
+      const user = await this.impersonateRequestUser(request, authenticatedUser, url);
       auditSession?.setUser(authenticatedUser);
       auditSession?.setImpersonatedUser(user === authenticatedUser ? undefined : user);
       auditSession?.record("RequestReceived");
       requestReceived = true;
       const segments = decodePath(url.pathname);
-      let attributes: AuthorizationAttributes;
-      let routeError: unknown;
-      try {
-        attributes = await requestAuthorizationAttributes(request, url, segments, this.servedRegistry, (group, version) => this.apiServiceFor(group, version));
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.reason !== "NotFound") throw error;
-        routeError = error;
-        attributes = {
-          verb: request.method === "HEAD" ? "get" : (request.method ?? "GET").toLowerCase(),
-          nonResourceURL: url.pathname,
-        };
-      }
+      const { attributes, routeError } = await this.requestAttributes(request, url);
       admission = await this.apiPriorityAndFairness.admit(user, attributes, admissionAbort.signal, url);
       response.setHeader("X-Kubernetes-PF-FlowSchema-UID", admission.flowSchemaUid);
       response.setHeader("X-Kubernetes-PF-PriorityLevel-UID", admission.priorityLevelUid);
@@ -1937,7 +1900,12 @@ export class KubeApiServer {
         const quoted = quoteHeaderText(warning);
         response.setHeader("warning", "299 - " + quoted);
       }
-      await this.handleResource(request, response, url, route, user, admission.release);
+      try {
+        await this.handleResource(request, response, url, route, user, admission.release);
+      } catch (error) {
+        if (!(error instanceof ApiError) || route.resource === undefined) throw error;
+        throw resourceRequestError(error, route, route.resource, this.registry, requestBodies.get(request));
+      }
     } catch (error) {
       if (request.aborted || response.writableEnded || response.destroyed) return;
       if (!requestReceived && auditSession !== undefined) {
@@ -1950,9 +1918,10 @@ export class KubeApiServer {
           response.setHeader("X-Kubernetes-PF-FlowSchema-UID", error.flowSchemaUid);
           response.setHeader("X-Kubernetes-PF-PriorityLevel-UID", error.priorityLevelUid);
         }
+        // The rest of a body that is too large is not worth reading.
         sendJson(response, error.code, error.toStatus(), error.code === 429
           ? { "retry-after": String(error.details.retryAfterSeconds ?? 1) }
-          : {});
+          : request.complete ? {} : { connection: "close" });
         return;
       }
       const message = error instanceof Error ? error.message : "unexpected server error";
@@ -2088,17 +2057,17 @@ export class KubeApiServer {
           username: "",
           groups: [],
           verb: attributes.verb,
-          group: attributes.group ?? "",
-          resource: attributes.resource ?? "",
+          group: attributes.group!,
+          resource: attributes.resource!,
           ...(attributes.subresource === undefined ? {} : { subresource: attributes.subresource }),
           ...(attributes.namespace === undefined ? {} : { namespace: attributes.namespace }),
           ...(attributes.name === undefined ? {} : { name: attributes.name }),
         };
         if (attributes.name !== undefined || attributes.verb === "create") {
           objectRef = {
-            apiGroup: attributes.group ?? "",
+            apiGroup: attributes.group!,
             apiVersion: segments[0] === "apis" ? segments[2] : segments[1],
-            resource: attributes.resource ?? "",
+            resource: attributes.resource!,
             ...(attributes.namespace === undefined ? {} : { namespace: attributes.namespace }),
             ...(attributes.name === undefined ? {} : { name: attributes.name }),
             ...(attributes.subresource === undefined ? {} : { subresource: attributes.subresource }),
@@ -2293,7 +2262,7 @@ export class KubeApiServer {
     for (const definition of snapshot.items) {
       try {
         await this.relocateLegacyCustomResources(definition);
-        await this.establishCustomResourceDefinition(definition, false);
+        if (typeof definition.metadata.name === "string") await this.reconcileCustomResourceDefinition(definition.metadata.name);
       } catch (error) {
         const name = definition.metadata.name ?? "<unnamed>";
         console.error("CustomResourceDefinition could not be registered", name, error instanceof Error ? error.message : String(error));
@@ -2305,20 +2274,11 @@ export class KubeApiServer {
     const resource = this.customResourceDefinitionResource();
     if (resource === undefined) return;
     const reconcile = async (name: string): Promise<void> => {
-      const definition = await this.store.get(resource, undefined, name);
-      if (definition === undefined) {
-        if (this.registeredDefinitions.has(name)) {
-          await this.deleteCustomResourcesForDefinition(name);
-          this.registry.removeCustomResourceDefinition(name);
-          this.registeredDefinitions.delete(name);
-        }
-        return;
+      try {
+        await this.reconcileCustomResourceDefinition(name);
+      } catch (error) {
+        console.error("CustomResourceDefinition could not be reconciled", name, error instanceof Error ? error.message : String(error));
       }
-      const versions = Array.isArray(definition.spec?.versions) ? definition.spec.versions.filter(isRecord) : [];
-      const storage = versions.find((version) => version.storage === true)?.name;
-      if (!Array.isArray(definition.status?.storedVersions) || !definition.status.storedVersions.includes(storage)) return;
-      this.registry.registerCustomResourceDefinition(definition);
-      this.registeredDefinitions.add(name);
     };
     this.definitionWatch = runWatchLoop(this.store, { resource, includeInitialState: true }, this.definitionWatchAbort.signal, {
       onInitial: async (changes) => {
@@ -2366,70 +2326,180 @@ export class KubeApiServer {
     }
   }
 
-  private async establishCustomResourceDefinition(
-    definition: KubernetesObject,
-    dryRun: boolean,
-  ): Promise<KubernetesObject> {
-    const resources = this.registry.validateCustomResourceDefinition(definition);
-    const spec = isRecord(definition.spec) ? definition.spec : {};
-    const names = isRecord(spec.names) ? structuredClone(spec.names) : {};
-    const resource = resources[0];
-    if (typeof names.singular !== "string" && resource !== undefined) names.singular = resource.singularName;
-    if (typeof names.listKind !== "string" && resource !== undefined) names.listKind = resource.listKind ?? resource.kind + "List";
-    const now = new Date().toISOString();
-    const previousStatus = isRecord(definition.status) ? definition.status : {};
-    const storedVersions = Array.isArray(previousStatus.storedVersions)
-      ? previousStatus.storedVersions.filter((version): version is string => typeof version === "string") : [];
-    if (resource?.storageVersion !== undefined && !storedVersions.includes(resource.storageVersion)) storedVersions.push(resource.storageVersion);
-    const status = {
-      ...previousStatus,
-      acceptedNames: names,
-      conditions: Array.isArray(previousStatus.conditions) && previousStatus.conditions.length > 0 ? previousStatus.conditions : [
-        {
-          type: "NamesAccepted",
-          status: "True",
-          lastTransitionTime: now,
-          reason: "NoConflicts",
-          message: "custom resource names are available",
-        },
-        {
-          type: "Established",
-          status: "True",
-          lastTransitionTime: now,
-          reason: "InitialNamesAccepted",
-          message: "the custom resource API is ready",
-        },
-      ],
-      observedGeneration: definition.metadata.generation ?? 1,
-      storedVersions,
-    };
-    const established = structuredClone(definition);
-    established.status = status;
-    if (dryRun) return established;
-    const definitionResource = this.customResourceDefinitionResource();
-    if (definitionResource === undefined || definition.metadata.name === undefined) return established;
-    const persisted = isDeepStrictEqual(definition.status, status)
-      ? established
-      : await this.store.update(definitionResource, established, definition.metadata.resourceVersion);
-    this.registry.registerCustomResourceDefinition(persisted);
-    this.registeredDefinitions.add(definition.metadata.name);
-    return persisted;
+  private validateCustomResourceDefinitionWrite(definition: KubernetesObject, previous?: KubernetesObject): void {
+    this.registry.validateCustomResourceDefinition(definition);
+    const causes = [
+      ...definitionNameCauses(definition, previous),
+      ...customResourceDefinitionSchemaCauses(definition, previous),
+      ...definitionApprovalCauses(definition, previous),
+    ];
+    if (causes.length > 0) throw invalid(definition.kind, definition.metadata.name, causes);
+    validateCustomResourceCELSchema(definition);
   }
 
-  private async deleteCustomResourcesForDefinition(name: string): Promise<void> {
-    const resources = this.registry.customResourceDefinitionResources(name);
-    const seenStorageKeys = new Set<string>();
-    for (const resource of resources) {
-      const key = resource.group + "/" + (resource.storageVersion ?? resource.version) + "/" + resource.plural;
-      if (seenStorageKeys.has(key)) continue;
-      seenStorageKeys.add(key);
-      const snapshot = await this.store.list(resource);
-      for (const object of snapshot.items) {
-        const objectName = object.metadata.name;
-        if (typeof objectName !== "string") continue;
-        await this.store.delete(resource, resource.namespaced ? object.metadata.namespace : undefined, objectName, object.metadata.resourceVersion);
+  /** Definitions of one group compete for names, so they are handled one at a time. */
+  private serializeDefinitionWork<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.definitionWork.then(work);
+    this.definitionWork = result.catch(() => undefined);
+    return result;
+  }
+
+  private async definitionWithStatus(definition: KubernetesObject): Promise<KubernetesObject> {
+    const resource = this.customResourceDefinitionResource();
+    const definitions = resource === undefined ? [] : (await this.store.list(resource)).items;
+    const others = definitions.filter((other) =>
+      other.metadata.name !== definition.metadata.name && definitionGroup(other) === definitionGroup(definition));
+    return { ...structuredClone(definition), status: definitionStatus(definition, others) };
+  }
+
+  private async establishCustomResourceDefinition(name: string): Promise<KubernetesObject | undefined> {
+    const resource = this.customResourceDefinitionResource();
+    if (resource === undefined) return undefined;
+    return this.serializeDefinitionWork(async () => {
+      const established = await this.updateDefinitionStatus(resource, name);
+      if (established?.namesChanged) await this.reconsiderDefinitionNames(resource, established.definition);
+      return established?.definition;
+    });
+  }
+
+  /** Accepts names, saves the status and serves the definition once it is established. */
+  private async updateDefinitionStatus(
+    resource: ResourceDefinition,
+    name: string,
+  ): Promise<{ definition: KubernetesObject; namesChanged: boolean } | undefined> {
+    for (let attempt = 0; ; attempt += 1) {
+      const current = await this.store.get(resource, undefined, name);
+      if (current === undefined) return undefined;
+      if (current.metadata.deletionTimestamp !== undefined) {
+        this.serveCustomResourceDefinition(current);
+        return { definition: current, namesChanged: false };
+      }
+      this.registry.validateCustomResourceDefinition(current);
+      const next = await this.definitionWithStatus(current);
+      try {
+        const definition = isDeepStrictEqual(current.status, next.status)
+          ? current : await this.store.update(resource, next, current.metadata.resourceVersion);
+        this.serveCustomResourceDefinition(definition);
+        return { definition, namesChanged: !isDeepStrictEqual(current.status?.acceptedNames, definition.status?.acceptedNames) };
+      } catch (error) {
+        if (!(error instanceof ApiError) || !["Conflict", "NotFound"].includes(error.reason) || attempt >= 15) throw error;
       }
     }
+  }
+
+  /** Gives names that a definition no longer uses to the definitions of its group that wait for them. */
+  private async reconsiderDefinitionNames(resource: ResourceDefinition, changed: KubernetesObject): Promise<void> {
+    if (this.shuttingDown) return;
+    for (const waiting of (await this.store.list(resource)).items) {
+      const name = waiting.metadata.name;
+      if (name === undefined || name === changed.metadata.name || waiting.metadata.deletionTimestamp !== undefined ||
+          definitionGroup(waiting) !== definitionGroup(changed) || definitionConditionIsTrue(waiting, "NamesAccepted")) continue;
+      await this.updateDefinitionStatus(resource, name);
+    }
+  }
+
+  private serveCustomResourceDefinition(definition: KubernetesObject): void {
+    const name = definition.metadata.name;
+    if (name === undefined) return;
+    if (definition.metadata.deletionTimestamp === undefined) this.forgetTerminatingDefinition(name);
+    else if (!this.terminatingDefinitions.has(name)) this.terminatingDefinitions.set(name, undefined);
+    if (definitionConditionIsTrue(definition, "Established")) {
+      this.registry.registerCustomResourceDefinition(servedDefinition(definition));
+      this.registeredDefinitions.add(name);
+    } else this.unregisterCustomResourceDefinition(name);
+  }
+
+  private unregisterCustomResourceDefinition(name: string): void {
+    this.registry.removeCustomResourceDefinition(name);
+    this.registeredDefinitions.delete(name);
+  }
+
+  private async reconcileCustomResourceDefinition(name: string): Promise<void> {
+    const definition = await this.establishCustomResourceDefinition(name);
+    if (definition === undefined) {
+      this.unregisterCustomResourceDefinition(name);
+      this.forgetTerminatingDefinition(name);
+    } else if (definition.metadata.deletionTimestamp !== undefined) await this.finalizeCustomResourceDefinition(name);
+  }
+
+  private forgetTerminatingDefinition(name: string): void {
+    clearTimeout(this.terminatingDefinitions.get(name)?.timer);
+    this.terminatingDefinitions.delete(name);
+  }
+
+  /**
+   * Deletes the custom resources of a definition that is being deleted, and then removes its cleanup finalizer.
+   * Custom resources with finalizers of their own keep the definition until their controllers are done.
+   */
+  private async finalizeCustomResourceDefinition(name: string): Promise<void> {
+    const resource = this.customResourceDefinitionResource();
+    if (resource === undefined) return;
+    await this.serializeDefinitionWork(async () => {
+      for (let attempt = 0; !this.shuttingDown; attempt += 1) {
+        const current = await this.store.get(resource, undefined, name);
+        if (current?.metadata.deletionTimestamp === undefined ||
+            !current.metadata.finalizers?.includes(customResourceCleanupFinalizer)) return;
+        const established = definitionConditionIsTrue(current, "Established");
+        const remaining = established ? await this.deleteCustomResourcesForDefinition(name) : 0;
+        const updated = structuredClone(current);
+        if (remaining > 0) setTerminating(updated, "True", "InstanceDeletionInProgress", "CustomResource deletion is in progress");
+        else {
+          if (established) setTerminating(updated, "False", "InstanceDeletionCompleted", "removed all instances");
+          else setTerminating(updated, "False", "NeverEstablished", "resource was never established");
+          updated.metadata.finalizers = current.metadata.finalizers.filter((finalizer) => finalizer !== customResourceCleanupFinalizer);
+        }
+        try {
+          if (updated.metadata.finalizers?.length === 0) await this.deleteStoredObject(resource, undefined, name, current);
+          else if (!isDeepStrictEqual(current, updated)) await this.store.update(resource, updated, current.metadata.resourceVersion);
+        } catch (error) {
+          if (!(error instanceof ApiError) || !["Conflict", "NotFound"].includes(error.reason) || attempt >= 15) throw error;
+          continue;
+        }
+        if (remaining > 0) this.scheduleDefinitionFinalization(name);
+        return;
+      }
+    });
+  }
+
+  /**
+   * Looks for remaining custom resources again, by default after a while because controllers can also remove
+   * them through the store. An earlier check that is already planned stays, since it may be for a removal
+   * that the caller has not seen.
+   */
+  private scheduleDefinitionFinalization(name: string, delay = 5_000): void {
+    if (this.shuttingDown || !this.terminatingDefinitions.has(name)) return;
+    const planned = this.terminatingDefinitions.get(name), due = performance.now() + delay;
+    if (planned !== undefined && planned.due <= due) return;
+    clearTimeout(planned?.timer);
+    const timer = setTimeout(() => {
+      if (this.shuttingDown || !this.terminatingDefinitions.has(name)) return;
+      this.terminatingDefinitions.set(name, undefined);
+      void this.finalizeCustomResourceDefinition(name).catch((error: unknown) => {
+        if (this.shuttingDown) return;
+        console.error("CustomResourceDefinition could not be finalized", name, error instanceof Error ? error.message : String(error));
+        this.scheduleDefinitionFinalization(name);
+      });
+    }, delay);
+    timer.unref();
+    this.terminatingDefinitions.set(name, { timer, due });
+  }
+
+  /** Requests deletion of every custom resource of the definition and returns how many are left. */
+  private async deleteCustomResourcesForDefinition(name: string): Promise<number> {
+    const [resource] = this.registry.customResourceDefinitionResources(name);
+    if (resource === undefined) return 0;
+    for (const object of (await this.store.list(resource)).items) {
+      const objectName = object.metadata.name;
+      if (objectName === undefined || object.metadata.deletionTimestamp !== undefined) continue;
+      try {
+        await this.requestStoredDeletion(resource, resource.namespaced ? object.metadata.namespace : undefined, objectName, object, {}, undefined, false);
+      } catch (error) {
+        if (!(error instanceof ApiError) || !["Conflict", "NotFound"].includes(error.reason)) throw error;
+      }
+    }
+    // Pages come from the store and not from the cache, which may not know what another API server created.
+    const page = await this.store.listPage(resource, undefined, { limit: 1 });
+    return page.totalCount ?? page.items.length;
   }
 
   private async refreshCustomResourceDefinition(
@@ -2437,16 +2507,9 @@ export class KubeApiServer {
     dryRun: boolean,
     statusOnly: boolean,
   ): Promise<KubernetesObject> {
-    if (value.kind !== "CustomResourceDefinition" || dryRun || statusOnly || value.metadata.name === undefined) return value;
-    const resource = this.customResourceDefinitionResource();
-    if (resource === undefined) return value;
-    const persisted = await this.store.get(resource, undefined, value.metadata.name);
-    if (persisted === undefined) {
-      await this.deleteCustomResourcesForDefinition(value.metadata.name);
-      this.registry.removeCustomResourceDefinition(value.metadata.name);
-      return value;
-    }
-    return this.establishCustomResourceDefinition(persisted, false);
+    if (value.kind !== "CustomResourceDefinition" || dryRun || statusOnly || value.metadata.name === undefined ||
+        this.customResourceDefinitionResource() === undefined) return value;
+    return await this.establishCustomResourceDefinition(value.metadata.name) ?? value;
   }
 
   private async admissionObjectVersion(
@@ -2669,6 +2732,7 @@ export class KubeApiServer {
       }),
       namespaceObject: namespaceObject ?? null,
     };
+    shareCelBudget(context, new CelCostBudget(celMatchConditionCostBudget));
     const failures: string[] = [];
     for (const rawCondition of conditions) {
       if (!isRecord(rawCondition) || typeof rawCondition.expression !== "string") {
@@ -2831,7 +2895,7 @@ export class KubeApiServer {
   }
 
   private async runMutatingAdmissionPolicies(
-    request: IncomingMessage, resource: ResourceDefinition, route: ParsedRoute, operation: "CREATE" | "UPDATE" | "CONNECT",
+    request: IncomingMessage | undefined, resource: ResourceDefinition, route: ParsedRoute, operation: "CREATE" | "UPDATE" | "CONNECT",
     object: KubernetesObject, oldObject: KubernetesObject | undefined, user: UserInfo, dryRun: boolean,
     admissionWarnings: string[], reinvocable: Set<string>, reinvocation = false,
   ): Promise<KubernetesObject> {
@@ -2839,14 +2903,14 @@ export class KubeApiServer {
       uid: randomUUID(), resource, route, operation, object, oldObject, user, dryRun, admissionWarnings,
       convertParameter: (parameter, parameterResource, namespace) => this.objectForRequest(parameter, parameterResource, namespace),
       evaluateExpression: evaluatePolicyExpression,
-      addAuditAnnotation: (key, value) => captureAuditAnnotation(request, key, value),
+      addAuditAnnotation: (key, value) => { if (request !== undefined) captureAuditAnnotation(request, key, value); },
     }, reinvocable, reinvocation);
     if (result === undefined) throw new ApiError("InternalError", "admission removed the object");
     return result;
   }
 
   private async runValidatingAdmissionPolicies(
-    request: IncomingMessage,
+    request: IncomingMessage | undefined,
     resource: ResourceDefinition,
     route: ParsedRoute,
     operation: "CREATE" | "UPDATE" | "DELETE" | "CONNECT",
@@ -2870,8 +2934,102 @@ export class KubeApiServer {
       admissionWarnings,
       convertParameter: (object, parameterResource, namespace) => this.objectForRequest(object, parameterResource, namespace),
       evaluateExpression: evaluatePolicyExpression,
-      addAuditAnnotation: (key, value) => captureAuditAnnotation(request, key, value),
+      addAuditAnnotation: (key, value) => { if (request !== undefined) captureAuditAnnotation(request, key, value); },
     });
+  }
+
+  /** Runs mutating policies, then mutating webhooks, then the policies that ask to see the changes of the webhooks. */
+  private async runMutatingAdmission(
+    request: IncomingMessage | undefined, resource: ResourceDefinition, route: ParsedRoute, operation: "CREATE" | "UPDATE",
+    object: KubernetesObject, oldObject: KubernetesObject | undefined, user: UserInfo, dryRun: boolean, admissionWarnings: string[],
+    applyDefaults?: (object: KubernetesObject) => Promise<void>,
+  ): Promise<KubernetesObject> {
+    const reinvocable = new Set<string>();
+    const policyMutated = await this.runMutatingAdmissionPolicies(request, resource, route, operation, object, oldObject,
+      user, dryRun, admissionWarnings, reinvocable);
+    let mutated = await this.runAdmissionWebhooks("mutatingwebhookconfigurations", resource, route, operation, policyMutated, oldObject,
+      user, dryRun, undefined, admissionWarnings);
+    if (applyDefaults !== undefined && mutated !== undefined && !isDeepStrictEqual(object, mutated)) {
+      // Policies and webhooks can add containers that need the built-in defaults too.
+      mutated = structuredClone(mutated);
+      await applyDefaults(mutated);
+    }
+    if (mutated !== undefined && reinvocable.size > 0 && !isDeepStrictEqual(policyMutated, mutated)) {
+      mutated = await this.runMutatingAdmissionPolicies(request, resource, route, operation, mutated, oldObject,
+        user, dryRun, admissionWarnings, reinvocable, true);
+    }
+    if (mutated === undefined) throw new ApiError("InternalError", "admission removed the object being written");
+    return mutated;
+  }
+
+  private async runValidatingAdmission(
+    request: IncomingMessage | undefined, resource: ResourceDefinition, route: ParsedRoute, operation: "CREATE" | "UPDATE" | "DELETE",
+    object: KubernetesObject | undefined, oldObject: KubernetesObject | undefined, user: UserInfo, dryRun: boolean, options: unknown,
+    admissionWarnings: string[],
+  ): Promise<void> {
+    await this.runValidatingAdmissionPolicies(request, resource, route, operation, object, oldObject, user, dryRun, options, admissionWarnings);
+    await this.runAdmissionWebhooks("validatingwebhookconfigurations", resource, route, operation, object, oldObject, user, dryRun,
+      options, admissionWarnings);
+  }
+
+  /** Policies and webhooks for a component that writes to the store directly, under the name it would use as a client. */
+  private dynamicAdmissionFor(username: string): DynamicAdmission {
+    const user: UserInfo = { username, groups: ["system:authenticated"] };
+    const configurations = ["validatingadmissionpolicybindings", "mutatingadmissionpolicybindings",
+      "validatingwebhookconfigurations", "mutatingwebhookconfigurations"];
+    const routeOf = (resource: ResourceDefinition, object: KubernetesObject, subresource?: string): ParsedRoute => ({
+      resource, group: resource.group, version: resource.version,
+      ...(resource.namespaced && object.metadata.namespace !== undefined ? { namespace: object.metadata.namespace } : {}),
+      ...(object.metadata.name === undefined ? {} : { name: object.metadata.name }),
+      ...(subresource === undefined ? {} : { subresource }),
+    });
+    const admit = async (
+      resource: ResourceDefinition, object: KubernetesObject, current: KubernetesObject | undefined, subresource: string | undefined,
+      applyDefaults?: (object: KubernetesObject) => Promise<void>,
+    ): Promise<KubernetesObject> => {
+      const route = routeOf(resource, object, subresource), operation = current === undefined ? "CREATE" : "UPDATE";
+      const mutated = await this.runMutatingAdmission(undefined, resource, route, operation, object, current, user, false, [], applyDefaults);
+      const prepared = isDeepStrictEqual(object, mutated) ? object
+        : this.finalizeAdmissionObject(mutated, resource, route, object, current, subresource === "status", operation, []);
+      await this.runValidatingAdmission(undefined, resource, route, operation, prepared, current, user, false, undefined, []);
+      return prepared;
+    };
+    return {
+      enabled: async () => {
+        for (const plural of configurations) {
+          const resource = this.registry.getByPlural(plural, "admissionregistration.k8s.io", "v1");
+          if (resource !== undefined && (await this.store.list(resource)).items.length > 0) return true;
+        }
+        return false;
+      },
+      admitCreate: (resource, object, applyDefaults) => admit(resource, object, undefined, undefined, applyDefaults),
+      admitUpdate: (resource, object, current, subresource) => admit(resource, object, current, subresource),
+      admitBinding: async (resource, pod) => {
+        const { name, namespace, uid } = pod.metadata;
+        await this.runValidatingAdmission(undefined, resource, routeOf(resource, pod, "binding"), "CREATE", {
+          apiVersion: "v1", kind: "Binding",
+          metadata: { ...(name === undefined ? {} : { name }), ...(namespace === undefined ? {} : { namespace }), ...(uid === undefined ? {} : { uid }) },
+          target: { kind: "Node", name: pod.spec?.nodeName },
+        }, undefined, user, false, undefined, []);
+      },
+      admitDelete: (resource, current) => this.runValidatingAdmission(undefined, resource, routeOf(resource, current), "DELETE",
+        undefined, current, user, false, { apiVersion: "meta.k8s.io/v1", kind: "DeleteOptions" }, []),
+    };
+  }
+
+  /** Asks policies and webhooks before a controller deletes an object that is not being deleted yet. */
+  private async admitControllerDelete(resource: ResourceDefinition, current: KubernetesObject): Promise<void> {
+    if (current.metadata.deletionTimestamp === undefined && await this.controllerAdmission.enabled()) {
+      await this.controllerAdmission.admitDelete(resource, current);
+    }
+  }
+
+  /** A Pod that names its Node gets the labels that others get when they are bound. */
+  private async addNodeTopologyLabels(resource: ResourceDefinition, pod: KubernetesObject): Promise<void> {
+    const nodes = this.registry.getByPlural("nodes"), nodeName = pod.spec?.nodeName;
+    if (resource.group !== "" || resource.plural !== "pods" || nodes === undefined || typeof nodeName !== "string" || nodeName === "") return;
+    const labels = nodeTopologyLabels(await this.store.get(nodes, undefined, nodeName));
+    if (Object.keys(labels).length > 0) pod.metadata.labels = { ...pod.metadata.labels, ...labels };
   }
 
   private finalizeAdmissionObject(
@@ -2915,7 +3073,7 @@ export class KubeApiServer {
       normalized = { ...value, metadata: checked.metadata };
       if (Object.hasOwn(checked, "status")) normalized.status = checked.status;
       else delete normalized.status;
-      const causes = metadataCauses(normalized, resource.namespaced, oldObject);
+      const causes = [...metadataCauses(normalized, resource.namespaced, oldObject), ...podNetworkStatusCauses(normalized, oldObject)];
       if (causes.length) throw invalid(resource.kind, normalized.metadata.name, causes);
       resource.validate?.(normalized);
     } else if (statusOnly) {
@@ -2954,7 +3112,7 @@ export class KubeApiServer {
     ] as const;
     for (const key of protectedMetadata) {
       if (Object.hasOwn(baseline.metadata, key)) {
-        normalized.metadata[key] = clonePlainObject(baseline.metadata[key]) as never;
+        normalized.metadata[key] = copyPlainObject(baseline.metadata[key]) as never;
       } else {
         delete normalized.metadata[key];
       }
@@ -3074,6 +3232,7 @@ export class KubeApiServer {
     namespace: string | undefined,
   ): Promise<KubernetesObject[]> {
     if (builtinStorageVersion(resource) !== undefined) return values.map((object) => convertBuiltinVersion(object, resource, resource.version));
+    if (isCoreEvent(resource)) return values.map(coreEventForResponse);
     if (resource.storageVersion === undefined) return values;
     const storageResource = this.registry.customStorageResource(resource);
     if (storageResource === undefined) throw new Error("custom resource storage version is not registered");
@@ -3216,10 +3375,13 @@ export class KubeApiServer {
     if (route.legacyWatch === true && method !== "GET" && method !== "HEAD") {
       throw new ApiError("MethodNotAllowed", "legacy watch accepts GET requests");
     }
-    const dryRun = url.searchParams.getAll("dryRun").includes("All");
-    const fieldValidation = route.subresource !== "proxy" && ["POST", "PUT", "PATCH"].includes(method) ? parseFieldValidation(url) : "Warn";
-    if (["GET", "HEAD", "POST", "PUT", "PATCH"].includes(method) && route.subresource !== "proxy") {
-      const watch = (method === "GET" || method === "HEAD") && (route.legacyWatch === true || isTruthy(url.searchParams.get("watch")));
+    const connects = ["proxy", "exec", "attach", "portforward"].includes(route.subresource ?? "");
+    const writes = !connects && ["POST", "PUT", "PATCH"].includes(method);
+    if (writes) validateInputMediaType(request, resource);
+    const { dryRun, fieldValidation } = writes ? writeRequestOptions(request, url) : { dryRun: false, fieldValidation: "Warn" as const };
+    if (!connects && route.subresource !== "log" && ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const watch = (method === "GET" || method === "HEAD") && (route.legacyWatch === true ||
+        (route.name === undefined && isTruthy(url.searchParams.get("watch"))));
       const list = (method === "GET" || method === "HEAD") && route.name === undefined && !watch;
       const kind = list ? resource.listKind ?? resource.kind + "List" : resource.kind;
       const representation = negotiateResponseRepresentation(request.headers.accept, list, watch,
@@ -3253,7 +3415,7 @@ export class KubeApiServer {
         await this.handleResourcePatch(request, response, url, route, resource, user, dryRun, fieldValidation);
         return;
       case "DELETE":
-        await this.handleResourceDelete(request, response, url, route, resource, user, dryRun);
+        await this.handleResourceDelete(request, response, url, route, resource, user);
         return;
       default:
         throw new ApiError("MethodNotAllowed", "method " + method + " is not allowed");
@@ -3421,8 +3583,9 @@ export class KubeApiServer {
     resource: ResourceDefinition,
     releaseRequestSeat: () => void,
   ): Promise<void> {
-    if (route.legacyWatch === true || isTruthy(url.searchParams.get("watch"))) {
-      if (route.name !== undefined && route.legacyWatch !== true) throw new ApiError("BadRequest", "watch requires a resource collection");
+    // Kubernetes ignores the watch parameter when the path names an object.
+    if (route.legacyWatch === true || (route.name === undefined && isTruthy(url.searchParams.get("watch")))) {
+      if (!resource.verbs.includes("watch")) throw new ApiError("MethodNotAllowed", "watch is not supported for " + resource.plural);
       await this.streamWatch(request, response, url, route, resource, releaseRequestSeat);
     } else if (route.name !== undefined) {
       const object = await this.getResourceForRead(request, response, url, resource, route.namespace, route.name);
@@ -3496,8 +3659,8 @@ export class KubeApiServer {
       await this.handlePodEviction(request, response, url, route, user, dryRun, fieldValidation);
       return;
     }
-    if (route.subresource === "binding") {
-      await this.handlePodBinding(request, response, route, resource, dryRun);
+    if (route.subresource === "binding" || resource.group === "" && resource.plural === "bindings") {
+      await this.handlePodBinding(request, response, route, user, dryRun);
       return;
     }
     if (route.name !== undefined || route.subresource !== undefined) {
@@ -3535,39 +3698,53 @@ export class KubeApiServer {
       requestStoredDeletion: (targetResource, namespace, name, object, options, policy, isDryRun) =>
         this.requestStoredDeletion(targetResource, namespace, name, object, options, policy, isDryRun),
       sendAccepted: (targetResponse, warnings, admissionWarnings) =>
-        sendJson(targetResponse, 201, successStatus("Pod eviction accepted", 201), warningHeaders(warnings, admissionWarnings)),
+        sendJson(targetResponse, 201, { kind: "Status", apiVersion: "v1", metadata: {}, status: "Success", code: 201 }, warningHeaders(warnings, admissionWarnings)),
     });
   }
 
+  /** Handles pods/<name>/binding, and the older bindings collection that names the Pod in the body only. */
   private async handlePodBinding(
     request: IncomingMessage,
     response: ServerResponse,
     route: ParsedRoute,
-    resource: ResourceDefinition,
+    user: UserInfo,
     dryRun: boolean,
   ): Promise<void> {
-    if (resource.kind !== "Pod" || route.name === undefined || route.namespace === undefined) {
-      throw new ApiError("BadRequest", "Pod binding requires a namespaced Pod path");
-    }
+    const { namespace } = route, pods = this.registry.getByPlural("pods");
+    if (pods === undefined || namespace === undefined) throw new ApiError("BadRequest", "Pod binding requires a namespaced Pod path");
     const body = await parseBody(request);
     if (!isRecord(body) || !isRecord(body.target)) throw new ApiError("BadRequest", "Binding target is required");
-    const metadata = isRecord(body.metadata) ? body.metadata : {};
+    const metadata = isRecord(body.metadata) ? body.metadata : {}, { target } = body, name = route.name ?? metadata.name;
     if (body.apiVersion !== "v1" || body.kind !== "Binding") throw new ApiError("BadRequest", "binding apiVersion and kind must be v1 and Binding");
-    if (metadata.name !== route.name) throw new ApiError("BadRequest", "binding metadata.name must match the Pod name");
-    if (metadata.namespace !== undefined && metadata.namespace !== route.namespace) {
+    if (typeof name !== "string" || name === "") throw new ApiError("BadRequest", "binding metadata.name is required");
+    if (metadata.name !== name) throw new ApiError("BadRequest", "binding metadata.name must match the Pod name");
+    if (metadata.namespace !== undefined && metadata.namespace !== namespace) {
       throw new ApiError("BadRequest", "binding metadata.namespace must match the request namespace");
     }
-    if (body.target.apiVersion !== "v1" || body.target.kind !== "Node" || typeof body.target.name !== "string" || body.target.name.length === 0) {
+    // Schedulers leave out what is obvious. The one of Kubernetes sends no apiVersion.
+    if (!["v1", "", undefined, null].includes(target.apiVersion as string) || !["Node", "", undefined, null].includes(target.kind as string) ||
+        typeof target.name !== "string" || target.name.length === 0) {
       throw new ApiError("BadRequest", "binding target must identify a core v1 Node");
     }
     const nodeResource = this.registry.getByPlural("nodes");
     if (nodeResource === undefined) throw new Error("core Node API is not registered");
-    const node = await this.store.get(nodeResource, undefined, body.target.name);
-    if (node !== undefined && body.target.uid !== undefined && body.target.uid !== node.metadata.uid) {
+    const node = await this.store.get(nodeResource, undefined, target.name);
+    if (node !== undefined && target.uid !== undefined && target.uid !== "" && target.uid !== node.metadata.uid) {
       throw new ApiError("Conflict", "binding target UID does not match the Node");
     }
-    const binding = await this.podBinder.bind(route.namespace, route.name, body.target.name, dryRun);
-    sendJson(response, 201, binding);
+    const admissionWarnings: string[] = [];
+    await this.runValidatingAdmission(request, pods, { ...route, resource: pods, name, subresource: "binding" }, "CREATE", {
+      ...body, apiVersion: "v1", kind: "Binding", metadata: { ...metadata, name, namespace },
+    }, undefined, user, dryRun, undefined, admissionWarnings);
+    const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
+    const texts = (value: unknown): Record<string, string> => Object.fromEntries(Object.entries(isRecord(value) ? value : {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    await this.podBinder.bind(namespace, name, target.name, {
+      dryRun, uid: text(metadata.uid), resourceVersion: text(metadata.resourceVersion),
+      annotations: texts(metadata.annotations), labels: texts(metadata.labels),
+    });
+    sendJson(response, 201, { kind: "Status", apiVersion: "v1", metadata: {}, status: "Success", code: 201 },
+      warningHeaders([], admissionWarnings));
   }
 
   private async handleResourcePut(
@@ -3579,17 +3756,57 @@ export class KubeApiServer {
     dryRun: boolean,
     fieldValidation: FieldValidationMode,
   ): Promise<void> {
-    if (route.name === undefined) throw new ApiError("BadRequest", "object name is required for update");
+    if (route.name === undefined) throw new ApiError("MethodNotAllowed", "PUT is not supported on resource collections");
     if (!resource.verbs.includes("update")) throw new ApiError("MethodNotAllowed", "update is not supported for " + resource.plural);
+    const body = await parseBody(request);
+    if (route.subresource === undefined && allowsCreateOnUpdate(resource) &&
+      await this.createMissingObject(request, response, route, resource, user, dryRun, fieldValidation, body)) return;
     const warnings: string[] = [];
     const admissionWarnings: string[] = [];
     const result = await this.updateObject(
-      request, await parseBody(request), resource, route, dryRun, route.subresource === "status" || route.subresource === "approval",
+      request, body, resource, route, dryRun, route.subresource === "status" || route.subresource === "approval",
       !allowsUnconditionalUpdate(resource),
       user, fieldValidation, warnings, admissionWarnings, route.subresource === "finalize", route.subresource === "resize",
     );
     const updated = await this.refreshCustomResourceDefinition(result, dryRun, route.subresource === "status");
     sendJson(response, 200, await this.objectForRequest(updated, resource, route.namespace), warningHeaders(warnings, admissionWarnings));
+  }
+
+  /** Creates the object that a PUT describes when there is none yet. Returns false when the PUT is an ordinary update. */
+  private async createMissingObject(
+    request: IncomingMessage,
+    response: ServerResponse,
+    route: ParsedRoute,
+    resource: ResourceDefinition,
+    user: UserInfo,
+    dryRun: boolean,
+    fieldValidation: FieldValidationMode,
+    body: unknown,
+  ): Promise<boolean> {
+    const name = route.name!;
+    if (!isRecord(body) || !isRecord(body.metadata) || await this.store.get(resource, route.namespace, name) !== undefined) return false;
+    const { uid, resourceVersion: _resourceVersion, ...metadata } = body.metadata;
+    if (metadata.name !== name) throw new ApiError("BadRequest", "metadata.name must match the request path");
+    if (typeof uid === "string" && uid !== "") {
+      throw new ApiError("Conflict", `Precondition failed: UID in precondition: ${uid}, UID in object meta: `, { name, kind: resource.kind });
+    }
+    await this.authorizeCreateOnWrite(route, resource, user);
+    try {
+      await this.createResource(request, response, route, resource, user, dryRun, fieldValidation, { ...body, metadata });
+      return true;
+    } catch (error) {
+      // Another request created the object first, so this one updates it.
+      if (error instanceof ApiError && error.reason === "AlreadyExists") return false;
+      throw error;
+    }
+  }
+
+  private async authorizeCreateOnWrite(route: ParsedRoute, resource: ResourceDefinition, user: UserInfo): Promise<void> {
+    if (!resource.verbs.includes("create")) throw new ApiError("MethodNotAllowed", "create is not supported for " + resource.plural);
+    await this.authorizer.authorize(user, {
+      verb: "create", group: resource.group, resource: resource.plural,
+      ...(route.namespace === undefined ? {} : { namespace: route.namespace }),
+    });
   }
 
   private async handleResourcePatch(
@@ -3602,14 +3819,13 @@ export class KubeApiServer {
     dryRun: boolean,
     fieldValidation: FieldValidationMode,
   ): Promise<void> {
-    if (route.name === undefined) throw new ApiError("BadRequest", "object name is required for patch");
+    if (route.name === undefined) throw new ApiError("MethodNotAllowed", "PATCH is not supported on resource collections");
     if (!resource.verbs.includes("patch")) throw new ApiError("MethodNotAllowed", "patch is not supported for " + resource.plural);
     const body = await parseBody(request);
-    const contentType = (request.headers["content-type"] ?? "").split(";")[0]?.trim();
-    if (contentType === "application/apply-patch+yaml") {
+    if (isApplyRequest(request)) {
       await this.handleServerSideApply(request, response, url, route, resource, user, dryRun, fieldValidation, body);
     } else {
-      await this.handleOrdinaryPatch(request, response, route, resource, user, dryRun, fieldValidation, contentType, body);
+      await this.handleOrdinaryPatch(request, response, route, resource, user, dryRun, fieldValidation, requestMediaType(request), body);
     }
   }
 
@@ -3625,10 +3841,7 @@ export class KubeApiServer {
     body: unknown,
   ): Promise<void> {
     if (route.name === undefined) throw new ApiError("BadRequest", "object name is required for patch");
-    if (!url.searchParams.get("fieldManager")) {
-      throw new ApiError("BadRequest", "server-side apply requires a fieldManager of 1 to 128 characters");
-    }
-    const fieldManager = updateFieldManager(request);
+    const fieldManager = requestFieldManager(request);
     const forceText = url.searchParams.get("force");
     if (forceText !== null && forceText !== "true" && forceText !== "false") throw new ApiError("BadRequest", "force must be true or false");
     if (!isRecord(body) || !isRecord(body.metadata) || body.metadata.name !== route.name) {
@@ -3643,22 +3856,30 @@ export class KubeApiServer {
         unknown.map((field) => "." + field + ": field not declared in schema").join("; "));
     }
     const force = forceText === "true";
+    const refuseRepeatedFields = (): void => {
+      const problems = duplicateFieldProblems(duplicateFields(body)).yaml;
+      if (fieldValidation !== "Strict" || problems.length === 0) return;
+      throw new ApiError("BadRequest", "error strict decoding patch: error converting YAML to JSON: " + problems.join(", "));
+    };
     const current = await this.store.get(resource, route.namespace, route.name);
     if (current === undefined) {
       if (route.subresource !== undefined) throw notFound(resource.kind, route.name, route.namespace);
-      if (!resource.verbs.includes("create")) throw new ApiError("MethodNotAllowed", "create is not supported for " + resource.plural);
-      await this.authorizer.authorize(user, {
-        verb: "create", group: resource.group, resource: resource.plural,
-        ...(route.namespace === undefined ? {} : { namespace: route.namespace }),
-      });
-      const created = applyServerSideApply(undefined, body, resource, fieldManager, force, route.subresource);
+      if (typeof body.metadata.uid === "string" && body.metadata.uid !== "") {
+        throw new ApiError("Conflict", `uid mismatch: the provided object specified uid ${body.metadata.uid}, and no existing object was found`,
+          { name: route.name, kind: resource.kind });
+      }
+      await this.authorizeCreateOnWrite(route, resource, user);
+      const created = copyDuplicateFields(body, applyServerSideApply(undefined, body, resource, fieldManager, force, route.subresource));
+      refuseRepeatedFields();
       await this.createResource(request, response, route, resource, user, dryRun, fieldValidation, created, created.metadata.managedFields);
       return;
     }
     const requestCurrent = await this.objectForRequest(current, resource, route.namespace);
     const apply = (object: KubernetesObject) => applyServerSideApply(object, body, resource, fieldManager, force, route.subresource);
+    const applied = apply(requestCurrent);
+    refuseRepeatedFields();
     await this.finishPatch(request, response, route, resource, user, dryRun, fieldValidation,
-      apply(requestCurrent), duplicateFields(body), current, apply);
+      applied, duplicateFields(body), current, apply);
   }
 
   private async handleOrdinaryPatch(
@@ -3669,7 +3890,7 @@ export class KubeApiServer {
     user: UserInfo,
     dryRun: boolean,
     fieldValidation: FieldValidationMode,
-    contentType: string | undefined,
+    contentType: string,
     body: unknown,
   ): Promise<void> {
     if (route.name === undefined) throw new ApiError("BadRequest", "object name is required for patch");
@@ -3682,18 +3903,8 @@ export class KubeApiServer {
         ? (object) => mergeStatusPatch(object, body)
         : (object) => mergePatch(object, body);
     }
-    else if (contentType === "application/strategic-merge-patch+json") {
-      if (resource.customResourceDefinition !== undefined) {
-        throw new ApiError("UnsupportedMediaType", "strategic merge patch is not supported for custom resources");
-      }
-      apply = (object) => applyStrategicMergePatch(object, body, resource);
-    } else if (contentType === "application/json-patch+json") apply = (object) => applyJsonPatch(object, body);
-    else {
-      throw new ApiError(
-        "UnsupportedMediaType",
-        "this API endpoint accepts application/merge-patch+json, application/strategic-merge-patch+json, application/json-patch+json, or application/apply-patch+yaml",
-      );
-    }
+    else if (contentType === "application/strategic-merge-patch+json") apply = (object) => applyStrategicMergePatch(object, body, resource);
+    else apply = (object) => applyJsonPatch(object, body);
     await this.finishPatch(request, response, route, resource, user, dryRun, fieldValidation,
       apply(requestCurrent), duplicateFields(body), current, apply);
   }
@@ -3743,12 +3954,17 @@ export class KubeApiServer {
     route: ParsedRoute,
     resource: ResourceDefinition,
     user: UserInfo,
-    dryRun: boolean,
   ): Promise<void> {
     if (route.subresource !== undefined) throw new ApiError("MethodNotAllowed", "DELETE is not supported for this subresource");
+    const verb = route.name === undefined ? "deletecollection" : "delete";
+    if (!resource.verbs.includes(verb)) throw new ApiError("MethodNotAllowed", verb + " is not supported for " + resource.plural);
+    const body = await parseBody(request);
+    if (body !== undefined) validateInputMediaType(request, resource);
+    const { options, dryRun } = deleteRequestOptions(body, url);
     const admissionWarnings: string[] = [];
-    if (route.name === undefined) await this.deleteCollection(request, response, url, route, resource, dryRun, user, admissionWarnings);
-    else await this.deleteObject(request, response, url, route, resource, dryRun, user, admissionWarnings);
+    if (isJob(resource) && deletionPropagationPolicy(options) === undefined) admissionWarnings.push(jobOrphanWarning);
+    if (route.name === undefined) await this.deleteCollection(request, response, url, route, resource, options, dryRun, user, admissionWarnings);
+    else await this.deleteObject(request, response, route, resource, options, dryRun, user, admissionWarnings);
   }
 
   private async createResource(
@@ -3762,7 +3978,7 @@ export class KubeApiServer {
     body: unknown,
     managedFields?: KubernetesObject["metadata"]["managedFields"],
   ): Promise<void> {
-    const fieldManager = managedFields === undefined ? updateFieldManager(request) : undefined;
+    const fieldManager = managedFields === undefined ? requestFieldManager(request) : undefined;
     if (resource.namespaced && route.namespace === undefined) {
       throw new ApiError("BadRequest", "a namespace is required when creating " + resource.kind);
     }
@@ -3779,40 +3995,38 @@ export class KubeApiServer {
     if (!resource.verbs.includes("create")) {
       throw new ApiError("MethodNotAllowed", "create is not supported for " + resource.plural);
     }
+    if (resource.customResourceDefinition !== undefined && this.terminatingDefinitions.has(resource.customResourceDefinition)) {
+      throw new ApiError("Forbidden", "create not allowed while custom resource definition is terminating", {
+        name: isRecord(body) && isRecord(body.metadata) && typeof body.metadata.name === "string" ? body.metadata.name : undefined,
+        group: resource.group,
+        kind: resource.plural,
+      });
+    }
+    if (isRecord(body) && isRecord(body.metadata) && typeof body.metadata.resourceVersion === "string" && body.metadata.resourceVersion !== "") {
+      throw new ApiError("InternalError", "resourceVersion should not be set on objects to be created");
+    }
     const warnings: string[] = [];
     const admissionWarnings: string[] = [];
     let prepared = this.prepareForCreate(body, resource, route.namespace, fieldValidation, warnings);
     if (managedFields !== undefined) prepared.metadata.managedFields = structuredClone(managedFields);
-    await this.defaultIngressClassAdmission.mutateForCreate(resource, prepared);
-    await this.serviceAccountAdmission.mutateForCreate(resource, prepared);
-    await this.runtimeClassAdmission.mutateForCreate(resource, prepared);
-    await this.limitRangeAdmission.mutateForCreate(resource, prepared);
-    await this.priorityAdmission.mutateForCreate(resource, prepared);
-    const reinvocable = new Set<string>();
-    const policyMutated = await this.runMutatingAdmissionPolicies(request, resource, route, "CREATE", prepared, undefined,
-      user, dryRun, admissionWarnings, reinvocable);
-    let mutated = await this.runAdmissionWebhooks(
-      "mutatingwebhookconfigurations",
-      resource,
-      route,
-      "CREATE",
-      policyMutated,
-      undefined,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
-    if (mutated !== undefined && reinvocable.size > 0 && !isDeepStrictEqual(policyMutated, mutated)) {
-      mutated = await this.runMutatingAdmissionPolicies(request, resource, route, "CREATE", mutated, undefined,
-        user, dryRun, admissionWarnings, reinvocable, true);
-    }
-    if (mutated === undefined) throw new ApiError("InternalError", "admission removed the object being created");
+    const applyBuiltInMutations = async (object: KubernetesObject): Promise<void> => {
+      await this.defaultIngressClassAdmission.mutateForCreate(resource, object);
+      await this.serviceAccountAdmission.mutateForCreate(resource, object);
+      await this.runtimeClassAdmission.mutateForCreate(resource, object);
+      addDefaultTolerations(resource, object);
+      await this.limitRangeAdmission.mutateForCreate(resource, object);
+      await this.priorityAdmission.mutateForCreate(resource, object);
+      await this.addNodeTopologyLabels(resource, object);
+    };
+    await applyBuiltInMutations(prepared);
+    const mutated = await this.runMutatingAdmission(request, resource, route, "CREATE", prepared, undefined, user, dryRun,
+      admissionWarnings, applyBuiltInMutations);
     prepared = this.finalizeAdmissionObject(mutated, resource, route, prepared, undefined, false, "CREATE", admissionWarnings);
     validateEventWrite(resource, prepared);
     if (resource.group === "certificates.k8s.io" && resource.kind === "CertificateSigningRequest") {
       prepareCertificateSigningRequestCreate(prepared, user);
       validateCertificateSigningRequest(prepared);
+      restrictCertificateSubject(prepared);
     }
     if (resource.apiVersion === "v1" && resource.kind === "Pod" && podLevelDefaultsEnabled(resource) && fixedPodLevelDefaults(resource)) {
       defaultPodLevelResources(prepared, true);
@@ -3830,6 +4044,7 @@ export class KubeApiServer {
       delete prepared.status;
       validateStorageVersionMigration(prepared);
     }
+    validateCustomResourceListTypes(resource, prepared);
     validateCustomResourceCEL(resource, prepared);
     const flowControlCauses = validateFlowControlObject(prepared);
     if (flowControlCauses.length > 0) throw invalid(prepared.kind, prepared.metadata.name, flowControlCauses);
@@ -3854,41 +4069,15 @@ export class KubeApiServer {
         causes: [{ reason: "FieldValueInvalid", message: "must be no more than 52 characters", field: "metadata.name" }],
       });
     }
-    if (resource.kind === "CustomResourceDefinition") {
-      this.registry.validateCustomResourceDefinition(prepared);
-      validateCustomResourceCELSchema(prepared);
-    }
-    await this.authorizer.authorizeObjectWrite(user, resource, prepared, route.namespace);
-    await this.runValidatingAdmissionPolicies(
-      request,
-      resource,
-      route,
-      "CREATE",
-      prepared,
-      undefined,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
-    await this.runAdmissionWebhooks(
-      "validatingwebhookconfigurations",
-      resource,
-      route,
-      "CREATE",
-      prepared,
-      undefined,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
+    if (resource.kind === "CustomResourceDefinition") this.validateCustomResourceDefinitionWrite(prepared);
+    await this.authorizer.authorizeObjectWrite(user, resource, prepared, route.namespace, undefined, undefined, route.name);
+    await this.runValidatingAdmission(request, resource, route, "CREATE", prepared, undefined, user, dryRun, undefined, admissionWarnings);
     if (fieldManager !== undefined) trackUpdateManagedFields(undefined, prepared, resource, fieldManager);
     let created: KubernetesObject;
     if (resource.kind === "CustomResourceDefinition") {
       created = dryRun
-        ? await this.assignPreviewMetadata(await this.establishCustomResourceDefinition(prepared, true))
-        : await this.establishCustomResourceDefinition(await this.store.create(resource, prepared), false);
+        ? await this.assignPreviewMetadata(await this.definitionWithStatus(prepared))
+        : await this.refreshCustomResourceDefinition(await this.store.create(resource, prepared), false, false);
     } else {
       const storedObject = await this.objectForStorage(prepared, resource, route.namespace);
       const createStoredObject = async (): Promise<KubernetesObject> => {
@@ -4281,7 +4470,7 @@ export class KubeApiServer {
     warnings: string[],
   ): KubernetesObject {
     if (!isRecord(value)) return normalizeObject(value, resource, namespace, { fieldValidation, warnings, deferNetworkingValidation: true, deferRbacValidation: true, deferServiceValidation: true, deferSecretValidation: true, deferMetadataValidation: true });
-    const source = structuredClone(value);
+    const source = copyPlainObject(value);
     const metadata = isRecord(source.metadata) ? source.metadata : {};
     source.metadata = metadata;
     validateGenerateNameForCreate(source as unknown as KubernetesObject, resource);
@@ -4295,6 +4484,10 @@ export class KubeApiServer {
     });
     this.dropDisabledWorkloadFields(object);
     object.metadata.uid = randomUUID();
+    if (resource.group === "batch" && resource.kind === "Job" && resource.customResourceDefinition === undefined) {
+      const causes = generateJobSelector(object);
+      if (causes.length > 0) throw invalid(resource.kind, object.metadata.name, causes);
+    }
     object.metadata.creationTimestamp = new Date().toISOString();
     initializeResourceGeneration(resource, object);
     delete object.metadata.managedFields;
@@ -4423,27 +4616,10 @@ export class KubeApiServer {
       ephemeralContainersOnly, resizeOnly, namespaceFinalizeOnly, namespaceFinalizersToStore, name, admissionWarnings,
     } = context;
     if (!statusOnly) this.priorityAdmission.mutateForUpdate(resource, prepared, currentForRequest);
+    await this.limitRangeAdmission.mutateForUpdate(resource, prepared, currentForRequest, route.subresource);
 
-    const reinvocable = new Set<string>();
-    const policyMutated = await this.runMutatingAdmissionPolicies(request, resource, route, "UPDATE", prepared, currentForRequest,
-      user, dryRun, admissionWarnings, reinvocable);
-    let mutated = await this.runAdmissionWebhooks(
-      "mutatingwebhookconfigurations",
-      resource,
-      route,
-      "UPDATE",
-      policyMutated,
-      currentForRequest,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
-    if (mutated !== undefined && reinvocable.size > 0 && !isDeepStrictEqual(policyMutated, mutated)) {
-      mutated = await this.runMutatingAdmissionPolicies(request, resource, route, "UPDATE", mutated, currentForRequest,
-        user, dryRun, admissionWarnings, reinvocable, true);
-    }
-    if (mutated === undefined) throw new ApiError("InternalError", "admission removed the object being updated");
+    const mutated = await this.runMutatingAdmission(request, resource, route, "UPDATE", prepared, currentForRequest, user, dryRun,
+      admissionWarnings);
     prepared = this.finalizeAdmissionObject(mutated, resource, route, prepared, currentForRequest, statusOnly, "UPDATE", admissionWarnings);
     validateEventWrite(resource, prepared, currentForRequest);
     if (statusOnly && resource.group === "" && resource.kind === "ResourceQuota") {
@@ -4453,6 +4629,7 @@ export class KubeApiServer {
       prepareCertificateSigningRequestUpdate(prepared, currentForRequest, route.subresource);
       validateCertificateSigningRequest(prepared, currentForRequest, route.subresource);
     }
+    validateCustomResourceListTypes(resource, prepared, currentForRequest);
     validateCustomResourceCEL(resource, prepared, currentForRequest);
     const flowControlCauses = validateFlowControlObject(prepared);
     if (flowControlCauses.length > 0) throw invalid(prepared.kind, name, flowControlCauses);
@@ -4537,6 +4714,7 @@ export class KubeApiServer {
     }
     if (!statusOnly && !ephemeralContainersOnly && !resizeOnly) addDefaultTolerations(resource, prepared);
     validateImmutableResourceFields(resource, prepared, currentForRequest, current, name);
+    if (!statusOnly) await admitPersistentVolumeClaimResize(resource, prepared, currentForRequest, this.store, this.registry);
     if (resource.group === "" && resource.kind === "Pod" && !statusOnly && !ephemeralContainersOnly && !resizeOnly) {
       validatePodSpecUpdate(prepared, currentForRequest);
     }
@@ -4544,44 +4722,20 @@ export class KubeApiServer {
       validatePodCertificateStatus(prepared, currentForRequest);
     }
     if (resource.kind === "CustomResourceDefinition" && !statusOnly) {
-      this.registry.validateCustomResourceDefinition(prepared);
-      validateCustomResourceCELSchema(prepared);
+      this.validateCustomResourceDefinitionWrite(prepared, currentForRequest);
     }
     if (resource.kind === "CustomResourceDefinition" && statusOnly) validateCustomResourceStoredVersions(prepared);
     if (resource.group === "storagemigration.k8s.io" && resource.kind === "StorageVersionMigration") {
       validateStorageVersionMigration(prepared, currentForRequest, statusOnly);
     }
-    if (!statusOnly) await this.limitRangeAdmission.validateWrite(resource, prepared, current, "update");
+    if (!statusOnly) await this.limitRangeAdmission.validateWrite(resource, prepared, current, "update", route.subresource);
     if (!statusOnly) {
       const podSecurity = await this.podSecurityAdmission.admit(resource, prepared, currentForRequest, user.username, route.subresource,
         (key, value) => captureAuditAnnotation(request, key, value));
       admissionWarnings.push(...podSecurity.warnings);
     }
     await this.authorizer.authorizeObjectWrite(user, resource, prepared, route.namespace, currentForRequest, route.subresource);
-    await this.runValidatingAdmissionPolicies(
-      request,
-      resource,
-      route,
-      "UPDATE",
-      prepared,
-      currentForRequest,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
-    await this.runAdmissionWebhooks(
-      "validatingwebhookconfigurations",
-      resource,
-      route,
-      "UPDATE",
-      prepared,
-      currentForRequest,
-      user,
-      dryRun,
-      undefined,
-      admissionWarnings,
-    );
+    await this.runValidatingAdmission(request, resource, route, "UPDATE", prepared, currentForRequest, user, dryRun, undefined, admissionWarnings);
 
     return prepared;
   }
@@ -4606,14 +4760,15 @@ export class KubeApiServer {
   ): Promise<KubernetesObject> {
     const name = route.name;
     if (name === undefined) throw new ApiError("BadRequest", "object name is required");
-    const apply = (request.headers["content-type"] ?? "").split(";")[0]?.trim() === "application/apply-patch+yaml";
-    const fieldManager = apply ? undefined : updateFieldManager(request);
+    const apply = isApplyRequest(request);
+    const fieldManager = apply ? undefined : requestFieldManager(request);
     const current = currentSnapshot ?? await this.store.get(resource, route.namespace, name);
     if (current === undefined) throw notFound(resource.kind, name, route.namespace);
     const currentForRequest = await this.objectForRequest(current, resource, route.namespace);
     const { prepared: normalized, ephemeralContainersOnly, namespaceFinalizersToStore } = prepareUpdate({
       value, resource, route, current, currentForRequest, name, statusOnly, requireResourceVersion,
       fieldValidation, warnings, duplicateFields: submittedDuplicateFields, namespaceFinalizeOnly, resizeOnly, apply,
+      patch: request.method === "PATCH",
     });
     let prepared = normalized;
     if (resource.group === "certificates.k8s.io" && resource.kind === "CertificateSigningRequest") {
@@ -4624,6 +4779,7 @@ export class KubeApiServer {
       ephemeralContainersOnly, resizeOnly, namespaceFinalizeOnly, namespaceFinalizersToStore, name, admissionWarnings,
     });
     if (fieldManager !== undefined) trackUpdateManagedFields(currentForRequest, prepared, resource, fieldManager, route.subresource);
+    keepUnchangedFieldTimes(currentForRequest, prepared);
 
     const persistUpdate = async (): Promise<KubernetesObject> => {
       if (dryRun) {
@@ -4719,7 +4875,7 @@ export class KubeApiServer {
     const representation = responseRepresentations.get(response);
     const json = representation === undefined ? !prefersKubernetesProtobuf(response.req.headers.accept) : representation.format === "json";
     const listKind = resource.listKind ?? resource.kind + "List";
-    const protobufList = !json && supportsKubernetesProtobufList(
+    const protobufList = !json && representation?.format !== "yaml" && supportsKubernetesProtobufList(
       representation?.kind === "PartialObjectMetadataList" ? "meta.k8s.io/" + representation.version : resource.apiVersion,
       representation?.kind === "PartialObjectMetadataList" ? representation.kind : listKind,
     );
@@ -4741,6 +4897,7 @@ export class KubeApiServer {
           after: cursor === undefined ? undefined : { namespace: cursor.lastNamespace, name: cursor.lastName },
         }), signal);
         resourceVersion = snapshot.revision;
+        if (resourceVersion === undefined) throw new Error("storage did not return a list resourceVersion");
         const current = parseStorageRevision(resourceVersion);
         if (cursor === undefined && requested > current) throw tooLargeResourceVersion(requested, current);
         const header = { apiVersion: resource.apiVersion, kind: listKind,
@@ -4805,6 +4962,7 @@ export class KubeApiServer {
           ? this.backingStore.list(resource, route.namespace, undefined, storeOptions)
           : this.store.listAtRevision(resource, route.namespace, resourceVersion, storeOptions), signal);
         resourceVersion = snapshot.revision;
+        if (resourceVersion === undefined) throw new Error("storage did not return a list resourceVersion");
         const current = parseStorageRevision(resourceVersion);
         if (cursor === undefined && requested > current) {
           throw tooLargeResourceVersion(requested, current);
@@ -4825,6 +4983,7 @@ export class KubeApiServer {
             revision: resourceVersion, after, limit: batchLimit, podNodeName, signal,
           }), signal);
           resourceVersion ??= batch.revision;
+          if (resourceVersion === undefined) throw new Error("storage did not return a list resourceVersion");
           const current = parseStorageRevision(resourceVersion);
           if (cursor === undefined && requested > current) {
             throw tooLargeResourceVersion(requested, current);
@@ -5081,9 +5240,9 @@ export class KubeApiServer {
   private async deleteObject(
     request: IncomingMessage,
     response: ServerResponse,
-    url: URL,
     route: ParsedRoute,
     resource: ResourceDefinition,
+    options: Record<string, unknown>,
     dryRun: boolean,
     user: UserInfo,
     admissionWarnings: string[],
@@ -5092,18 +5251,15 @@ export class KubeApiServer {
     if (name === undefined) throw new ApiError("BadRequest", "object name is required for delete");
     const current = await this.store.get(resource, route.namespace, name);
     if (current === undefined) throw notFound(resource.kind, name, route.namespace);
-    const body = await parseBody(request);
-    const options = isRecord(body) && isRecord(body.deleteOptions) ? body.deleteOptions : body ?? deleteOptionsFromQuery(url);
-    const requestedPolicy = deletionPropagationPolicy(options);
     const result = await this.deleteAdmittedObject(
-      request, route, resource, current, options, requestedPolicy, dryRun, user, admissionWarnings,
+      request, route, resource, current, options, deletionPropagationPolicy(options), dryRun, user, admissionWarnings,
     );
     sendJson(
       response,
-      result.pending && isRecord(options) && options.orphanDependents === false ? 202 : 200,
-      result.pending
-        ? result.object
-        : successStatus(resource.kind + " " + name + " deleted"),
+      result.pending && options.orphanDependents === false ? 202 : 200,
+      result.pending || returnsDeletedObject(resource)
+        ? await this.objectForRequest(result.object, resource, route.namespace)
+        : deletedStatus(resource, result.object),
       warningHeaders([], admissionWarnings),
     );
   }
@@ -5118,9 +5274,10 @@ export class KubeApiServer {
     dryRun: boolean,
     user: UserInfo,
     admissionWarnings: string[],
-  ): Promise<{ pending: true; object: KubernetesObject } | { pending: false }> {
+  ): Promise<{ pending: boolean; object: KubernetesObject }> {
     const name = route.name;
     if (name === undefined) throw new ApiError("BadRequest", "object name is required for delete");
+    rejectProtectedNamespaceDeletion(resource, name);
     if (resource.group === "flowcontrol.apiserver.k8s.io" && isMandatoryFlowControlObject(resource.kind, name)) {
       throw new ApiError("Forbidden", `the mandatory ${resource.kind} ${name} cannot be deleted`, { name, kind: resource.kind });
     }
@@ -5155,56 +5312,19 @@ export class KubeApiServer {
     podName: string,
     dryRun: boolean,
   ): Promise<void> {
-    const tooManyRequests = (message: string, retryAfterSeconds: number): ApiError => new ApiError(
-      "TooManyRequests",
-      "Cannot evict pod as it would violate the pod's disruption budget.",
-      {
-        name: budgetName,
-        kind: "PodDisruptionBudget",
-        retryAfterSeconds,
-        causes: [{ reason: "DisruptionBudget", message }],
-      },
-    );
     for (let attempt = 0; attempt < 5; attempt++) {
       const current = await this.store.get(resource, namespace, budgetName);
       if (current === undefined) throw notFound("PodDisruptionBudget", budgetName, namespace);
       const status = isRecord(current.status) ? current.status : {};
       const generation = typeof current.metadata.generation === "number" ? current.metadata.generation : 1;
-      const observedGeneration = typeof status.observedGeneration === "number" ? status.observedGeneration : 0;
-      if (observedGeneration < generation) {
-        throw tooManyRequests("The disruption budget " + budgetName + " is still being processed by the server.", 10);
-      }
-      const allowed = typeof status.disruptionsAllowed === "number" ? status.disruptionsAllowed : 0;
-      if (allowed < 0) {
-        throw new ApiError("Forbidden", "the disruption budget has a negative disruptionsAllowed value", {
-          name: budgetName,
-          kind: "PodDisruptionBudget",
-          causes: [{ reason: "DisruptionBudget", message: "the disruption budget has a negative disruptionsAllowed value" }],
-        });
-      }
-      const disruptedPods = isRecord(status.disruptedPods) ? status.disruptedPods : {};
-      if (Object.keys(disruptedPods).length > 2_000) {
-        throw new ApiError("Forbidden", "the disruption budget has too many pending evictions", {
-          name: budgetName,
-          kind: "PodDisruptionBudget",
-          causes: [{ reason: "DisruptionBudget", message: "too many pending evictions have not been confirmed by the controller" }],
-        });
-      }
-      if (allowed === 0) {
-        const currentHealthy = typeof status.currentHealthy === "number" ? status.currentHealthy : 0;
-        const desiredHealthy = typeof status.desiredHealthy === "number" ? status.desiredHealthy : 0;
-        throw tooManyRequests(
-          "The disruption budget " + budgetName + " needs " + desiredHealthy + " healthy pods and has " + currentHealthy + " currently",
-          0,
-        );
-      }
+      checkBudgetAllowsEviction(budgetName, generation, status);
       if (dryRun) return;
-      const remaining = allowed - 1;
+      const remaining = (status.disruptionsAllowed as number) - 1;
       const updated = structuredClone(current);
       updated.status = disruptionCondition({
         ...status,
         disruptionsAllowed: remaining,
-        disruptedPods: { ...disruptedPods, [podName]: new Date().toISOString() },
+        disruptedPods: { ...(isRecord(status.disruptedPods) ? status.disruptedPods : {}), [podName]: new Date().toISOString() },
       }, remaining, generation);
       try {
         await this.store.update(resource, updated, current.metadata.resourceVersion);
@@ -5213,7 +5333,7 @@ export class KubeApiServer {
         if (!(error instanceof ApiError) || error.reason !== "Conflict") throw error;
       }
     }
-    throw tooManyRequests("The disruption budget " + budgetName + " is still being processed by the server.", 1);
+    throw budgetBeingProcessed(budgetName);
   }
 
   private async deleteCollection(
@@ -5222,12 +5342,11 @@ export class KubeApiServer {
     url: URL,
     route: ParsedRoute,
     resource: ResourceDefinition,
+    options: Record<string, unknown>,
     dryRun: boolean,
     user: UserInfo,
     admissionWarnings: string[],
   ): Promise<void> {
-    const body = await parseBody(request);
-    const options = isRecord(body) && isRecord(body.deleteOptions) ? body.deleteOptions : body ?? deleteOptionsFromQuery(url);
     const requestedPolicy = deletionPropagationPolicy(options);
     const labels = parseLabelSelector(url.searchParams.get("labelSelector"));
     const fields = parseFieldSelector(url.searchParams.get("fieldSelector"), resource);
@@ -5390,6 +5509,7 @@ export class KubeApiServer {
     const index = conditions.findIndex((item) => item.type === "DisruptionTarget");
     if (index < 0) conditions.push(condition);
     else conditions[index] = condition;
+    await this.admitControllerDelete(pods, current);
     const updated = await this.store.update(pods, { ...current, status: { ...status, conditions } }, current.metadata.resourceVersion);
     await this.requestStoredDeletion(pods, namespace, name, updated, undefined, undefined, false);
     return true;
@@ -5408,6 +5528,7 @@ export class KubeApiServer {
     const index = conditions.findIndex((item) => item.type === "DisruptionTarget");
     if (index < 0) conditions.push(condition);
     else conditions[index] = condition;
+    await this.admitControllerDelete(resource, current);
     const updated = await this.store.update(resource, {
       ...structuredClone(current), status: { ...status, conditions },
     }, current.metadata.resourceVersion);
@@ -5517,6 +5638,7 @@ export class KubeApiServer {
     const current = await this.store.get(resource, namespace, name);
     if (current === undefined || current.metadata.uid !== candidate.metadata.uid ||
       current.metadata.resourceVersion !== candidate.metadata.resourceVersion) return;
+    await this.admitControllerDelete(resource, current);
     await this.requestStoredDeletion(resource, namespace, name, current, {
       gracePeriodSeconds: 0,
       preconditions: { uid: candidate.metadata.uid, resourceVersion: candidate.metadata.resourceVersion },
@@ -5543,11 +5665,12 @@ export class KubeApiServer {
       }
       return;
     }
-    if (resource.kind === "Pod") {
+    await this.admitControllerDelete(resource, current);
+    if (resource.kind === "Pod" || resource.kind === "CustomResourceDefinition") {
       await this.requestStoredDeletion(resource, namespace, name, current, {}, requestedPolicy, false);
       return;
     }
-    const nextFinalizers = deletionFinalizers(current, requestedPolicy);
+    const nextFinalizers = deletionFinalizers(current, requestedPolicy, false);
     const deleting = structuredClone(current);
     if (nextFinalizers.length === 0) delete deleting.metadata.finalizers;
     else deleting.metadata.finalizers = nextFinalizers;
@@ -5576,6 +5699,7 @@ export class KubeApiServer {
   private clearPodDeletionTimers(): void {
     for (const timer of this.podDeletionTimers.values()) clearTimeout(timer);
     this.podDeletionTimers.clear();
+    for (const planned of this.terminatingDefinitions.values()) clearTimeout(planned?.timer);
   }
 
   private podDeletionTimerKey(pod: KubernetesObject): string | undefined {
@@ -5658,32 +5782,28 @@ export class KubeApiServer {
     options: unknown,
     requestedPolicy: DeletionPropagationPolicy | undefined,
     dryRun: boolean,
-  ): Promise<{ pending: true; object: KubernetesObject } | { pending: false }> {
+  ): Promise<{ pending: boolean; object: KubernetesObject }> {
     validateDeletePreconditions(options, current);
     const deleting = structuredClone(current);
-    if (current.metadata.deletionTimestamp === undefined) {
-      const nextFinalizers = deletionFinalizers(current, requestedPolicy);
+    const gracefulDeletionPending = current.metadata.deletionTimestamp !== undefined && (current.metadata.deletionGracePeriodSeconds ?? 0) > 0;
+    if (!gracefulDeletionPending) {
+      const nextFinalizers = deletionFinalizers(current, requestedPolicy, orphansDependentsByDefault(resource));
       if (nextFinalizers.length === 0) delete deleting.metadata.finalizers;
       else deleting.metadata.finalizers = nextFinalizers;
-      deleting.metadata.deletionTimestamp = new Date().toISOString();
     }
+    deleting.metadata.deletionTimestamp ??= new Date().toISOString();
     if (resource.kind === "Namespace") {
       const status = isRecord(deleting.status) ? deleting.status : {};
       deleting.status = { ...status, phase: "Terminating" };
     }
-    if (isRecord(options) && options.gracePeriodSeconds !== undefined && options.gracePeriodSeconds !== null &&
-        typeof options.gracePeriodSeconds !== "number") {
-      throw new ApiError("BadRequest", "gracePeriodSeconds must be a non-negative integer");
+    const isDefinition = resource.kind === "CustomResourceDefinition" && resource.group === "apiextensions.k8s.io";
+    if (isDefinition && current.metadata.deletionTimestamp === undefined) {
+      deleting.metadata.finalizers = structuredClone(current.metadata.finalizers);
+      markDefinitionTerminating(deleting);
     }
-    const requestedGracePeriod = isRecord(options) && typeof options.gracePeriodSeconds === "number"
-      ? options.gracePeriodSeconds
-      : undefined;
-    if (requestedGracePeriod !== undefined &&
-        (!Number.isSafeInteger(requestedGracePeriod) || requestedGracePeriod < 0 ||
-          requestedGracePeriod > (8_640_000_000_000_000 - Date.now()) / 1_000)) {
-      throw new ApiError("BadRequest", "gracePeriodSeconds must be a non-negative integer");
-    }
-    let gracePeriod = requestedGracePeriod;
+    const requestedGracePeriod = deletionGracePeriod(options);
+    // Only Pods stop gracefully. Namespaces and definitions never record a grace period, and other objects record zero while finalizers run.
+    let gracePeriod = resource.kind === "Namespace" || isDefinition ? undefined : 0;
     if (resource.kind === "Pod") {
       const podSpec = isRecord(current.spec) ? current.spec : {};
       if (current.metadata.deletionTimestamp !== undefined) {
@@ -5728,16 +5848,20 @@ export class KubeApiServer {
       if (!dryRun && resource.kind === "Pod" && gracePeriod !== undefined && gracePeriod > 0) {
         this.schedulePodDeletion(result);
       }
+      if (!dryRun && isDefinition) {
+        this.serveCustomResourceDefinition(result);
+        await this.finalizeCustomResourceDefinition(name);
+      }
       return { pending: true, object: result };
     }
     if (resource.kind === "Pod" && gracePeriod !== undefined && gracePeriod > 0) {
-      if (dryRun) return { pending: false };
+      if (dryRun) return { pending: false, object: deleting };
       const result = await this.store.update(resource, deleting, current.metadata.resourceVersion);
       this.schedulePodDeletion(result);
       return { pending: true, object: result };
     }
     if (!dryRun) await this.deleteStoredObject(resource, namespace, name, current);
-    return { pending: false };
+    return { pending: false, object: resource.kind === "Pod" ? deleting : current };
   }
 
   async finalizeNamespaceFromController(candidate: KubernetesObject): Promise<void> {
@@ -5771,9 +5895,17 @@ export class KubeApiServer {
     current: KubernetesObject,
   ): Promise<KubernetesObject> {
     if (resource.kind === "CustomResourceDefinition") {
-      await this.deleteCustomResourcesForDefinition(name);
       const deleted = await this.store.delete(resource, namespace, name, current.metadata.resourceVersion);
-      this.registry.removeCustomResourceDefinition(name);
+      this.unregisterCustomResourceDefinition(name);
+      this.forgetTerminatingDefinition(name);
+      void this.serializeDefinitionWork(() => this.reconsiderDefinitionNames(resource, deleted)).catch((error: unknown) => {
+        if (!this.shuttingDown) console.error("CustomResourceDefinition names could not be reassigned", name, error);
+      });
+      return deleted;
+    }
+    if (resource.customResourceDefinition !== undefined && this.terminatingDefinitions.has(resource.customResourceDefinition)) {
+      const deleted = await this.store.delete(resource, namespace, name, current.metadata.resourceVersion);
+      this.scheduleDefinitionFinalization(resource.customResourceDefinition, 0);
       return deleted;
     }
     if (resource.kind === "Service") return this.serviceAllocator.delete(current);

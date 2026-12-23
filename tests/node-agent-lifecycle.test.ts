@@ -445,7 +445,7 @@ test("node summaries retain available filesystem data when runtime statistics ar
     assert.ok(node.runtime && (node.runtime as Record<string, unknown>).imageFs);
     assert.equal((node.runtime as Record<string, unknown>).containerFs, undefined);
     assert.deepEqual((node.systemContainers as Array<{ name: string }>).map((entry) => entry.name), ["root", "pods"]);
-    assert.deepEqual(await agent.processCountsByPodUid([{ metadata: { uid: "pod-uid" } }], new AbortController().signal),
+    assert.deepEqual(await agent.processCountsByPodUid([{ apiVersion: "v1", kind: "Pod", metadata: { uid: "pod-uid" } }], new AbortController().signal),
       new Map([["pod-uid", 0]]));
   } finally {
     Object.assign(fsPromises, { readdir: originalReaddir, statfs: originalStatfs });

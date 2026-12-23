@@ -10,6 +10,9 @@ import * as protoLoader from "@grpc/proto-loader";
 import { EncryptionConfigurationTransformer } from "../src/storage/encryption-configuration.js";
 import { KmsV2StorageTransformer } from "../src/storage/kms-v2-transformer.js";
 
+type UnaryCall = grpc.ServerUnaryCall<Record<string, unknown>, unknown>;
+type UnaryCallback = grpc.sendUnaryData<unknown>;
+
 test("KMS v2 round trips, caches seeds and migrates after key rotation", async () => {
   const directory = await mkdtemp(join(tmpdir(), "kms-v2-"));
   const endpoint = "unix://" + join(directory, "plugin.sock");
@@ -21,15 +24,15 @@ test("KMS v2 round trips, caches seeds and migrates after key rotation", async (
   const sources = new Map<string, Buffer>();
   let keyId = "key-1", encryptions = 0, decryptions = 0, failStatus = false;
   const handlers: grpc.UntypedServiceImplementation = {
-    status: (_call, callback) => failStatus ? callback(new Error("status unavailable"))
+    status: (_call: UnaryCall, callback: UnaryCallback) => failStatus ? callback(new Error("status unavailable"))
       : callback(null, { version: "v2", healthz: "ok", key_id: keyId }),
-    encrypt: (call, callback) => {
+    encrypt: (call: UnaryCall, callback: UnaryCallback) => {
       const ciphertext = Buffer.from(randomUUID());
       sources.set(ciphertext.toString(), Buffer.from(call.request.plaintext as Buffer));
       encryptions++;
       callback(null, { ciphertext, key_id: keyId, annotations: { "plugin.example.com": Buffer.from("version") } });
     },
-    decrypt: (call, callback) => {
+    decrypt: (call: UnaryCall, callback: UnaryCallback) => {
       const request = call.request as { ciphertext: Buffer; annotations: Record<string, Buffer> };
       const plaintext = sources.get(request.ciphertext.toString()) ?? Buffer.alloc(32);
       if (sources.has(request.ciphertext.toString())) {
@@ -140,6 +143,13 @@ test("KMS v2 round trips, caches seeds and migrates after key rotation", async (
     failStatus = true;
     await pollStatus();
     assert.equal(original.isReady, false);
+    // Known keys keep stored values readable and writable during an outage. New keys need the plugin.
+    assert.deepEqual(await original.decode(first, context), plain);
+    assert.deepEqual(await original.decode(await original.encode(plain, context), context), plain);
+    const restarted = new KmsV2StorageTransformer({ name: "plugin", endpoint });
+    transformers.push(restarted);
+    await assert.rejects(restarted.decode(first, context), /unhealthy/);
+    await assert.rejects(restarted.encode(plain, context), /unhealthy/);
     failStatus = false;
 
     keyId = "key-2";
@@ -201,12 +211,12 @@ test("KMS v2 validates plugin status and encrypt responses", async () => {
   let decryptPlaintext: unknown = Buffer.alloc(32);
   let rotateStatusKey = false;
   server.addService(service, {
-    status: (_call, callback) => callback(null, { version, healthz, key_id: statusKeyId }),
-    encrypt: (_call, callback) => {
+    status: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { version, healthz, key_id: statusKeyId }),
+    encrypt: (_call: UnaryCall, callback: UnaryCallback) => {
       if (rotateStatusKey) statusKeyId = encryptKeyId;
       callback(null, { ciphertext, key_id: encryptKeyId });
     },
-    decrypt: (_call, callback) => callback(null, { plaintext: decryptPlaintext }),
+    decrypt: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { plaintext: decryptPlaintext }),
   });
 
   const createTransformer = (): KmsV2StorageTransformer => {

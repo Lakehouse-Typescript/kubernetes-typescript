@@ -57,7 +57,7 @@ test("Pod environments resolve sources, field references, resources and service 
   try {
     const prepared = await manager.prepare(pod);
     const settings = await manager.containerSettings(container, prepared);
-    const env = new Map(settings.envs.map(({ key, value }) => [key, value.toString()]));
+    const env = new Map(settings.envs.map(({ key, value }) => [key, value!.toString()]));
     assert.equal(env.get("COPY"), "config/secret/$(A)/$(UNKNOWN)");
     assert.equal(env.get("A"), "override");
     assert.equal(env.get("NAME"), "web");

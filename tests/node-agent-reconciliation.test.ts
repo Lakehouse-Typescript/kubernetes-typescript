@@ -64,7 +64,7 @@ test("assigned Pod resync preserves static and pending cleanup identities", asyn
   const queued: string[] = [], retained: string[][] = [], retired: string[] = [];
   const versions = new Map([["old", "1"], ["deleted", "2"], ["running", "3"]]);
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
-    nodeName: "node", podVersions: versions, pendingDeletedPods: new Map([["deleted", 30]]),
+    nodeName: "node", podVersions: versions, pendingDeletedPods: new Map([["deleted", 30]]), podWork: new Set(),
     staticPods: { getPods: () => [pod("static")] },
     api: { async list() { return { metadata: { resourceVersion: "12" }, items: [pending, mirror, running] }; } },
     podRuntime: {
@@ -88,7 +88,7 @@ test("assigned Pod resync keeps pending cleanup after recoverable runtime failur
   context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
   const pending = new Map([["deleted", 30]]);
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
-    nodeName: "node", podVersions: new Map(), pendingDeletedPods: pending, staticPods: { getPods: () => [] },
+    nodeName: "node", podVersions: new Map(), pendingDeletedPods: pending, podWork: new Set(), staticPods: { getPods: () => [] },
     api: { async list() { return { metadata: { resourceVersion: "13" }, items: [] }; } },
     podRuntime: {
       async refreshResourceHealth() {}, async retirePod() { throw new Error("runtime cleanup unavailable"); },
@@ -177,7 +177,7 @@ test("node shutdown contains Pod failures and continues after the grace period",
   assert.ok(errors.some((values) => String(values[0]).includes("continued after the grace period")));
 });
 
-test("periodic node work retries transient errors and propagates permanent errors", async (context) => {
+test("periodic node work retries after every kind of error", async (context) => {
   context.mock.method(console, "error", () => {});
   const agent = Object.create(NodeAgent.prototype) as { runPeriodic(signal: AbortSignal, ms: number, label: string, action: () => Promise<void>): Promise<void> };
   const stop = new AbortController();
@@ -185,12 +185,11 @@ test("periodic node work retries transient errors and propagates permanent error
   await agent.runPeriodic(stop.signal, 1, "sample", async () => {
     attempts++;
     if (attempts === 1) throw new KubernetesApiError(503, "Unavailable", "retry");
+    if (attempts === 2) throw new KubernetesApiError(403, "Forbidden", "retry");
+    if (attempts === 3) throw new Error("14 UNAVAILABLE: No connection established");
     stop.abort();
   });
-  assert.equal(attempts, 2);
-  await assert.rejects(agent.runPeriodic(new AbortController().signal, 1, "sample", async () => {
-    throw new Error("invalid configuration");
-  }), /invalid configuration/);
+  assert.equal(attempts, 4);
 });
 
 test("container log rotation contains a recoverable runtime failure", async (context) => {

@@ -27,7 +27,7 @@ function pod(namespace: string | undefined, spec: unknown, name = "work"): Kuber
     apiVersion: "v1",
     kind: "Pod",
     metadata: { name, ...(namespace === undefined ? {} : { namespace }) },
-    spec,
+    spec: spec as Record<string, unknown> | undefined,
   };
 }
 
@@ -38,7 +38,7 @@ test("LimitRange admission skips irrelevant writes and preserves existing defaul
     await f.admission.mutateForCreate(f.pods, noNamespace);
     await f.admission.mutateForCreate(f.pods, pod("", { containers: [] }));
     const malformedNamespace = pod("default", {});
-    malformedNamespace.metadata.namespace = 42;
+    malformedNamespace.metadata.namespace = 42 as unknown as string;
     await f.admission.mutateForCreate(f.pods, malformedNamespace);
     await f.admission.mutateForCreate(f.pods, pod("default", undefined));
     await f.admission.mutateForCreate(f.pods, pod("default", { containers: {}, initContainers: null }));
@@ -109,7 +109,7 @@ test("LimitRange admission skips irrelevant writes and preserves existing defaul
     assert.equal(empty.metadata.annotations?.["kubernetes.io/limit-ranger"], undefined);
 
     await f.store.create(f.ranges, {
-      apiVersion: "v1", kind: "LimitRange", metadata: { name: "malformed", namespace: "malformed" }, spec: null,
+      apiVersion: "v1", kind: "LimitRange", metadata: { name: "malformed", namespace: "malformed" }, spec: null as unknown as Record<string, unknown>,
     });
     await f.store.create(f.ranges, {
       apiVersion: "v1", kind: "LimitRange", metadata: { name: "malformed-items", namespace: "malformed" },
@@ -154,7 +154,7 @@ test("LimitRange checks missing, malformed, boundary, and ratio resource values"
       spec: { limits: [{ type: "Pod", min: { cpu: "1" }, max: { cpu: "2" }, maxLimitRequestRatio: { cpu: "1" } }] },
     });
     const podLevel = pod("pod-space", {
-      resources: { requests: { cpu: "1", memory: "512Mi", "ephemeral-storage": "1Gi" }, limits: { cpu: "2" } },
+      resources: { requests: { cpu: "1", memory: "512Mi", "ephemeral-storage": "1Gi" }, limits: { cpu: "3" } },
       overhead: { cpu: "1", memory: "128Mi", "ephemeral-storage": "1Gi" },
     });
     await assert.rejects(f.admission.validateWrite(f.pods, podLevel, undefined, "create"), (error: unknown) => {

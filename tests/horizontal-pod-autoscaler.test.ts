@@ -54,3 +54,28 @@ test("Value metrics scale from the number of ready Pods", async () => {
   assert.equal(object.desiredReplicas, 20);
   assert.equal(external.desiredReplicas, 20);
 });
+
+test("Value metrics count only running Pods with a Ready condition", async () => {
+  const controller = new HorizontalPodAutoscalerController(new MemoryObjectStore(), new ResourceRegistry(), {
+    tolerance: 0,
+    onMetricApiRequest: async () => ({ value: "20" }),
+  });
+  const calculations = controller as unknown as MetricCalculationAccess;
+  const pods: KubernetesObject[] = [
+    { apiVersion: "v1", kind: "Pod", metadata: { name: "ready" },
+      status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } },
+    { apiVersion: "v1", kind: "Pod", metadata: { name: "not-ready" },
+      status: { phase: "Running", conditions: [{ type: "Ready", status: "False" }] } },
+    { apiVersion: "v1", kind: "Pod", metadata: { name: "pending" }, status: { phase: "Pending" } },
+  ];
+  const tolerances = { up: { numerator: 0n, denominator: 1n }, down: { numerator: 0n, denominator: 1n } };
+  const result = await calculations.calculateObjectMetric({
+    object: {
+      metric: { name: "requests" },
+      describedObject: { apiVersion: "v1", kind: "Namespace", name: "default" },
+      target: { type: "Value", value: "10" },
+    },
+  }, pods, 4, 4, "default", tolerances);
+
+  assert.equal(result.desiredReplicas, 2);
+});

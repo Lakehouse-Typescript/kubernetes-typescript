@@ -51,6 +51,9 @@ test("CSI controller modify secrets require a complete reference and resolve sto
   const { registry, manager, store } = fixture();
   const secrets = registry.getByPlural("secrets")!;
   try {
+    assert.deepEqual(await manager.controllerModifySecrets({
+      apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "volume" },
+    }), {});
     await assert.rejects(manager.controllerModifySecrets({
       apiVersion: "v1", kind: "PersistentVolume", metadata: {
         name: "volume", annotations: { "volume.kubernetes.io/controller-modify-secret-name": "modify" },
@@ -64,6 +67,7 @@ test("CSI controller modify secrets require a complete reference and resolve sto
         name: "volume", annotations: {
           "volume.kubernetes.io/controller-modify-secret-name": "modify",
           "volume.kubernetes.io/controller-modify-secret-namespace": "team",
+          ignored: 7 as unknown as string,
         },
       },
     }), { token: "credential" });
@@ -88,7 +92,7 @@ test("CSI controller publish secrets decode stored data and handle missing refer
 
     const malformedStore = {
       async get() {
-        return { data: { token: Buffer.from("credential").toString("base64"), ignored: 7 } } as KubernetesObject;
+        return { data: { token: Buffer.from("credential").toString("base64"), ignored: 7 } } as unknown as KubernetesObject;
       },
     } as unknown as ObjectStore;
     const malformedManager = new CsiControllerManager(malformedStore, registry) as unknown as typeof manager;

@@ -36,7 +36,7 @@ test("memory storage validates history limits and keeps current reads with zero 
     const created = await store.create(configMaps, configMap("retained-currently"));
     assert.deepEqual((await store.listAtRevision(configMaps, "default", created.metadata.resourceVersion!)).items, [created]);
     await assert.rejects(store.listAtRevision(configMaps, "default", "0"), apiError("Gone"));
-    await assert.rejects(store.watch({ resource: configMaps, resourceVersion: "0" }), apiError("Gone"));
+    await assert.rejects(store.watch({ resource: configMaps, includeInitialState: false, resourceVersion: "0" }), apiError("Gone"));
   } finally {
     await store.close();
   }
@@ -203,8 +203,8 @@ test("memory transactions validate the whole batch before committing and reuse o
 
 test("memory transactions publish one completion bookmark per changed resource", async () => {
   const store = new MemoryObjectStore();
-  const configWatch = await store.watch({ resource: configMaps, allowBookmarks: true, bookmarkCompleteRevisions: true });
-  const secretWatch = await store.watch({ resource: secrets, allowBookmarks: true, bookmarkCompleteRevisions: true });
+  const configWatch = await store.watch({ resource: configMaps, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true });
+  const secretWatch = await store.watch({ resource: secrets, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true });
   try {
     const configEvents = configWatch.events[Symbol.asyncIterator]();
     const secretEvents = secretWatch.events[Symbol.asyncIterator]();
@@ -231,21 +231,21 @@ test("memory watches replay only matching changes and reject invalid, future, an
   await store.create(configMaps, configMap("other-scope", "other"));
   await store.create(secrets, { apiVersion: "v1", kind: "Secret", metadata: { name: "other-resource", namespace: "default" } });
   await store.create(configMaps, configMap("matching", "default"));
-  const replay = await store.watch({ resource: configMaps, namespace: "default", resourceVersion: "0" });
+  const replay = await store.watch({ resource: configMaps, includeInitialState: false, namespace: "default", resourceVersion: "0" });
   const iterator = replay.events[Symbol.asyncIterator]();
   assert.equal((await iterator.next()).value?.object.metadata.name, "matching");
   replay.close();
   replay.close();
   assert.equal((await iterator.next()).done, true);
 
-  await assert.rejects(store.watch({ resource: configMaps, resourceVersion: "not-a-revision" }), apiError("BadRequest"));
-  await assert.rejects(store.watch({ resource: configMaps, resourceVersion: "99" }), apiError("Timeout"));
+  await assert.rejects(store.watch({ resource: configMaps, includeInitialState: false, resourceVersion: "not-a-revision" }), apiError("BadRequest"));
+  await assert.rejects(store.watch({ resource: configMaps, includeInitialState: false, resourceVersion: "99" }), apiError("Timeout"));
 
   const compacted = new MemoryObjectStore(1);
   await compacted.create(configMaps, configMap("first"));
   await compacted.create(configMaps, configMap("second"));
   await assert.rejects(compacted.listAtRevision(configMaps, "default", "0"), apiError("Gone"));
-  await assert.rejects(compacted.watch({ resource: configMaps, resourceVersion: "0" }), apiError("Gone"));
+  await assert.rejects(compacted.watch({ resource: configMaps, includeInitialState: false, resourceVersion: "0" }), apiError("Gone"));
   await compacted.close();
   await store.close();
 });
@@ -274,7 +274,7 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
 
   try {
     const store = new MemoryObjectStore(10_000, 1);
-    const watch = await store.watch({ resource: configMaps, allowBookmarks: true });
+    const watch = await store.watch({ resource: configMaps, includeInitialState: false, allowBookmarks: true });
     bookmark?.();
     await store.create(configMaps, configMap("bookmark-source"));
     const iterator = watch.events[Symbol.asyncIterator]();
@@ -284,8 +284,8 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
     const event = await pending;
     assert.equal(event.value?.type, "BOOKMARK");
     assert.equal(event.value?.revision, "1");
-    const secondWatch = await store.watch({ resource: configMaps, allowBookmarks: true });
-    const plainWatch = await store.watch({ resource: configMaps });
+    const secondWatch = await store.watch({ resource: configMaps, includeInitialState: false, allowBookmarks: true });
+    const plainWatch = await store.watch({ resource: configMaps, includeInitialState: false });
     watch.close();
     watch.close();
     plainWatch.close();
@@ -350,12 +350,12 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
 
 test("memory watches close pending readers and report when a consumer falls behind", async () => {
   const store = new MemoryObjectStore(5_000);
-  const waiting = await store.watch({ resource: configMaps });
+  const waiting = await store.watch({ resource: configMaps, includeInitialState: false });
   const pending = waiting.events[Symbol.asyncIterator]().next();
   waiting.close();
   assert.deepEqual(await pending, { value: undefined, done: true });
 
-  const slow = await store.watch({ resource: configMaps });
+  const slow = await store.watch({ resource: configMaps, includeInitialState: false });
   for (let index = 0; index < 4_098; index += 1) {
     await store.create(configMaps, configMap(`buffer-${String(index).padStart(4, "0")}`));
   }
@@ -368,7 +368,7 @@ test("memory watches close pending readers and report when a consumer falls behi
 
 test("memory watches publish only to matching resource and namespace scopes", async () => {
   const store = new MemoryObjectStore();
-  const scoped = await store.watch({ resource: configMaps, namespace: "default" });
+  const scoped = await store.watch({ resource: configMaps, includeInitialState: false, namespace: "default" });
   const scopedIterator = scoped.events[Symbol.asyncIterator]();
   await store.create(configMaps, configMap("other-namespace", "other"));
   await store.create(secrets, { apiVersion: "v1", kind: "Secret", metadata: { name: "other-resource", namespace: "default" } });
@@ -377,7 +377,7 @@ test("memory watches publish only to matching resource and namespace scopes", as
   scoped.close();
 
   const nodes = registry.getByPlural("nodes")!;
-  const cluster = await store.watch({ resource: nodes });
+  const cluster = await store.watch({ resource: nodes, includeInitialState: false });
   const clusterIterator = cluster.events[Symbol.asyncIterator]();
   await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "worker" } });
   assert.equal((await clusterIterator.next()).value?.object.metadata.name, "worker");
@@ -397,7 +397,7 @@ test("memory size estimates stop after the configured sample limit", async () =>
 
 test("memory watch event mutations cannot change stored or historical objects", async () => {
   const store = new MemoryObjectStore();
-  const watch = await store.watch({ resource: configMaps, namespace: "default" });
+  const watch = await store.watch({ resource: configMaps, includeInitialState: false, namespace: "default" });
   const iterator = watch.events[Symbol.asyncIterator]();
   try {
     const created = await store.create(configMaps, configMap("immutable-watch", "default", "before"));

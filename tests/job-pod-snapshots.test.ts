@@ -44,7 +44,8 @@ function fixture() {
 test("Jobs share a Pod snapshot and only one Job adopts an overlapping orphan", async () => {
   const f = fixture();
   try {
-    for (const name of ["a", "b", "c", "d"]) await f.addJob(name, "shared");
+    // Only the adopting Job wants a Pod: upstream deletes active Pods beyond parallelism.
+    for (const name of ["a", "b", "c", "d"]) await f.addJob(name, "shared", name === "a" ? 1 : 0);
     await f.addPod("orphan", "shared");
     await f.reconcile();
     assert.deepEqual(f.errors, []);
@@ -95,7 +96,7 @@ test("Jobs recheck an orphan's labels before adopting it", async () => {
 test("Jobs apply full expression selectors to orphan candidates", async () => {
   const f = fixture();
   try {
-    for (const name of ["a", "b", "c", "d"]) await f.addJob(name, name);
+    for (const name of ["a", "b", "c", "d"]) await f.addJob(name, name, name === "a" ? 1 : 0);
     const job = (await f.store.get(f.jobs, "ns", "a"))!;
     await f.store.update(f.jobs, { ...job, spec: { ...job.spec, selector: { matchLabels: { app: "a" },
       matchExpressions: [{ key: "tier", operator: "In", values: ["front"] }] } } }, job.metadata.resourceVersion);

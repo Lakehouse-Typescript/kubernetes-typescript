@@ -1,13 +1,13 @@
 import { isRecord, type KubernetesObject, type StatusCause } from "./types.js";
 import { validQualifiedName } from "./validation-names.js";
 
-const annotationLimit = 256 * 1024;
+export const annotationLimit = 256 * 1024;
 
 function add(causes: StatusCause[], field: string, message: string, reason = "FieldValueInvalid"): void {
   causes.push({ reason, field, message });
 }
 
-function labelValue(value: unknown): boolean {
+export function labelValue(value: unknown): boolean {
   return typeof value === "string" && (value === "" ||
     value.length <= 63 && /^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(value));
 }
@@ -104,6 +104,22 @@ function validateManagedFields(value: unknown, causes: StatusCause[]): void {
   }
 }
 
+export function validateLabels(labels: unknown, field: string, causes: StatusCause[]): void {
+  for (const [key, value] of Object.entries(isRecord(labels) ? labels : {})) {
+    if (!validQualifiedName(key)) add(causes, field, "invalid label key " + JSON.stringify(key));
+    if (!labelValue(value)) add(causes, field, "invalid label value for " + JSON.stringify(key));
+  }
+}
+
+export function validateAnnotations(annotations: unknown, field: string, causes: StatusCause[]): void {
+  let bytes = 0;
+  for (const [key, value] of Object.entries(isRecord(annotations) ? annotations : {})) {
+    if (!validQualifiedName(key.toLowerCase())) add(causes, field, "invalid annotation key " + JSON.stringify(key));
+    bytes += Buffer.byteLength(key) + Buffer.byteLength(String(value));
+  }
+  if (bytes > annotationLimit) add(causes, field, "must be at most 262144 bytes", "FieldValueTooLong");
+}
+
 export function metadataCauses(object: KubernetesObject, namespaced: boolean, previous?: KubernetesObject): StatusCause[] {
   const causes: StatusCause[] = [], metadata = object.metadata;
   const namespace = metadata.namespace ?? "";
@@ -111,16 +127,8 @@ export function metadataCauses(object: KubernetesObject, namespaced: boolean, pr
   else if (namespaced && (namespace.length > 63 || !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(namespace))) {
     add(causes, "metadata.namespace", "must be a valid DNS label");
   } else if (!namespaced && namespace !== "") add(causes, "metadata.namespace", "may not be set for cluster-scoped resources", "FieldValueForbidden");
-  for (const [key, value] of Object.entries(metadata.labels ?? {})) {
-    if (!validQualifiedName(key)) add(causes, "metadata.labels", "invalid label key " + JSON.stringify(key));
-    if (!labelValue(value)) add(causes, "metadata.labels", "invalid label value for " + JSON.stringify(key));
-  }
-  let annotationBytes = 0;
-  for (const [key, value] of Object.entries(metadata.annotations ?? {})) {
-    if (!validQualifiedName(key.toLowerCase())) add(causes, "metadata.annotations", "invalid annotation key " + JSON.stringify(key));
-    annotationBytes += Buffer.byteLength(key) + Buffer.byteLength(value);
-  }
-  if (annotationBytes > annotationLimit) add(causes, "metadata.annotations", "must be at most 262144 bytes", "FieldValueTooLong");
+  validateLabels(metadata.labels, "metadata.labels", causes);
+  validateAnnotations(metadata.annotations, "metadata.annotations", causes);
   validateOwners(metadata.ownerReferences, causes);
   validateManagedFields(metadata.managedFields, causes);
   if (metadata.generation !== undefined && (!Number.isInteger(metadata.generation) || metadata.generation < 0)) {

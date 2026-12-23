@@ -167,14 +167,14 @@ test("CSR approval and signing use separate signer permissions and preserve prot
     assert.equal((await patch("", "request-token", { spec: { signerName: "other.example/client" }, status: { conditions: [approved] } })).status, 200);
     assert.equal((await patch("/approval", "limited-token", { status: { conditions: [approved] } })).status, 403);
     assert.equal((await patch("/approval", "sign-token", { status: { conditions: [approved] } })).status, 403);
-    const approval = await patch("/approval", "approve-token", { metadata: { annotations: { reviewed: "yes" }, uid: "forged" }, spec: { signerName: "other.example/client" },
+    assert.equal((await patch("/approval", "approve-token", { metadata: { uid: "forged" }, status: { conditions: [approved] } })).status, 422);
+    const approval = await patch("/approval", "approve-token", { metadata: { annotations: { reviewed: "yes" } }, spec: { signerName: "other.example/client" },
       status: { certificate: "Zm9yZ2Vk", conditions: [approved] } });
     assert.equal(approval.status, 200, JSON.stringify(approval.data));
     assert.ok(isRecord(approval.data) && isRecord(approval.data.spec) && isRecord(approval.data.status));
     assert.equal(approval.data.spec.signerName, "example.com/client");
     assert.ok(isRecord(approval.data.metadata) && isRecord(approval.data.metadata.annotations));
     assert.equal(approval.data.metadata.annotations.reviewed, "yes");
-    assert.notEqual(approval.data.metadata.uid, "forged");
     assert.equal(approval.data.status.certificate, undefined);
     const storedConditions = approval.data.status.conditions;
     assert.ok(Array.isArray(storedConditions) && isRecord(storedConditions[0]));

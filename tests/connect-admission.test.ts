@@ -65,9 +65,9 @@ test("connection helpers validate supported kinds, selectors, schemas, and URL v
   const execSchema = connectSchema(pods, "PodExecOptions");
   const portForwardSchema = connectSchema(pods, "PodPortForwardOptions");
   const proxySchema = connectSchema(pods, "PodProxyOptions");
-  assert.ok((execSchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.command);
-  assert.ok((portForwardSchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.ports);
-  assert.ok((proxySchema.openApiSchema as Record<string, { properties?: Record<string, unknown> }>).properties?.path);
+  assert.ok((execSchema.openApiSchema as { properties?: Record<string, unknown> }).properties?.command);
+  assert.ok((portForwardSchema.openApiSchema as { properties?: Record<string, unknown> }).properties?.ports);
+  assert.ok((proxySchema.openApiSchema as { properties?: Record<string, unknown> }).properties?.path);
 
   assert.throws(() => podConnectOptions("unknown", new URL("http://example.test/")));
   assert.throws(() => podConnectUrl(new URL("http://example.test/"), {

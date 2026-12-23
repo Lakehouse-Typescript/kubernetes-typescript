@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
+import { record, records } from "../src/api/json.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { bootstrapSystemRbac } from "../src/auth/system-rbac-bootstrap.js";
@@ -370,11 +371,12 @@ test("RBAC bootstrap repairs partial defaults and tolerates concurrent writes", 
     assert.equal(racedCreate, true);
     assert.equal(racedDelete, true);
     assert.equal((await store.get(roles, undefined, "view"))?.rules, "malformed");
-    assert.ok(Array.isArray((await store.get(roles, undefined, "admin"))?.aggregationRule?.clusterRoleSelectors));
-    assert.ok((await store.get(roles, undefined, "system:aggregate-to-edit"))?.rules?.length);
-    assert.equal((await store.get(bindings, undefined, "system:node-runtimeclass"))?.roleRef &&
-      (await store.get(bindings, undefined, "system:node-runtimeclass"))?.roleRef?.name, "system:node-runtimeclass");
-    assert.ok((await store.get(bindings, undefined, "system:node-cluster-trust-bundle"))?.subjects?.length > 1);
+    assert.ok(Array.isArray(record((await store.get(roles, undefined, "admin"))?.aggregationRule)?.clusterRoleSelectors));
+    assert.ok(records((await store.get(roles, undefined, "system:aggregate-to-edit"))?.rules).length);
+    assert.equal(record((await store.get(bindings, undefined, "system:node-runtimeclass"))?.roleRef)?.name,
+      "system:node-runtimeclass");
+    const trustBundleSubjects = (await store.get(bindings, undefined, "system:node-cluster-trust-bundle"))?.subjects;
+    assert.ok(Array.isArray(trustBundleSubjects) && trustBundleSubjects.length > 1);
     assert.ok(await store.get(bindings, undefined, "system:public-info-viewer"));
     assert.ok(await store.get(bindings, undefined, "system:dns"));
     assert.equal(await store.get(bindings, undefined, "system:node-network-policy"), undefined);
@@ -515,14 +517,14 @@ test("RBAC bootstrap primes the public-info binding from discovery", async () =>
     const binding = await store.get(bindings, undefined, "system:public-info-viewer");
     assert.equal(binding?.metadata.labels?.source, "discovery");
     assert.equal(binding?.metadata.annotations?.source, "bootstrap");
-    assert.ok(binding?.subjects?.some((subject) => subject.name === "system:authenticated"));
+    assert.ok(records(binding?.subjects).some((subject) => subject.name === "system:authenticated"));
   } finally {
     await store.close();
   }
 });
 
 test("node admission restricts writes and Pod-bound token audiences", async () => {
-  const { auth, registry } = await fixture();
+  const { auth, registry, store } = await fixture();
   const restriction = auth.nodeRestriction;
   const nodes = registry.getByPlural("nodes")!, pods = registry.getByPlural("pods")!, claims = registry.getByPlural("persistentvolumeclaims")!;
   const original: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "worker", labels: { "kubernetes.io/hostname": "worker" } }, spec: {} };
@@ -565,6 +567,14 @@ test("node admission restricts writes and Pod-bound token audiences", async () =
     apiVersion: "v1", kind: "Pod", name: "app", uid: "pod-uid",
   } } });
   await restriction.token(node, "ns", "app", token("api"), async () => false);
+  await assert.rejects(restriction.token(node, "ns", "app", token("other"), async () => false), ApiError);
+  // The authorizer cannot allow an audience while the driver of a claimed volume is unknown.
+  await assert.rejects(restriction.token(node, "ns", "app", token("other"), async () => true), ApiError);
+  for (const name of ["claim", "app-scratch"]) {
+    await store.create(claims, { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name, namespace: "ns" }, spec: { volumeName: "pv" } });
+  }
+  await store.create(registry.getByPlural("csidrivers", "storage.k8s.io")!, { apiVersion: "storage.k8s.io/v1", kind: "CSIDriver",
+    metadata: { name: "driver" }, spec: {} });
   await assert.rejects(restriction.token(node, "ns", "app", token("other"), async () => false), ApiError);
   await restriction.token(node, "ns", "app", token("other"), async () => true);
   await assert.rejects(restriction.token(node, "ns", "other", token("api"), async () => true), ApiError);

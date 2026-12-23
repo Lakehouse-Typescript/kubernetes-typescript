@@ -71,7 +71,7 @@ test("Job failure policy validation covers missing, malformed, and oversized rul
       restartPolicy: "Never", containers: [{ name: "worker", image: "worker:1" }],
     } },
   }, false));
-  for (const field of ["spec.podFailurePolicy.rules[0]", "spec.podFailurePolicy.rules[1].action",
+  for (const field of ["spec.podFailurePolicy.rules[0].action", "spec.podFailurePolicy.rules[1].action",
     "spec.podFailurePolicy.rules[1].onExitCodes.operator", "spec.podFailurePolicy.rules[1].onExitCodes.values",
     "spec.podFailurePolicy.rules[1].onExitCodes.containerName", "spec.podFailurePolicy.rules[2].onExitCodes.values",
     "spec.podFailurePolicy.rules[3].onExitCodes.values", "spec.podFailurePolicy.rules[4].onPodConditions",
@@ -81,7 +81,7 @@ test("Job failure policy validation covers missing, malformed, and oversized rul
   const malformedContainer = fields(() => job({ podFailurePolicy: { rules: [{ action: "FailJob",
     onExitCodes: { operator: "In", values: [1], containerName: "worker" },
   }] }, template: { metadata: { labels: { app: "worker" } }, spec: {
-    restartPolicy: "Never", containers: [null],
+    restartPolicy: "Never", containers: [{ name: "other", image: "worker:1" }],
   } } }, false));
   assert.ok(malformedContainer.includes("spec.podFailurePolicy.rules[0].onExitCodes.containerName"));
 });

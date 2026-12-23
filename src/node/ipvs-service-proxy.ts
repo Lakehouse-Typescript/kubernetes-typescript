@@ -51,6 +51,7 @@ interface InterfaceAddress {
 interface DesiredPlan {
   services: Map<string, DesiredService>;
   plans: FamilyPlan[];
+  conflicts: string[];
 }
 
 function stringValue(value: unknown): string | undefined {
@@ -90,15 +91,28 @@ function emptyPlan(family: IpFamily): FamilyPlan {
   };
 }
 
+const knownRules = new WeakMap<string[], Set<string>>();
+
 function addRule(chains: Map<string, string[]>, chain: string, rule: string): void {
   const rules = chains.get(chain);
   if (rules === undefined) throw new Error("Missing IPVS netfilter chain " + chain);
-  if (!rules.includes(rule)) rules.push(rule);
+  let known = knownRules.get(rules);
+  if (known === undefined) { known = new Set(rules); knownRules.set(rules, known); }
+  if (known.has(rule)) return;
+  known.add(rule);
+  rules.push(rule);
 }
 
-function copyDispatcher(source: FamilyPlan, destination: FamilyPlan, match: string): string | undefined {
-  const rule = source.nat.get(servicesChain)?.find((entry) => entry.startsWith(match + " -j KTS-SVC-"));
-  const root = rule?.slice((match + " -j ").length);
+function dispatchers(plan: FamilyPlan): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const rule of plan.nat.get(servicesChain) ?? []) {
+    const match = /^(.+) -j (KTS-SVC-[A-Z0-9]+)$/.exec(rule);
+    if (match !== null && !result.has(match[1]!)) result.set(match[1]!, match[2]!);
+  }
+  return result;
+}
+
+function copyDispatcher(source: FamilyPlan, destination: FamilyPlan, root: string | undefined): string | undefined {
   if (root === undefined) return undefined;
   const copy = (chain: string): void => {
     if (destination.nat.has(chain)) return;
@@ -114,19 +128,38 @@ function copyDispatcher(source: FamilyPlan, destination: FamilyPlan, match: stri
   return root;
 }
 
+function serviceAge(service: KubernetesObject): string {
+  return [stringValue(service.metadata.creationTimestamp) ?? "", service.metadata.namespace ?? "", service.metadata.name ?? ""].join("/");
+}
+
+// The kernel holds one virtual service per address, protocol and port, while
+// any Service may name any external address. A second claim is reported and
+// skipped so that it cannot stop the other Services from being programmed.
+// ClusterIPs always win, then the oldest Service.
 export function buildIpvsPlan(
   services: KubernetesObject[], slices: KubernetesObject[], nodeName: string, nodeZone: string | undefined,
-  nodeAddresses: InterfaceAddress[], nodePortAddresses: IpCidr[], scheduler: string,
+  nodeAddresses: InterfaceAddress[], nodePortAddresses: IpCidr[], scheduler: string, foreign: ReadonlySet<string> = new Set(),
 ): DesiredPlan {
   const desired = new Map<string, DesiredService>();
+  const conflicts: string[] = [];
+  const ages = new Map(services.map((service) => [service, serviceAge(service)]));
+  const ordered = [...ages.keys()].sort((left, right) => ages.get(left)! < ages.get(right)! ? -1 : 1);
+  const clusterClaims = new Map<string, KubernetesObject>();
+  for (const service of ordered) {
+    if (!serviceUsesDefaultProxy(service) || service.spec?.type === "ExternalName") continue;
+    for (const address of serviceClusterIps(service)) {
+      const key = addressKey(address);
+      if (!clusterClaims.has(key)) clusterClaims.set(key, service);
+    }
+  }
   const plans = ([4, 6] as const).map(emptyPlan);
   const slicesByService = indexEndpointSlices(slices);
   const clusterPolicyServices = services.map((service) => ({
     ...service, spec: { ...(record(service.spec) ?? {}), internalTrafficPolicy: "Cluster", externalTrafficPolicy: "Cluster" },
   }));
-  const clusterPlans = new Map<IpFamily, FamilyPlan>();
+  const clusterPlans = new Map<IpFamily, { plan: FamilyPlan; roots: Map<string, string> }>();
 
-  for (const object of services) {
+  for (const object of ordered) {
     const spec = record(object.spec) ?? {};
     if (!serviceUsesDefaultProxy(object) || spec.type === "ExternalName") continue;
     const key = String(object.metadata.namespace ?? "") + "/" + String(object.metadata.name ?? "");
@@ -153,9 +186,14 @@ export function buildIpvsPlan(
         const flags = affinityConfig.flags | (scheduler === "mh" ? 0x10 : 0);
         let localSourceDispatcher: string | undefined;
         if (spec.externalTrafficPolicy === "Local" && targets.cluster.length > 0) {
-          const clusterPlan = clusterPlans.get(family) ?? buildFamilyPlan(family, clusterPolicyServices, slices, nodeName, nodeZone, []);
-          clusterPlans.set(family, clusterPlan);
-          localSourceDispatcher = copyDispatcher(clusterPlan, plan, portMatch(familyCluster[0] as string, family, protocol, portNumber));
+          let cluster = clusterPlans.get(family);
+          if (cluster === undefined) {
+            const clusterPlan = buildFamilyPlan(family, clusterPolicyServices, slices, nodeName, nodeZone, []);
+            cluster = { plan: clusterPlan, roots: dispatchers(clusterPlan) };
+            clusterPlans.set(family, cluster);
+          }
+          localSourceDispatcher = copyDispatcher(cluster.plan, plan,
+            cluster.roots.get(portMatch(familyCluster[0]!, family, protocol, portNumber)));
         }
 
         const add = (address: string, number: number, endpoints: EndpointTarget[], bind: boolean,
@@ -164,7 +202,11 @@ export function buildIpvsPlan(
             family, address, port: number, protocol, scheduler, flags, timeout: affinityConfig.timeout,
           };
           const id = ipvsServiceKey(service);
-          if (desired.has(id)) throw new Error("Multiple Services claim IPVS virtual service " + id);
+          const owner = clusterClaims.get(addressKey(address));
+          if (desired.has(id) || foreign.has(id) || owner !== undefined && owner !== object) {
+            conflicts.push(`${key}: ${protocol} ${address} port ${number} is already in use on this node`);
+            return;
+          }
           const destinations = new Map<string, IpvsDestination>();
           for (const endpoint of endpoints) {
             const destination = { address: endpoint.address, port: endpoint.port, weight: 1, active: 0, inactive: 0 };
@@ -224,7 +266,7 @@ export function buildIpvsPlan(
       }
     }
   }
-  return { services: desired, plans };
+  return { services: desired, plans, conflicts };
 }
 
 function isMissing(error: unknown): boolean {
@@ -270,6 +312,7 @@ export class LinuxIpvsServiceProxyBackend {
   private readonly nodePortAddresses: IpCidr[];
   private readonly iptables: LinuxIptablesServiceProxyBackend;
   private initialized = false;
+  private conflicts = new Set<string>();
 
   constructor(options: LinuxIpvsServiceProxyOptions = {}) {
     this.ip = options.ipBinary ?? "ip";
@@ -306,15 +349,15 @@ export class LinuxIpvsServiceProxyBackend {
       const host = new Set(interfaces.filter((entry) => entry.device !== device).map((entry) => addressKey(entry.address)));
       const bound = new Map(interfaces.filter((entry) => entry.device === device && entry.scope === "global")
         .map((entry) => [addressKey(entry.address), entry]));
-      const desired = buildIpvsPlan(services, slices, nodeName, nodeZone,
-        interfaces.filter((entry) => entry.device !== device), this.nodePortAddresses, this.scheduler);
       const statePath = join(this.stateDirectory, "ipvs-state.json");
       await mkdir(this.stateDirectory, { recursive: true, mode: 0o700 });
       const owned = await readOwned(statePath);
       const current = new Map((await netlink.services()).map((service) => [ipvsServiceKey(service), service]));
-      for (const key of desired.services.keys()) {
-        if (current.has(key) && !owned.has(key)) throw new Error("IPVS virtual service is owned by another process: " + key);
-      }
+      const foreign = new Set([...current.keys()].filter((key) => !owned.has(key)));
+      const desired = buildIpvsPlan(services, slices, nodeName, nodeZone,
+        interfaces.filter((entry) => entry.device !== device), this.nodePortAddresses, this.scheduler, foreign);
+      for (const conflict of desired.conflicts) if (!this.conflicts.has(conflict)) console.error("IPVS Service skipped: " + conflict);
+      this.conflicts = new Set(desired.conflicts);
       await writeOwned(statePath, new Set([...owned, ...desired.services.keys()]));
 
       const desiredBindings = new Map<string, { address: string; family: IpFamily }>();

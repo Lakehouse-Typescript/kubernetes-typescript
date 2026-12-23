@@ -45,3 +45,19 @@ test("removing the final indexed Pod removes its empty label bucket", () => {
 
   assert.deepEqual(index.matching("ns", { tier: "backend" }), []);
 });
+
+test("priming handles disabled thresholds, empty keys and malformed label maps", () => {
+  const skipped = new PodLabelIndex(() => [], () => 0);
+  skipped.prime("ns", ["target"]);
+
+  const empty = new PodLabelIndex(() => [], () => 0, { minimumPods: 0 });
+  empty.prime("ns", []);
+
+  const pods: KubernetesObject[] = [
+    { apiVersion: "v1", kind: "Pod", metadata: { namespace: "ns", name: "without-labels" } },
+    pod("non-string", { target: 7 as unknown as string, ignored: "value" }),
+  ];
+  const bounded = new PodLabelIndex(() => pods, () => pods.length, { minimumPods: 0, maxIndexes: 1 });
+  bounded.prime("ns", ["target", "second-index"]);
+  assert.deepEqual(bounded.matching("ns", { target: "7" }), []);
+});

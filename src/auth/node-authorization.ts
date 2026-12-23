@@ -3,7 +3,6 @@ import { parseFieldSelector } from "../api/selectors.js";
 import type { ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import { podVolumeClaimName } from "../storage/ephemeral-volume.js";
-import { translatedPersistentVolume } from "../storage/csi-migration.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import type { UserInfo } from "./authentication.js";
 import type { AuthorizationAttributes } from "./rbac-authorizer.js";
@@ -48,6 +47,30 @@ function podReferences(pod: KubernetesObject, resource: string, target: string):
   });
 }
 
+// Kubelets may read the Secrets needed to mount a volume, but not the ones used only by controllers.
+function volumeSecretVisible(volume: KubernetesObject, namespace: string | undefined, target: string): boolean {
+  const spec = volume.spec ?? {};
+  const matches = (reference: unknown, defaultNamespace?: string): boolean => {
+    const secret = record(reference);
+    return name(secret?.name) === target && (name(secret?.namespace) ?? defaultNamespace) === namespace;
+  };
+  const claimNamespace = name(record(spec.claimRef)?.namespace);
+  const azureFile = record(spec.azureFile);
+  if (azureFile !== undefined) {
+    return matches({ name: azureFile.secretName, namespace: azureFile.secretNamespace }, claimNamespace);
+  }
+  for (const key of ["cephfs", "flexVolume", "rbd", "scaleIO", "iscsi"]) {
+    const source = record(spec[key]);
+    if (source !== undefined) return matches(source.secretRef, claimNamespace);
+  }
+  for (const key of ["cinder", "storageos"]) {
+    const source = record(spec[key]);
+    if (source !== undefined) return matches(source.secretRef);
+  }
+  const csi = record(spec.csi);
+  return [csi?.nodePublishSecretRef, csi?.nodeStageSecretRef, csi?.nodeExpandSecretRef].some((reference) => matches(reference));
+}
+
 export class NodeAuthorization {
   constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry) {}
 
@@ -82,20 +105,7 @@ export class NodeAuthorization {
       for (const pv of candidates) {
         const ref = record(pv.spec?.claimRef);
         if (typeof ref?.namespace !== "string" || typeof ref.name !== "string" || !claims.has(ref.namespace + "/" + ref.name)) continue;
-        if (resource === "persistentvolumes") return true;
-        let csi: Record<string, unknown> | undefined;
-        try {
-          csi = record(translatedPersistentVolume(pv)?.spec?.csi);
-        } catch {
-          continue;
-        }
-        if ([csi?.nodeStageSecretRef, csi?.nodePublishSecretRef, csi?.nodeExpandSecretRef].some((secret) =>
-          record(secret)?.name === objectName && record(secret)?.namespace === namespace)) return true;
-        const iscsi = record(pv.spec?.iscsi);
-        const iscsiSecret = record(iscsi?.secretRef);
-        const iscsiSecretNamespace = typeof iscsiSecret?.namespace === "string" && iscsiSecret.namespace !== ""
-          ? iscsiSecret.namespace : ref.namespace;
-        if (iscsiSecret?.name === objectName && iscsiSecretNamespace === namespace) return true;
+        if (resource === "persistentvolumes" || volumeSecretVisible(pv, namespace, objectName)) return true;
       }
       return false;
     }

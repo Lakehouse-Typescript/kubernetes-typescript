@@ -10,7 +10,11 @@ import {
 } from "../src/api/pod-level-defaults.js";
 
 function pod(spec: unknown): KubernetesObject {
-  return { apiVersion: "v1", kind: "Pod", metadata: { name: "sample" }, spec };
+  return { apiVersion: "v1", kind: "Pod", metadata: { name: "sample" }, spec: spec as Record<string, unknown> | undefined };
+}
+
+function resourcesOf(object: KubernetesObject) {
+  return object.spec?.resources as { requests?: Record<string, string>; limits?: Record<string, string> } | undefined;
 }
 
 test("Pod resource defaults handle feature settings and aggregate requests, limits, and hugepages", () => {
@@ -40,73 +44,73 @@ test("Pod resource defaults handle feature settings and aggregate requests, limi
     resources: { requests: { cpu: "250m" }, limits: {} },
   });
   defaultPodLevelResources(aggregate, true);
-  assert.equal(aggregate.spec?.resources?.requests?.cpu, "250m");
-  assert.equal(aggregate.spec?.resources?.requests?.memory, "1Gi");
-  assert.equal(aggregate.spec?.resources?.requests?.["hugepages-2Mi"], "6Mi");
-  assert.equal(aggregate.spec?.resources?.limits?.cpu, "3500m");
-  assert.equal(aggregate.spec?.resources?.limits?.memory, undefined);
-  assert.equal(aggregate.spec?.resources?.limits?.["hugepages-2Mi"], "6Mi");
+  assert.equal(resourcesOf(aggregate)?.requests?.cpu, "250m");
+  assert.equal(resourcesOf(aggregate)?.requests?.memory, "1Gi");
+  assert.equal(resourcesOf(aggregate)?.requests?.["hugepages-2Mi"], "6Mi");
+  assert.equal(resourcesOf(aggregate)?.limits?.cpu, "3500m");
+  assert.equal(resourcesOf(aggregate)?.limits?.memory, undefined);
+  assert.equal(resourcesOf(aggregate)?.limits?.["hugepages-2Mi"], "6Mi");
 
   const requestAboveLimit = pod({
     containers: [{ resources: { limits: { cpu: "1" } } }],
     resources: { requests: { cpu: "2" } },
   });
   defaultPodLevelResources(requestAboveLimit, true);
-  assert.equal(requestAboveLimit.spec?.resources?.limits?.cpu, "2");
+  assert.equal(resourcesOf(requestAboveLimit)?.limits?.cpu, "2");
 
   const compatibilityMode = pod({
     containers: [{ resources: { requests: { cpu: "1" } } }],
     resources: { requests: { cpu: "2" } },
   });
   defaultPodLevelResources(compatibilityMode, false);
-  assert.deepEqual(compatibilityMode.spec?.resources?.limits, undefined);
+  assert.deepEqual(resourcesOf(compatibilityMode)?.limits, undefined);
 
   const incompleteLimits = pod({
     containers: [{ resources: { limits: { cpu: "1" } } }, { name: "unlimited" }],
     resources: { requests: { cpu: "2" } },
   });
   defaultPodLevelResources(incompleteLimits, true);
-  assert.equal(incompleteLimits.spec?.resources?.limits, undefined);
+  assert.equal(resourcesOf(incompleteLimits)?.limits, undefined);
 
   const noContainers = pod({ resources: { requests: { cpu: "1" } } });
   defaultPodLevelResources(noContainers, true);
-  assert.equal(noContainers.spec?.resources?.requests?.cpu, "1");
-  assert.equal(noContainers.spec?.resources?.limits, undefined);
+  assert.equal(resourcesOf(noContainers)?.requests?.cpu, "1");
+  assert.equal(resourcesOf(noContainers)?.limits, undefined);
 
   const subNanoQuantity = pod({
     containers: [{ resources: { requests: { memory: "1e-20" } } }],
     resources: { requests: { cpu: "1" } },
   });
   defaultPodLevelResources(subNanoQuantity, true);
-  assert.equal(subNanoQuantity.spec?.resources?.requests?.memory, "1n");
+  assert.equal(resourcesOf(subNanoQuantity)?.requests?.memory, "1n");
 
   const fractionalBinary = pod({
     containers: [{ resources: { requests: { memory: "0.1Gi" } } }],
     resources: { requests: { cpu: "1" } },
   });
   defaultPodLevelResources(fractionalBinary, true);
-  assert.equal(typeof fractionalBinary.spec?.resources?.requests?.memory, "string");
+  assert.equal(typeof resourcesOf(fractionalBinary)?.requests?.memory, "string");
 
   const binaryValueWithoutUnit = pod({
     containers: [{ resources: { requests: { memory: "1.00000095367431640625Mi" } } }],
     resources: { requests: { cpu: "1" } },
   });
   defaultPodLevelResources(binaryValueWithoutUnit, true);
-  assert.equal(binaryValueWithoutUnit.spec?.resources?.requests?.memory, "1048577");
+  assert.equal(resourcesOf(binaryValueWithoutUnit)?.requests?.memory, "1048577");
 
   const decimalSuffix = pod({
     containers: [{ resources: { requests: { cpu: "1000" } } }],
     resources: { requests: { memory: "1" } },
   });
   defaultPodLevelResources(decimalSuffix, true);
-  assert.equal(decimalSuffix.spec?.resources?.requests?.cpu, "1k");
+  assert.equal(resourcesOf(decimalSuffix)?.requests?.cpu, "1k");
 
   const invalidPodRequest = pod({
     containers: [{ resources: { limits: { cpu: "1" } } }],
     resources: { requests: { cpu: "invalid" } },
   });
   defaultPodLevelResources(invalidPodRequest, true);
-  assert.equal(invalidPodRequest.spec?.resources?.requests?.cpu, "invalid");
+  assert.equal(resourcesOf(invalidPodRequest)?.requests?.cpu, "invalid");
 });
 
 test("Pod-level resource validation reports claims, unsupported quantities, and aggregate violations", () => {

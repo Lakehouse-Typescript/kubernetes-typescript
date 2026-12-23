@@ -37,7 +37,7 @@ test("host paths, memory volumes and subpaths prepare and clean up their own fil
       { name: "directory", mountPath: "/projected-file", subPath: "existing-file" },
     ] }, prepared);
     assert.ok((await stat(join(directory, "nested"))).isDirectory());
-    assert.ok((await stat(settings.mounts[2]!.host_path)).isFile());
+    assert.ok((await stat(settings.mounts[2]!.host_path!)).isFile());
     assert.match(settings.mounts[0]?.host_path ?? "", /subpaths/);
     const calls = await readFile(log, "utf8");
     assert.match(calls, /-t\ntmpfs\n-o\nmode=0750,noswap,size=2097152\ntmpfs\n/);

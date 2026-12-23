@@ -13,7 +13,7 @@ function swap(behavior: "NoSwap" | "LimitedSwap", version: 1 | 2, available = tr
   memoryBytes = 1_073_741_824n, swapBytes = 536_870_912n): NodeSwap {
   return Object.assign(Object.create(NodeSwap.prototype) as object, {
     behavior, controller: { version, available }, memoryBytes, swapBytes,
-  }) as NodeSwap;
+  }) as unknown as NodeSwap;
 }
 
 test("node swap settings respect cgroup version, QoS and critical Pods", () => {

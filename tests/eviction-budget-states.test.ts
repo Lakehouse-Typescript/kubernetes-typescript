@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
+import { records } from "../src/api/json.js";
 import { ResourceRegistry } from "../src/api/resources.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { evictPod } from "../src/server/pod-eviction.js";
@@ -65,7 +66,7 @@ async function evictionFixture(options: {
     deletionPropagationPolicy: () => undefined,
     requestStoredDeletion: async (_resource, _namespace, _name, _pod, deleteOptions, _policy, dryRun) => {
       calls.deleted += 1;
-      calls.deleteOptions.push(deleteOptions);
+      calls.deleteOptions.push(deleteOptions as Record<string, unknown>);
       calls.dryRun.push(dryRun);
     },
     sendAccepted: () => { calls.accepted += 1; },
@@ -305,14 +306,14 @@ test("eviction deletion retries safe conflicts and reports budget-bound conflict
     await assert.rejects(evictPod(options), (error: unknown) => error instanceof ApiError && error.reason === "Conflict");
   } finally { await clientPrecondition.close(); }
 
-  const budgetBound = await evictionFixture({ phase: "Pending" });
+  const pending = await evictionFixture({ phase: "Pending" });
   try {
     const options: Parameters<typeof evictPod>[0] = {
-      ...budgetBound.options,
-      requestStoredDeletion: async () => { throw new ApiError("Conflict", "the Pod changed after the budget check"); },
+      ...pending.options,
+      requestStoredDeletion: async () => { throw new ApiError("Conflict", "the Pod changed during deletion"); },
     };
-    await assert.rejects(evictPod(options), (error: unknown) => error instanceof ApiError && error.reason === "TooManyRequests");
-  } finally { await budgetBound.close(); }
+    await assert.rejects(evictPod(options), (error: unknown) => error instanceof ApiError && error.reason === "Conflict");
+  } finally { await pending.close(); }
 
   const namedBudgetBound = await evictionFixture({ ready: false, budgetCount: 1, unhealthyPodEvictionPolicy: "AlwaysAllow" });
   try {
@@ -321,18 +322,19 @@ test("eviction deletion retries safe conflicts and reports budget-bound conflict
       requestStoredDeletion: async () => { throw new ApiError("Conflict", "the Pod changed after the budget check"); },
     };
     await assert.rejects(evictPod(options), (error: unknown) => error instanceof ApiError &&
-      error.reason === "TooManyRequests" && error.details.name === "budget-0");
+      error.reason === "TooManyRequests" && error.details.retryAfterSeconds === 10 &&
+      error.details.causes?.[0]?.message === "The disruption budget budget-0 is still being processed by the server.");
   } finally { await namedBudgetBound.close(); }
 
   const replacedCondition = await evictionFixture();
   try {
     const pod = (await replacedCondition.store.get(replacedCondition.pods, "ns", "web"))!;
     await replacedCondition.store.update(replacedCondition.pods, { ...pod, status: { ...pod.status,
-      conditions: [...(pod.status?.conditions ?? []), { type: "DisruptionTarget", status: "False", reason: "Previous" }] } },
+      conditions: [...records(pod.status?.conditions), { type: "DisruptionTarget", status: "False", reason: "Previous" }] } },
     pod.metadata.resourceVersion);
     await evictPod(replacedCondition.options);
     const latest = await replacedCondition.store.get(replacedCondition.pods, "ns", "web");
-    const disruption = latest?.status?.conditions?.find((entry) => entry.type === "DisruptionTarget");
+    const disruption = records(latest?.status?.conditions).find((entry) => entry.type === "DisruptionTarget");
     assert.equal(disruption?.status, "True");
     assert.equal(disruption?.reason, "EvictionByEvictionAPI");
   } finally { await replacedCondition.close(); }

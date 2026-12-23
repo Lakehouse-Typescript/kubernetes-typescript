@@ -152,10 +152,7 @@ test("DNS query parsing returns format and unsupported-class errors", async () =
     handleMessage(packet: Buffer, overTcp: boolean, remoteAddress: string | undefined): Promise<Buffer | undefined>;
   };
   try {
-    const short = await internal.handleMessage(Buffer.from([0xab]), false, "127.0.0.1");
-    assert.ok(short);
-    assert.equal(short.readUInt16BE(0), 0);
-    assert.equal(short.readUInt16BE(2) & 15, 1);
+    assert.equal(await internal.handleMessage(Buffer.from([0xab]), false, "127.0.0.1"), undefined);
 
     const noQuestion = Buffer.alloc(12);
     noQuestion.writeUInt16BE(0x4321, 0);
@@ -174,7 +171,6 @@ test("DNS query parsing returns format and unsupported-class errors", async () =
     const header = Buffer.alloc(12);
     header.writeUInt16BE(1, 4);
     const malformedPackets = [
-      Buffer.from([0x12, 0x34]),
       Buffer.concat([header, Buffer.from([0xc0])]),
       Buffer.concat([header, Buffer.from([0xc0, 0xff])]),
       Buffer.concat([header, Buffer.from([0x40])]),
@@ -392,7 +388,7 @@ test("DNS ignores unusable EndpointSlice entries and validates SRV ports", () =>
     endpointSlicesByService: Map<string, Map<string, KubernetesObject>>;
     serviceEndpoints(service: KubernetesObject): Array<{ address: string; hostname: string }>;
     reverseTargets(address: string): string[];
-    serviceSrvAnswers(service: KubernetesObject, portName: string, protocolName: string): {
+    serviceSrvAnswers(service: KubernetesObject, portName: string, protocolName: string, hostname?: string): {
       answers: Array<{ value: unknown }>;
       additional: Array<{ value: unknown }>;
     };
@@ -666,8 +662,7 @@ test("DNS forwarding tries the next resolver after failures and preserves trunca
     assert.equal(tcpFailure.readUInt16BE(2) & 15, 0);
     assert.deepEqual(attempts, ["192.0.2.2", "192.0.2.3"]);
 
-    const largeResponse = Buffer.concat([response(query(), 0x8180), Buffer.alloc(700)]);
-    internals.forwardUdp = async () => largeResponse;
+    internals.forwardUdp = async (packet) => Buffer.concat([response(packet, 0x8180), Buffer.alloc(700)]);
     const truncatedWithoutEdns = await internals.forward(query(), false, [resolvers[3]!]);
     assert.equal(truncatedWithoutEdns.readUInt16BE(2) & 0x0200, 0x0200);
     assert.equal(truncatedWithoutEdns.readUInt16BE(10), 0);
@@ -678,9 +673,6 @@ test("DNS forwarding tries the next resolver after failures and preserves trunca
     assert.equal(truncatedWithUnknownAdditional.readUInt16BE(2) & 0x0200, 0x0200);
     assert.equal(truncatedWithUnknownAdditional.readUInt16BE(10), 0);
 
-    const invalid = await internals.forward(Buffer.from([0x12, 0x34]), false, []);
-    assert.equal(invalid.readUInt16BE(0), 0x1234);
-    assert.equal(invalid.readUInt16BE(2) & 15, 2);
   } finally { server.close(); }
 });
 

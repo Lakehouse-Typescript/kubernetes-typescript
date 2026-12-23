@@ -17,8 +17,10 @@ interface ContainerRuntime {
 
 function fixture(state = "CONTAINER_RUNNING") {
   const calls: string[] = [];
-  const retryStates = new Map<string, { retryAt: number; delayMs: number }>();
+  const retryStates = new Map<string, { retryAt: number; delayMs: number; restartedAt?: number; configuration?: string }>();
+  const events: string[] = [];
   let updateFailure: unknown;
+  let finishedAt: number | undefined;
   let startFailure = false;
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     retryStates,
@@ -30,8 +32,10 @@ function fixture(state = "CONTAINER_RUNNING") {
       async removeContainer() { calls.push("remove"); },
     },
     async readContainerOutcome() { return state === "CONTAINER_EXITED"
-      ? { state: "terminated", exitCode: 1, status: { state: { terminated: { exitCode: 1 } } } }
+      ? { state: "terminated", exitCode: 1, status: { state: { terminated: { exitCode: 1,
+        ...(finishedAt === undefined ? {} : { finishedAt: new Date(finishedAt).toISOString() }) } } } }
       : { state: "running", status: { state: { running: {} } } }; },
+    recordPodWarningEvent(_pod: KubernetesObject, reason: string, message: string) { events.push(`${reason}: ${message}`); },
     updateResourcesForContainer() { return {}; },
     memoryResources() { return {}; },
     async stopContainerWithPreStop() { calls.push("stop"); },
@@ -43,12 +47,14 @@ function fixture(state = "CONTAINER_RUNNING") {
       return { state: "running", status: { state: { running: {} } } };
     },
   }) as unknown as ContainerRuntime;
-  const ensure = (options: { restart?: boolean; admitted?: boolean; status?: ObjectValue; specResources?: ObjectValue; signal?: AbortSignal } = {}) =>
-    runtime.ensureContainer(pod, { name: "app", image: "image", resources: options.specResources ?? desired,
-      ...(options.restart ? { resizePolicy: [{ resourceName: "cpu", restartPolicy: "RestartContainer" }] } : {}) },
+  const ensure = (options: { image?: string; restart?: boolean; admitted?: boolean; status?: ObjectValue; specResources?: ObjectValue;
+    resizePolicy?: ObjectValue[]; signal?: AbortSignal } = {}) =>
+    runtime.ensureContainer(pod, { name: "app", image: options.image ?? "image", resources: options.specResources ?? desired,
+      ...(options.resizePolicy !== undefined ? { resizePolicy: options.resizePolicy } :
+        options.restart ? { resizePolicy: [{ resourceName: "cpu", restartPolicy: "RestartContainer" }] } : {}) },
     "sandbox", {}, "web", "default", "uid", false, {}, options.status ?? { resources: current }, "10.0.0.1",
     options.signal, false, options.admitted ?? true);
-  return { calls, ensure, retryStates,
+  return { calls, ensure, retryStates, events, exitAt: (time: number) => { finishedAt = time; },
     failUpdate: (error: unknown = new Error("runtime unavailable")) => { updateFailure = error; },
     failStart: () => { startFailure = true; } };
 }
@@ -59,6 +65,8 @@ test("container resize applies admitted resources and preserves deferred allocat
   assert.deepEqual(deferred.status.resources, current);
   assert.deepEqual(deferred.status.allocatedResources, current.requests);
   assert.deepEqual(f.calls, []);
+  const existingAllocation = await f.ensure({ admitted: false, status: { resources: current, allocatedResources: { cpu: "50m" } } });
+  assert.deepEqual(existingAllocation.status.allocatedResources, { cpu: "50m" });
   const applied = await f.ensure();
   assert.deepEqual(applied.status.resources, desired);
   assert.deepEqual(f.calls, ["update"]);
@@ -75,6 +83,10 @@ test("container resize restarts only when its resource policy requires it", asyn
   assert.equal(result.state, "running");
   assert.deepEqual(result.status.resources, desired);
   assert.deepEqual(f.calls, ["stop", "remove", "clear-probes", "start"]);
+
+  const unrelatedResource = fixture();
+  await unrelatedResource.ensure({ resizePolicy: [{ resourceName: "ephemeral-storage", restartPolicy: "RestartContainer" }] });
+  assert.deepEqual(unrelatedResource.calls, ["update"]);
 });
 
 test("a created container is recreated only after its resize is admitted", async () => {
@@ -100,20 +112,50 @@ test("a failed resize restart reports the container name", async () => {
   assert.deepEqual(f.calls, ["stop", "remove", "clear-probes", "start"]);
 });
 
-test("exited containers back off before restarting and retain the termination state", async (context) => {
-  let now = 1_000;
+type Waiting = { waiting: { reason: string; message: string } };
+
+test("a crashing container restarts at once and then waits 10 to 300 seconds from its exit", async (context) => {
+  let now = Date.UTC(2026, 0, 1);
   context.mock.method(Date, "now", () => now);
   const f = fixture("CONTAINER_EXITED");
-  const first = await f.ensure();
-  assert.equal((first.status.state as { waiting: { reason: string } }).waiting.reason, "CrashLoopBackOff");
-  assert.deepEqual(first.status.lastState, { terminated: { exitCode: 1 } });
-  await f.ensure();
-  assert.deepEqual(f.calls, []);
-  now += 1_001;
-  const restarted = await f.ensure();
-  assert.equal(restarted.state, "running");
-  assert.deepEqual(restarted.status.lastState, { terminated: { exitCode: 1 } });
-  assert.deepEqual(f.calls, ["remove", "start"]);
+  const waits = [[0, ""], [10, "10s"], [20, "20s"], [40, "40s"], [80, "1m20s"], [160, "2m40s"], [300, "5m0s"], [300, "5m0s"]] as const;
+  for (const [index, [seconds, text]] of waits.entries()) {
+    now += 1_000;
+    const exitedAt = now;
+    f.exitAt(exitedAt);
+    f.calls.length = 0;
+    f.events.length = 0;
+    if (seconds > 0) {
+      // The kubelet counts from the exit, however late it is noticed.
+      for (const later of [3_000, seconds * 1_000 - 1]) {
+        now = exitedAt + later;
+        const outcome = await f.ensure();
+        assert.deepEqual((outcome.status.state as Waiting).waiting, { reason: "CrashLoopBackOff",
+          message: `back-off ${text} restarting failed container=app pod=web_default(uid)` });
+        assert.ok((outcome.status.lastState as ObjectValue).terminated !== undefined);
+        assert.equal(f.retryStates.get("uid/app")?.retryAt, exitedAt + seconds * 1_000);
+      }
+      assert.deepEqual(f.calls, [], `restart ${index}`);
+      assert.deepEqual(f.events, ["BackOff: Back-off restarting failed container app in pod web_default(uid)"]);
+      now = exitedAt + seconds * 1_000;
+    }
+    const restarted = await f.ensure();
+    assert.equal(restarted.state, "running", `restart ${index}`);
+    assert.ok((restarted.status.lastState as ObjectValue).terminated !== undefined);
+    assert.deepEqual(f.calls, ["remove", "start"]);
+    assert.equal(f.retryStates.get("uid/app")?.retryAt, 0);
+  }
+});
+
+test("an exit without a finish time backs off from the last restart", async (context) => {
+  let now = Date.UTC(2026, 0, 1);
+  context.mock.method(Date, "now", () => now);
+  const f = fixture("CONTAINER_EXITED");
+  assert.equal((await f.ensure()).state, "running");
+  now += 9_999;
+  assert.equal((await f.ensure()).state, "waiting");
+  now += 1;
+  assert.equal((await f.ensure()).state, "running");
 });
 
 test("container resize uses default grace and forwards cancellation to CRI operations", async () => {
@@ -138,12 +180,25 @@ test("container resize uses default grace and forwards cancellation to CRI opera
   assert.deepEqual(created.calls, ["remove", "start"]);
 });
 
-test("container resize advances a zero-delay restart backoff", async () => {
-  const f = fixture("CONTAINER_EXITED");
-  f.retryStates.set("uid/app", { retryAt: 0, delayMs: 1_000 });
-  const waiting = await f.ensure();
-  assert.equal((waiting.status.state as { waiting: { reason: string } }).waiting.reason, "CrashLoopBackOff");
-  assert.equal(f.retryStates.get("uid/app")?.delayMs, 2_000);
-  assert.ok((f.retryStates.get("uid/app")?.retryAt ?? 0) > Date.now());
-  assert.deepEqual(f.calls, []);
+test("the restart backoff starts over after ten minutes, a new image or new resources", async (context) => {
+  let now = Date.UTC(2026, 0, 1);
+  context.mock.method(Date, "now", () => now);
+  for (const [name, ranSeconds, options, state] of [
+    ["nothing changed", 600, {}, "waiting"],
+    ["ten minutes passed", 601, {}, "running"],
+    ["new image", 1, { image: "image:fixed" }, "running"],
+    ["new resources", 1, { specResources: current }, "running"],
+  ] as const) {
+    const f = fixture("CONTAINER_EXITED");
+    for (let restart = 0; restart < 7; restart += 1) {
+      f.exitAt(now);
+      now += 300_000;
+      await f.ensure();
+    }
+    assert.equal(f.retryStates.get("uid/app")?.delayMs, 300_000);
+    now += ranSeconds * 1_000;
+    f.exitAt(now);
+    assert.equal((await f.ensure(options)).state, state, name);
+    assert.equal(f.retryStates.get("uid/app")?.delayMs, state === "running" ? 10_000 : 300_000, name);
+  }
 });

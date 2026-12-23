@@ -3,6 +3,11 @@ import test from "node:test";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { checkMutationExpression, evaluateMutationExpression, mutationExpression } from "../src/server/mutation-cel.js";
 import { policyMatchConditions } from "../src/cluster/policy-match-conditions.js";
+import { ResourceRegistry } from "../src/api/resources.js";
+import { MutatingAdmissionPolicyAdmission } from "../src/cluster/mutating-admission-policy.js";
+import type { ValidatingAdmissionPolicyRequest } from "../src/cluster/validating-admission-policy.js";
+import type { RbacAuthorizer } from "../src/auth/rbac-authorizer.js";
+import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 test("a false match condition takes precedence over evaluation errors", async () => {
   const conditions = [{ name: "error", expression: "error" }, { name: "skip", expression: "false" }];
@@ -17,6 +22,68 @@ test("a false match condition takes precedence over evaluation errors", async ()
   await assert.rejects(policyMatchConditions([{ name: "non-boolean", expression: "value" }], () => "true"),
     /non-boolean: match condition must return a boolean/);
   await assert.rejects(policyMatchConditions([{ expression: "raw-error" }], () => { throw "raw failure"; }), /raw failure/);
+});
+
+test("missing mutation parameters follow Allow, Ignore, and Fail behavior", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const group = "admissionregistration.k8s.io";
+  const policies = registry.getByPlural("mutatingadmissionpolicies", group, "v1")!;
+  const bindings = registry.getByPlural("mutatingadmissionpolicybindings", group, "v1")!;
+  const configMaps = registry.getByPlural("configmaps")!;
+  const mutator = new MutatingAdmissionPolicyAdmission(store, registry,
+    { isAllowed: async () => true } as unknown as RbacAuthorizer);
+  const request: ValidatingAdmissionPolicyRequest = {
+    uid: "request-uid", resource: configMaps, route: { namespace: "default", name: "app" }, operation: "CREATE",
+    object: { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app", namespace: "default" }, data: {} },
+    user: { username: "tester", groups: [] }, dryRun: false, admissionWarnings: [],
+    evaluateExpression: (expression) => expression, addAuditAnnotation: () => undefined,
+  };
+  const install = async (name: string, failurePolicy: string, parameterNotFoundAction: string,
+    expression = "[]", withParameters = true) => {
+    await store.create(policies, { apiVersion: group + "/v1", kind: "MutatingAdmissionPolicy", metadata: { name }, spec: {
+      failurePolicy,
+      ...(withParameters ? { paramKind: { apiVersion: "v1", kind: "ConfigMap" } } : {}),
+      matchConstraints: { resourceRules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["configmaps"] }] },
+      mutations: [{ patchType: "JSONPatch", jsonPatch: { expression } }],
+    } });
+    await store.create(bindings, { apiVersion: group + "/v1", kind: "MutatingAdmissionPolicyBinding", metadata: { name }, spec: {
+      policyName: name,
+      ...(withParameters ? { paramRef: { name: "missing", namespace: "default", parameterNotFoundAction } } : {}),
+    } });
+  };
+  try {
+    await install("allow", "Fail", "Allow");
+    assert.deepEqual(await mutator.mutate(request), request.object);
+
+    await store.delete(policies, undefined, "allow");
+    await store.delete(bindings, undefined, "allow");
+    await install("ignore", "Ignore", "Deny");
+    assert.deepEqual(await mutator.mutate(request), request.object);
+
+    await store.delete(policies, undefined, "ignore");
+    await store.delete(bindings, undefined, "ignore");
+    await install("fail", "Fail", "Deny");
+    await assert.rejects(mutator.mutate(request), /failed: no parameters matched/);
+    assert.deepEqual(await mutator.mutate(request, new Set(), true), request.object);
+
+    await store.delete(policies, undefined, "fail");
+    await store.delete(bindings, undefined, "fail");
+    await install("mutation-fail", "Fail", "Deny",
+      '[JSONPatch{op:"replace",path:"/data/missing",value:"x"}]', false);
+    await store.create(bindings, { apiVersion: group + "/v1", kind: "MutatingAdmissionPolicyBinding", metadata: { name: "orphan" },
+      spec: { policyName: "not-installed" } });
+    await assert.rejects(mutator.mutate(request), /failed: JSON Patch path does not exist/);
+
+    const protectedResource = { ...configMaps, group, plural: "mutatingadmissionpolicies", kind: "MutatingAdmissionPolicy" };
+    assert.equal(await mutator.mutate({ ...request, resource: protectedResource }), request.object);
+    const virtualResource = { ...configMaps, group: "authentication.k8s.io", plural: "tokenreviews", kind: "TokenReview" };
+    assert.equal(await mutator.mutate({ ...request, resource: virtualResource }), request.object);
+    assert.equal(await mutator.mutate({ ...request, operation: "DELETE" }), request.object);
+    const unavailable = new MutatingAdmissionPolicyAdmission(store, new ResourceRegistry([]),
+      { isAllowed: async () => true } as unknown as RbacAuthorizer);
+    assert.equal(await unavailable.mutate(request), request.object);
+  } finally { await store.close(); }
 });
 
 test("mutation CEL supports typed constructors and JSON pointer escaping", async () => {
@@ -95,6 +162,7 @@ test("failed mutations respect the failure policy and leave the object unchanged
         mutations: [
           { patchType: "JSONPatch", jsonPatch: { expression: '[JSONPatch{op:"replace",path:"/missing",value:"x"}]' } },
           { patchType: "JSONPatch", jsonPatch: { expression: '[JSONPatch{op:"add",path:"/data/continued",value:"yes"}]' } },
+          { patchType: "JSONPatch", jsonPatch: { expression: '[JSONPatch{op:"test",path:"/data/value",value:"mismatch"}]' } },
         ],
       } });
     assert.equal(policy.status, 201, await policy.text());

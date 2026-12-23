@@ -77,12 +77,30 @@ function normalizeMessageTimes(plans: TimeCatalog["plans"], type: number, value:
   return result;
 }
 
+let objectMetadataType: number | undefined;
+
+/** Custom resources are not in the catalog, but they share the object metadata of the built-in types. */
+function normalizeMetadataTimes(value: unknown): unknown {
+  const object = record(value), metadata = record(object?.metadata);
+  if (object === undefined || metadata === undefined) return value;
+  const { types, plans } = timeCatalog();
+  if (objectMetadataType === undefined) {
+    const plan = plans[types["v1/ConfigMap"]!];
+    if (plan !== undefined && "fields" in plan) objectMetadataType = plan.fields.find((field) => field.key === "metadata")?.type;
+  }
+  if (objectMetadataType === undefined) return value;
+  const normalized = normalizeMessageTimes(plans, objectMetadataType, metadata);
+  return normalized === metadata ? value : { ...object, metadata: normalized };
+}
+
 export function normalizeKubernetesJsonTimes(value: unknown): unknown {
   const object = record(value);
   if (typeof object?.apiVersion !== "string" || typeof object.kind !== "string") return value;
   const { types, plans } = timeCatalog();
   const type = types[object.apiVersion + "/" + object.kind];
-  return type === undefined ? value : normalizeMessageTimes(plans, type, value);
+  if (type !== undefined) return normalizeMessageTimes(plans, type, value);
+  if (!Array.isArray(object.items) || !object.kind.endsWith("List")) return normalizeMetadataTimes(value);
+  return { ...object, items: object.items.map(normalizeMetadataTimes) };
 }
 
 const unchanged = (value: unknown): unknown => value;
@@ -92,7 +110,8 @@ export function kubernetesJsonListItemNormalizer(list: unknown): (item: unknown)
   if (typeof object?.apiVersion !== "string" || typeof object.kind !== "string") return unchanged;
   const { types, plans } = timeCatalog();
   const type = types[object.apiVersion + "/" + object.kind];
-  const plan = type === undefined ? undefined : plans[type];
+  if (type === undefined) return normalizeMetadataTimes;
+  const plan = plans[type];
   const item = plan === undefined || "time" in plan ? undefined : plan.items;
   return item === undefined ? unchanged : (value) => normalizeMessageTimes(plans, item, value);
 }

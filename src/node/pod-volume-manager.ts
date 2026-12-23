@@ -32,6 +32,7 @@ import { inlineMigrationVolume, translatedPersistentVolume } from "../storage/cs
 import { ensureHugePageVolume, hugePageVolumeSize } from "./hugepage-volume.js";
 import { bindMountOptions, resolveRecursiveReadOnly } from "./volume-mount-options.js";
 import { readEnvFile } from "./env-file.js";
+import { setVolumeOwnership, volumeRootMatches } from "./volume-ownership.js";
 import { goQuote } from "../util/go-string.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -54,6 +55,15 @@ function mountPointsWithin(root: string, mountInfo: string): string[] {
       ? [mountPoint]
       : [];
   }).sort((left, right) => right.length - left.length);
+}
+
+async function removeTree(root: string): Promise<void> {
+  try { await rm(root, { recursive: true, force: true }); }
+  catch (error) {
+    // Node removes by path, so a container could keep its volumes on disk by nesting directories beyond PATH_MAX.
+    if (!isErrno(error, "ENAMETOOLONG")) throw error;
+    await runFile("rm", ["-rf", "--", root]);
+  }
 }
 
 async function mountedPathsWithin(root: string): Promise<string[]> {
@@ -239,9 +249,6 @@ function safeMode(value: unknown, fallback = 0o644): number {
   return mode;
 }
 
-function withFsGroup(mode: number, directory: boolean, readOnly: boolean): number {
-  return mode | (readOnly ? 0o440 : 0o660) | (directory ? 0o2110 : 0);
-}
 
 function mapPath(resourceKind: ResourceKind, namespace: string, name: string): string {
   return `/api/v1/namespaces/${encodeURIComponent(namespace)}/${resourceKind}/${encodeURIComponent(name)}`;
@@ -255,7 +262,7 @@ function fieldMapText(value: unknown): string {
   }).join("\n");
 }
 
-function expandValue(
+export function expandValue(
   value: string, environment: Map<string, string>, serviceEnv?: Map<string, string>, missing?: Set<string>,
 ): string {
   let result = "";
@@ -575,7 +582,7 @@ export class PodVolumeManager {
     for (const path of memoryMounts) await runFile("umount", [path], { timeout: 15_000 });
     const remainingMounts = await mountedPathsWithin(podRoot);
     if (remainingMounts.length > 0) throw new Error("Pod volume cleanup found mounted paths under " + podRoot);
-    await rm(podRoot, { recursive: true, force: true });
+    await removeTree(podRoot);
     for (const key of this.fsGroupCache.keys()) {
       if (key.startsWith(podRoot + sep)) this.fsGroupCache.delete(key);
     }
@@ -682,7 +689,7 @@ export class PodVolumeManager {
       block,
       readOnly,
       mountOptions,
-      ...(fsGroup === undefined ? {} : { setOwnership: (path: string) => this.applyFsGroup(path, fsGroup) }),
+      ...this.volumeOwnership(context, fsGroup),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
     });
     return {
@@ -700,7 +707,7 @@ export class PodVolumeManager {
   ): Promise<PodVolume> {
     const prepared = await this.fibreChannelMounter.prepare({
       source, podVolumeDirectory: dirname(targetPath), block, readOnly, mountOptions,
-      ...(fsGroup === undefined ? {} : { setOwnership: (path: string) => this.applyFsGroup(path, fsGroup) }),
+      ...this.volumeOwnership(context, fsGroup),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
     });
     return { path: prepared.path, kind: "fc", readOnly: prepared.readOnly, selinuxRelabel: !prepared.block,
@@ -746,7 +753,8 @@ export class PodVolumeManager {
         const attachment = records(record(node.status)?.volumesAttached).find((entry) => entry.name === uniqueName);
         return attachment === undefined ? undefined : stringValue(attachment.devicePath) ?? "";
       },
-      ...(fsGroup === undefined ? {} : { fsGroup, setOwnership: (path: string) => this.applyFsGroup(path, fsGroup) }),
+      ...(fsGroup === undefined ? {} : { fsGroup }),
+      ...this.volumeOwnership(context, fsGroup),
       ...(Object.keys(secrets).length === 0 ? {} : { secrets }),
       ...(context.signal === undefined ? {} : { signal: context.signal }),
     });
@@ -1083,7 +1091,13 @@ export class PodVolumeManager {
       throw error;
     }
     const dedupedInodes = new Set<string>();
-    return this.measureDiskUsageWithin(path, metadata.dev, dedupedInodes, metadata);
+    try { return await this.measureDiskUsageWithin(path, metadata.dev, dedupedInodes, metadata); }
+    catch (error) {
+      // A tree nested beyond PATH_MAX must still count towards storage limits.
+      if (!isErrno(error, "ENAMETOOLONG")) throw error;
+      const { stdout } = await runFile("du", ["-s", "-x", "-k", "--", path], { timeout: 60_000 });
+      return BigInt(stdout.split("\t")[0]!) * 1024n;
+    }
   }
 
   private async measureDiskUsageWithin(
@@ -1679,18 +1693,11 @@ export class PodVolumeManager {
         const options = Array.isArray(spec.mountOptions)
           ? spec.mountOptions.filter((option): option is string => typeof option === "string") : [];
         const fsType = stringValue(local.fsType);
-        const policy = stringValue(record(record(context.pod.spec)?.securityContext)?.fsGroupChangePolicy);
         const path = await this.localMounter.mount({
           source: sourcePath, target: join(this.podDataDirectory, encodeURIComponent(uid), "volumes", "kubernetes.io~local-volume", encodeURIComponent(name), "mount"),
           volumeName: bound.volumeName, block, readOnly: source.readOnly === true, options,
           ...(fsType === undefined ? {} : { fsType }), ...(context.signal === undefined ? {} : { signal: context.signal }),
-          ...(fsGroup === undefined ? {} : { setOwnership: async (target: string) => {
-            if (policy === "OnRootMismatch") {
-              const root = await stat(target);
-              if (root.gid === fsGroup && (root.mode & 0o2770) === 0o2770) return;
-            }
-            await this.applyFsGroup(target, fsGroup);
-          } }),
+          ...this.volumeOwnership(context, fsGroup),
         });
         return { path, kind: sourceKind, readOnly: source.readOnly === true, selinuxRelabel: !block, ...(block ? { block: true } : {}) };
       }
@@ -1825,7 +1832,7 @@ export class PodVolumeManager {
 
       await this.expandCsiVolume(context, resolved, driver, targetPath, stagePath);
 
-      if (supportsFsGroup && mountGroup === undefined) await this.applyFsGroup(targetPath, fsGroup);
+      if (supportsFsGroup && mountGroup === undefined) await this.volumeOwnership(context, fsGroup).setOwnership?.(targetPath);
       return {
         path: targetPath,
         kind: sourceKind,
@@ -2594,22 +2601,18 @@ export class PodVolumeManager {
   }
 
   private async applyFsGroup(root: string, group: number | undefined, readOnly = false): Promise<void> {
-    if (group === undefined) return;
-    if (this.fsGroupCache.get(root) === group) return;
-    const entries = await readdir(root, { withFileTypes: true });
-    for (const entry of entries) {
-      const path = join(root, entry.name);
-      if (entry.isDirectory()) await this.applyFsGroup(path, group, readOnly);
-      else if (entry.isFile()) {
-        const current = await stat(path);
-        await chown(path, current.uid, group);
-        await chmod(path, withFsGroup(current.mode & 0o7777, false, readOnly));
-      }
-    }
-    const current = await stat(root);
-    await chown(root, current.uid, group);
-    await chmod(root, withFsGroup(current.mode & 0o7777, true, readOnly));
+    if (group === undefined || this.fsGroupCache.get(root) === group) return;
+    await setVolumeOwnership(root, group, readOnly);
     this.fsGroupCache.set(root, group);
+  }
+
+  private volumeOwnership(context: PreparedPodVolumes, group: number | undefined): { setOwnership?: (path: string) => Promise<void> } {
+    if (group === undefined) return {};
+    const policy = record(record(context.pod.spec)?.securityContext)?.fsGroupChangePolicy;
+    return { setOwnership: async (path) => {
+      if (policy === "OnRootMismatch" && volumeRootMatches(await stat(path), group)) return;
+      await this.applyFsGroup(path, group);
+    } };
   }
 
   private async reconcileProjectionLinks(root: string, files: Map<string, ProjectedFile>): Promise<void> {

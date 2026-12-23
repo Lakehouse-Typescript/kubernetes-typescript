@@ -62,7 +62,9 @@ test("serializes Kubernetes timestamps consistently across JSON and Protobuf", (
   const event = { apiVersion: "v1", kind: "Event", metadata: { name: "e" }, eventTime: "2026-12-17T03:27:55.123456789Z" };
   assert.equal((normalizeKubernetesJsonTimes(event) as { eventTime: string }).eventTime, "2026-12-17T03:27:55.123456Z");
   const custom = { apiVersion: "example.com/v1", kind: "Widget", metadata: { creationTimestamp: "2026-12-17T03:27:55.467Z" } };
-  assert.equal(normalizeKubernetesJsonTimes(custom), custom);
+  assert.deepEqual(normalizeKubernetesJsonTimes(custom), { ...custom, metadata: { creationTimestamp: "2026-12-17T03:27:55Z" } });
+  const untouched = { ...custom, metadata: { name: "w" }, spec: { creationTimestamp: "2026-12-17T03:27:55.467Z" } };
+  assert.equal(normalizeKubernetesJsonTimes(untouched), untouched);
 });
 
 test("encodes inline fields and inherited values with stable wire bytes", () => {

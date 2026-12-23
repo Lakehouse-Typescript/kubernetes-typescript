@@ -37,7 +37,7 @@ test("Downward API formats metadata like Go and resolves missing keys to empty s
     assert.equal(await readFile(join(directory, "annotations"), "utf8"), expected);
     assert.equal(await readFile(join(directory, "missing"), "utf8"), "");
     const settings = await manager.containerSettings(container, prepared);
-    const env = new Map(settings.envs.map(({ key, value: entry }) => [key, entry.toString()]));
+    const env = new Map(settings.envs.map(({ key, value: entry }) => [key, entry!.toString()]));
     assert.equal(env.get("ANNOTATIONS"), expected);
     assert.equal(env.get("MISSING"), "");
     assert.equal(env.get("HOST"), "node");
@@ -53,7 +53,7 @@ test("Downward API volume fields include Pod identity and address details", asyn
     apiVersion: "v1", kind: "Pod",
     metadata: {
       name: "web", namespace: "team", uid: "pod-uid", creationTimestamp: "2026-12-21T10:00:00Z",
-      labels: { app: "web", malformed: 4 }, annotations: { owner: "team" },
+      labels: { app: "web", malformed: 4 as unknown as string }, annotations: { owner: "team" },
     },
     spec: { nodeName: "worker", serviceAccountName: "builder", volumes: [{ name: "identity", downwardAPI: { items: [
       { path: "name", fieldRef: { fieldPath: "metadata.name" } },
@@ -115,7 +115,7 @@ test("Downward API environment fields provide defaults when Pod details are abse
       { name: "POD_IPS", valueFrom: { fieldRef: { fieldPath: "status.podIPs" } } },
       { name: "MISSING_LABEL", valueFrom: { fieldRef: { fieldPath: "metadata.labels['app']" } } },
     ] }, prepared);
-    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value.toString()]), [
+    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value!.toString()]), [
       ["SERVICE_ACCOUNT", "default"], ["HOST_IPS", ""], ["POD_IPS", ""], ["MISSING_LABEL", ""],
     ]);
     await assert.rejects(manager.containerSettings({ env: [

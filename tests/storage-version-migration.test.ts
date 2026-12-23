@@ -126,7 +126,7 @@ test("migrations for one resource run in order and report permanent failures", {
     } else {
       throw new ApiError("Invalid", "admission rejected the update");
     }
-  }, (resource) => store.list(resource)).run(abort.signal);
+  }, async (resource) => ({ ...(await store.list(resource)), more: false })).run(abort.signal);
   const wait = async (check: () => Promise<boolean>): Promise<void> => {
     const deadline = Date.now() + 5_000;
     while (!(await check())) {

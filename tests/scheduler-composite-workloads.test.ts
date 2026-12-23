@@ -48,7 +48,9 @@ test("nested composite gangs wait for every required group before binding", asyn
   const reconcile = () => (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
   try {
     for (const name of ["n1", "n2", "n3"]) await store.create(nodes, node(name));
-    await store.create(composites, composite("root", 2));
+    const root = composite("root", 2);
+    delete root.metadata.uid;
+    await store.create(composites, root);
     await store.create(composites, composite("nested", 1, "root"));
     await store.create(groups, group("first", "nested", 2));
     await store.create(groups, group("second", "root", 2));
@@ -180,9 +182,64 @@ test("PodGroup scheduling rejects member priority and preemption policy conflict
     await (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
     for (const name of ["priority-group", "policy-group"]) {
       const saved = await store.get(groups, "default", name);
-      assert.ok(saved?.status?.conditions?.some((condition) => condition.reason === "SchedulerError" && condition.status === "False"));
+      assert.ok((saved?.status?.conditions as Array<Record<string, unknown>> | undefined)?.some((condition) => condition.reason === "SchedulerError" && condition.status === "False"));
     }
     const savedPods = (await store.list(pods)).items;
     assert.ok(savedPods.every((item) => item.spec?.nodeName === undefined));
   } finally { await store.close(); }
+});
+
+test("composite scheduling leaves malformed and incomplete workload trees pending", async () => {
+  const cases = [
+    "orphan", "cycle", "deleting-parent", "deleting-group", "missing-workload", "missing-root-spec",
+    "missing-child-gang", "missing-child-disruption", "missing-child-policy", "deep-chain",
+    "mismatched-workload", "mismatched-priority", "mismatched-group-preemption", "mismatched-pod-preemption",
+  ] as const;
+  for (const scenario of cases) {
+    const { registry, store, nodes, pods, groups, composites } = setup();
+    const scheduler = new DefaultScheduler(store, registry, { genericWorkload: true, compositePodGroup: true,
+      podGroupPreemptionPolicy: scenario.includes("preemption") });
+    try {
+      await store.create(nodes, node("node"));
+      let parent = "root";
+      if (scenario !== "orphan") {
+        const root = composite("root", 1, scenario === "cycle" ? "root" : undefined);
+        if (scenario === "deleting-parent") root.metadata.deletionTimestamp = "2026-12-22T00:00:00Z";
+        if (scenario === "missing-workload") delete root.spec!.workloadRef;
+        if (scenario === "missing-root-spec") root.spec = undefined;
+        await store.create(composites, root);
+        if (scenario === "deep-chain") {
+          for (let depth = 1; depth <= 5; depth += 1) {
+            const name = "nested-" + depth;
+            await store.create(composites, composite(name, 1, parent));
+            parent = name;
+          }
+        }
+      } else {
+        parent = "missing";
+      }
+      const leaf = group("leaf", parent, 1, scenario === "mismatched-priority" ? 1 : 0);
+      if (scenario === "deleting-group") leaf.metadata.deletionTimestamp = "2026-12-22T00:00:00Z";
+      if (scenario === "missing-child-gang") leaf.spec!.schedulingPolicy = { basic: { minMember: 1 } };
+      if (scenario === "missing-child-disruption") delete leaf.spec!.disruptionMode;
+      if (scenario === "missing-child-policy") {
+        leaf.spec!.schedulingPolicy = { gang: { minCount: 1 }, basic: { minMember: 1 } };
+      }
+      if (scenario === "mismatched-workload") {
+        leaf.spec!.workloadRef = { workloadName: "different-workload", templateName: "leaf" };
+      }
+      if (scenario === "mismatched-group-preemption") leaf.spec!.preemptionPolicy = "Never";
+      await store.create(groups, leaf);
+      const member = pod("member", "leaf");
+      if (scenario === "mismatched-pod-preemption") member.spec!.preemptionPolicy = "Never";
+      await store.create(pods, member);
+
+      await (scheduler as unknown as { reconcile(): Promise<void> }).reconcile();
+
+      assert.equal((await store.get(pods, "default", "member"))?.spec?.nodeName, undefined, scenario);
+    } finally {
+      (scheduler as unknown as { volumeBindings: { close(): void } }).volumeBindings.close();
+      await store.close();
+    }
+  }
 });

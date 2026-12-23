@@ -37,7 +37,7 @@ test("workload defaults normalize explicit null strategies and restart policies"
     persistentVolumeClaimRetentionPolicy: null,
     updateStrategy: { type: "RollingUpdate", rollingUpdate: { partition: null, maxUnavailable: null } },
   } }, statefulSet, "ns", { validateSchema: false });
-  assert.equal((normalizedStatefulSet.spec?.ordinals as { start: number }).start, 0);
+  assert.equal(normalizedStatefulSet.spec?.ordinals, undefined);
   assert.deepEqual(normalizedStatefulSet.spec?.persistentVolumeClaimRetentionPolicy, { whenDeleted: "Retain", whenScaled: "Retain" });
   assert.equal(((normalizedStatefulSet.spec?.template as { spec: { restartPolicy: string } }).spec).restartPolicy, "Always");
 });

@@ -155,7 +155,7 @@ test("Pod deletion completes with UID preconditions and tolerates an already rem
   }]);
   status = 503;
   await assert.rejects(internal.completePodDeletion(current), /delete failed/);
-  for (const annotations of [{ "kubernetes.io/config.source": "file" }, { "kubernetes.io/config.source": "http" },
+  for (const annotations of <Array<Record<string, string>>>[{ "kubernetes.io/config.source": "file" }, { "kubernetes.io/config.source": "http" },
     { "kubernetes.io/config.mirror": "mirror" }]) {
     await internal.completePodDeletion({ ...current, metadata: { ...current.metadata, annotations } });
   }
@@ -193,7 +193,7 @@ test("Pod termination stops workloads before sidecars and cleans every resource 
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     activePods: new Map([["uid", current]]),
     csiVolumeReportsByPod: new Map([["uid", []]]),
-    volumeSetupFailures: new Map([["uid", []]]),
+    volumeSetupFailures: new Map([["uid", []]]), retryStates: new Map([["uid/app", {}], ["other/app", {}]]),
     resourceManagerOperations: Promise.resolve(),
     hostIp: "192.0.2.1",
     hostIps: ["192.0.2.2"],
@@ -220,9 +220,10 @@ test("Pod termination stops workloads before sidecars and cleans every resource 
   }) as unknown as PodRuntimeReconciler;
   const afterStop: string[] = [];
   const signal = new AbortController().signal;
-  await runtime.terminatePod("uid", 20, async (stopped) => afterStop.push(...stopped.map((container) => String(container.id))), signal);
+  await runtime.terminatePod("uid", 20, async (stopped) => { afterStop.push(...stopped.map((container) => String(container.id))); }, signal);
 
-  assert.deepEqual(calls.slice(0, 5), [
+  assert.deepEqual(calls.slice(0, 6), [
+    "probes:uid",
     "stop:app:app:192.0.2.2:0:true",
     "stop:created:created:192.0.2.2:0:false",
     "stop:side-later:side-later:192.0.2.2:0:true",
@@ -231,11 +232,10 @@ test("Pod termination stops workloads before sidecars and cleans every resource 
   ]);
   assert.deepEqual(afterStop, ["app", "created", "exited", "", "undefined", "side-later", "side-new", "side-old"]);
   assert.ok(calls.indexOf("remove:side-old") < calls.indexOf("stop:sandbox"));
-  assert.deepEqual(calls.slice(-12), [
+  assert.deepEqual(calls.slice(-11), [
     "stop:sandbox", "remove:sandbox", "network:uid", "volumes:uid", "dra:uid", "cgroups:uid",
-    "cpu:uid", "memory:uid", "device:uid", "userns:uid", "probes:uid", "images:uid",
+    "cpu:uid", "memory:uid", "device:uid", "userns:uid", "images:uid",
   ]);
-  assert.equal(calls.at(-2), "probes:uid");
   assert.equal(calls.at(-1), "images:uid");
   assert.equal((runtime as unknown as { activePods: Map<string, KubernetesObject> }).activePods.has("uid"), false);
 });
@@ -246,7 +246,7 @@ test("Pod termination handles unavailable sandbox status and missing sandbox lis
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     activePods: new Map(),
     csiVolumeReportsByPod: new Map(),
-    volumeSetupFailures: new Map(),
+    volumeSetupFailures: new Map(), retryStates: new Map(),
     resourceManagerOperations: Promise.resolve(),
     cri: {
       async listPodSandboxes() { return { items }; },

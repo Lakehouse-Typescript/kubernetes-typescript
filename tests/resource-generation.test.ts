@@ -130,3 +130,33 @@ test("generation strategies cover templates, webhooks, endpoint labels, and anno
   updateResourceGeneration(daemonSets, next, withoutAnnotation);
   assert.equal(next.metadata.annotations?.["deprecated.daemonset.template.generation"], "0");
 });
+
+test("resource generations handle feature-gated APIs and absent metadata maps", () => {
+  const registry = new ResourceRegistry();
+  const csiDriver = registry.getByPlural("csidrivers", "storage.k8s.io")!;
+  const driver: KubernetesObject = { apiVersion: csiDriver.apiVersion, kind: csiDriver.kind, metadata: { name: "driver" }, spec: {} };
+  initializeResourceGeneration(csiDriver, driver);
+  assert.equal(driver.metadata.generation, undefined);
+
+  const disabledHpa = new ResourceRegistry(undefined, { hpaGeneration: false }).getByPlural("horizontalpodautoscalers", "autoscaling")!;
+  const hpa: KubernetesObject = { apiVersion: disabledHpa.apiVersion, kind: disabledHpa.kind,
+    metadata: { name: "scale", namespace: "default" }, spec: { minReplicas: 1 } };
+  initializeResourceGeneration(disabledHpa, hpa);
+  assert.equal(hpa.metadata.generation, undefined);
+
+  const deployments = registry.getByPlural("deployments", "apps")!;
+  const deployment: KubernetesObject = { apiVersion: deployments.apiVersion, kind: deployments.kind,
+    metadata: { name: "web", namespace: "default" }, spec: { replicas: 1 } };
+  initializeResourceGeneration(deployments, deployment);
+  const sameDeployment = structuredClone(deployment);
+  updateResourceGeneration(deployments, sameDeployment, deployment);
+  assert.equal(sameDeployment.metadata.generation, 1);
+
+  const endpointSlices = registry.getByPlural("endpointslices", "discovery.k8s.io")!;
+  const slice: KubernetesObject = { apiVersion: endpointSlices.apiVersion, kind: endpointSlices.kind,
+    metadata: { name: "slice", namespace: "default" }, addressType: "IPv4", endpoints: [], ports: [] };
+  initializeResourceGeneration(endpointSlices, slice);
+  const sameSlice = structuredClone(slice);
+  updateResourceGeneration(endpointSlices, sameSlice, slice);
+  assert.equal(sameSlice.metadata.generation, 1);
+});

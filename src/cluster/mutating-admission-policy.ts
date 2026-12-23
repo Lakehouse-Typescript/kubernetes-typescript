@@ -10,6 +10,7 @@ import { policyExpressionEvaluator } from "./policy-variables.js";
 import { policyMatchConditions } from "./policy-match-conditions.js";
 import { checkMutationExpression, evaluateMutationExpression } from "../server/mutation-cel.js";
 import { policyResultToJson } from "../server/admission-cel.js";
+import { CelCostBudget, celCostBudget, celMatchConditionCostBudget, shareCelBudget } from "../server/kubernetes-cel-cost.js";
 import {
   objectSelectorMatches, rulesMatch, validateAdmissionPolicyConfiguration,
   ValidatingAdmissionPolicyAdmission, type ValidatingAdmissionPolicyRequest,
@@ -151,7 +152,8 @@ export class MutatingAdmissionPolicyAdmission extends ValidatingAdmissionPolicyA
         const context = this.celContext({ ...request, ...(current === undefined ? {} : { object: current }) }, namespace, param, spec.paramKind !== undefined);
         context.object = request.operation === "CONNECT" && current !== undefined ? connectWireObject(current) : current ?? null;
         try {
-          const matchContext: Record<string, unknown> = { ...context, namespaceObject: null };
+          const matchContext = shareCelBudget<Record<string, unknown>>({ ...context, namespaceObject: null }, new CelCostBudget(celMatchConditionCostBudget));
+          shareCelBudget(context, new CelCostBudget(celCostBudget));
           delete matchContext.variables;
           if (!(await policyMatchConditions(spec.matchConditions, (expression) =>
             evaluateMutationExpression(expression, matchContext)))) continue;

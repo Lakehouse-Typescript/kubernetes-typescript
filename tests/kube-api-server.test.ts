@@ -70,9 +70,12 @@ class AlreadyExistsBootstrapStore extends MemoryObjectStore {
   }
 }
 
-function request(port: number, path: string): Promise<number> {
+function request(port: number, path: string, method = "GET", token?: string): Promise<number> {
   return new Promise((resolve, reject) => {
-    const outgoing = httpRequest({ host: "127.0.0.1", port, path, method: "GET" }, (response) => {
+    const outgoing = httpRequest({
+      host: "127.0.0.1", port, path, method,
+      ...(token === undefined ? {} : { headers: { authorization: "Bearer " + token } }),
+    }, (response) => {
       response.resume();
       response.once("end", () => resolve(response.statusCode ?? 500));
     });
@@ -215,7 +218,7 @@ test("API rejects unsupported collection methods and POST requests to named reso
     const unsupportedPatch = await sendBody(port, "PATCH", "/api/v1/namespaces/default/configmaps/patch-target", "admin-token",
       "text/plain", {});
     assert.equal(unsupportedPatch.status, 415);
-    assert.match(unsupportedPatch.body, /this API endpoint accepts/);
+    assert.match(unsupportedPatch.body, /accepted media types include: application\/json-patch\+json/);
   } finally {
     await server.close();
   }
@@ -241,12 +244,12 @@ test("updates and patches honor duplicate field validation", async () => {
     assert.equal(patch.status, 400, await patch.clone().text());
     assert.match(await patch.text(), /duplicate field.*data\.a/);
 
-    const duplicateYaml = await fetch(collection + "/duplicate?fieldValidation=Strict", { method: "PATCH",
-      headers: { ...headers, "content-type": "application/apply-patch+yaml" }, body: "data:\n  a: first\n  a: second\n" });
+    const duplicateYaml = await fetch(collection + "/duplicate?fieldValidation=Strict&fieldManager=test", { method: "PATCH",
+      headers: { ...headers, "content-type": "application/apply-patch+yaml" }, body: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: duplicate\ndata:\n  a: last\n  a: last\n" });
     assert.equal(duplicateYaml.status, 400, await duplicateYaml.clone().text());
     assert.match(await duplicateYaml.text(), /already set in map/);
 
-    const invalidYaml = await fetch(collection + "/duplicate", { method: "PATCH",
+    const invalidYaml = await fetch(collection + "/duplicate?fieldManager=test", { method: "PATCH",
       headers: { ...headers, "content-type": "application/apply-patch+yaml" }, body: "data: [" });
     assert.equal(invalidYaml.status, 400, await invalidYaml.clone().text());
     assert.match(await invalidYaml.text(), /not valid JSON or YAML/);
@@ -318,7 +321,7 @@ test("API server terminates requests whose bodies exceed the configured limit", 
       outgoing.once("error", (error: NodeJS.ErrnoException) => resolve({ error: error.code }));
       outgoing.end(payload);
     });
-    assert.ok(outcome.error !== undefined || outcome.status === 400, JSON.stringify(outcome));
+    assert.ok(outcome.error !== undefined || outcome.status === 413, JSON.stringify(outcome));
   } finally {
     await server.close();
   }
@@ -421,8 +424,8 @@ test("server-side apply validates field managers and request object identity", a
   const validBody = { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app" }, data: { value: "one" } };
   try {
     const missingManager = await sendBody(address.port, "PATCH", path, "admin-token", "application/apply-patch+yaml", validBody);
-    assert.equal(missingManager.status, 400);
-    assert.match(missingManager.body, /fieldManager/);
+    assert.equal(missingManager.status, 422);
+    assert.match(missingManager.body, /fieldManager: Required value: is required for apply patch/);
 
     const invalidForce = await sendBody(address.port, "PATCH", path + "?fieldManager=test&force=maybe", "admin-token",
       "application/apply-patch+yaml", validBody);
@@ -476,7 +479,7 @@ test("ordinary writes transfer field ownership for later apply requests", async 
     const conflictAfterReplace = await sendBody(address.port, "PATCH", path + "?fieldManager=creator", "admin-token", "application/apply-patch+yaml", manifest("five"));
     assert.equal(conflictAfterReplace.status, 409, conflictAfterReplace.body);
     const invalidManager = await sendBody(address.port, "PATCH", path + "?fieldManager=" + "x".repeat(129), "admin-token", "application/merge-patch+json", {});
-    assert.equal(invalidManager.status, 400, invalidManager.body);
+    assert.equal(invalidManager.status, 422, invalidManager.body);
   } finally {
     await server.close();
   }
@@ -648,6 +651,56 @@ test("malformed request paths return 400 and leave the API server available", as
   } finally {
     await server.close();
   }
+});
+
+test("HEAD requests to unknown resource paths use the read authorization verb", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, store: new MemoryObjectStore(), bearerToken: "admin-token" });
+  await server.listen();
+  const nativeServer = (server as unknown as { server: { address(): { port: number } | string | null } }).server;
+  const address = nativeServer.address();
+  assert.ok(address !== null && typeof address !== "string");
+
+  try {
+    assert.equal(await request(address.port, "/api/v1/not-a-resource", "HEAD", "admin-token"), 404);
+  } finally {
+    await server.close();
+  }
+});
+
+test("unknown paths default missing request methods to GET for authorization", async () => {
+  let admittedVerb: unknown;
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    corsAllowedOrigins: new Set<string>(),
+    auditLogger: { enabled: false },
+    authenticator: { async authenticate() { return { username: "admin", groups: ["system:masters"] }; } },
+    async impersonateRequestUser() { return { username: "admin", groups: ["system:masters"] }; },
+    servedRegistry: new ResourceRegistry(),
+    apiPriorityAndFairness: {
+      async admit(_user: unknown, attributes: { verb: string }) {
+        admittedVerb = attributes.verb;
+        return { flowSchemaUid: "flow", priorityLevelUid: "priority", release() {} };
+      },
+    },
+  }) as unknown as { handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> };
+  const request = {
+    url: "/api/v1/not-a-resource", headers: { accept: "application/json" }, aborted: false,
+    once() { return this; }, removeListener() { return this; },
+  } as unknown as IncomingMessage;
+  let body = "";
+  const headers = new Map<string, unknown>();
+  const response = {
+    req: request, statusCode: 0, writableEnded: false, destroyed: false,
+    setHeader(name: string, value: unknown) { headers.set(name.toLowerCase(), value); return this; },
+    getHeader(name: string) { return headers.get(name.toLowerCase()); },
+    once() { return this; }, removeListener() { return this; },
+    end(this: { writableEnded: boolean }, value?: string) { body = value ?? ""; this.writableEnded = true; return this; },
+  } as unknown as ServerResponse;
+
+  await server.handleRequest(request, response);
+
+  assert.equal(admittedVerb, "get");
+  assert.equal(response.statusCode, 404);
+  assert.match(body, /could not find the requested resource/);
 });
 
 test("API server request boundary returns InternalError for an unexpected handler failure", async () => {
@@ -881,7 +934,7 @@ test("API preflight preserves Vary values and accepts array-valued headers", asy
     },
     once() { return this; },
     removeListener() { return this; },
-    end() {
+    end(this: { writableEnded: boolean }) {
       this.writableEnded = true;
       return this;
     },
@@ -895,7 +948,7 @@ test("API preflight preserves Vary values and accepts array-valued headers", asy
   assert.match(String(responseHeaders.get("access-control-allow-headers")), /impersonate-extra-team/);
 
   currentVary = "Accept";
-  response.writableEnded = false;
+  (response as { writableEnded: boolean }).writableEnded = false;
   await server.handleRequest(request, response);
   assert.equal(responseHeaders.get("vary"), "Accept, Origin");
 });
@@ -907,6 +960,38 @@ test("API request handler reports malformed URL objects", async () => {
 
   await assert.rejects(server.handleRequest({ url: "http://[", headers: {} } as IncomingMessage,
     {} as ServerResponse), /request URL is invalid/);
+});
+
+test("API audit context records namespaced and cluster-scoped resource requests", async () => {
+  const server = Object.assign(Object.create(KubeApiServer.prototype) as object, {
+    servedRegistry: new ResourceRegistry(),
+  }) as unknown as {
+    auditRequestContext(request: IncomingMessage, url: URL, auditID: string): Promise<Record<string, unknown>>;
+  };
+  const contextFor = (path: string, request: Partial<IncomingMessage> = {}) => server.auditRequestContext({
+    method: "GET", url: path, headers: {}, socket: { remoteAddress: "127.0.0.1" }, ...request,
+  } as IncomingMessage, new URL(path, "http://kubernetes.default"), "audit-test");
+
+  const collection = await contextFor("/api/v1/pods");
+  assert.deepEqual(collection.match, { username: "", groups: [], verb: "list", group: "", resource: "pods" });
+  assert.equal(collection.objectRef, undefined);
+  const namespaced = await contextFor("/api/v1/namespaces/default/pods/web");
+  assert.deepEqual(namespaced.objectRef, {
+    apiGroup: "", apiVersion: "v1", resource: "pods", namespace: "default", name: "web",
+  });
+  const clusterScoped = await contextFor("/api/v1/nodes/node-1");
+  assert.deepEqual(clusterScoped.match, {
+    username: "", groups: [], verb: "get", group: "", resource: "nodes", name: "node-1",
+  });
+  const subresource = await contextFor("/api/v1/namespaces/default/pods/web/status");
+  assert.equal(record(subresource.match)?.subresource, "status");
+  const grouped = await contextFor("/apis/apps/v1/namespaces/default/deployments/web");
+  assert.equal(record(grouped.objectRef)?.apiVersion, "v1");
+  const nonResource = await contextFor("/healthz", { method: undefined, url: undefined });
+  assert.deepEqual(nonResource.match, { username: "", groups: [], verb: "get", nonResourceURL: "/healthz" });
+  assert.equal(nonResource.requestURI, "/healthz");
+  const malformedPath = await contextFor("/%E0%A4%A");
+  assert.deepEqual(malformedPath.match, { username: "", groups: [], verb: "get", nonResourceURL: "/%E0%A4%A" });
 });
 
 test("API preflight completes its audit event before returning", async () => {
@@ -937,7 +1022,7 @@ test("API preflight completes its audit event before returning", async () => {
       return this;
     },
     removeListener() { return this; },
-    end() {
+    end(this: { writableEnded: boolean }) {
       this.writableEnded = true;
       finish?.();
       return this;
@@ -982,7 +1067,7 @@ test("API request handler audits and formats non-Error failures", async () => {
       return this;
     },
     removeListener() { return this; },
-    end(value?: string) {
+    end(this: { writableEnded: boolean }, value?: string) {
       body = value ?? "";
       this.writableEnded = true;
       finish?.();
@@ -1067,7 +1152,7 @@ test("aggregated API watches register and release their watch identity around pr
   assert.equal(unregisterCount, 2);
 });
 
-test("API server echoes audit IDs and records audited health requests", async () => {
+test("API server echoes audit IDs and records audited requests with impersonated identity", async () => {
   const directory = await mkdtemp(join(tmpdir(), "kube-api-audit-"));
   const policyPath = join(directory, "policy.yaml");
   const logPath = join(directory, "audit.jsonl");
@@ -1117,6 +1202,15 @@ rules:
     });
     assert.equal(created.status, 201, await created.clone().text());
     await created.text();
+    const impersonated = await fetch(`${baseUrl}/api/v1/namespaces/default/configmaps/audited`, {
+      headers: {
+        authorization: "Bearer admin-token",
+        "audit-id": "impersonated-audit-id",
+        "impersonate-user": "audit-reader",
+      },
+    });
+    assert.equal(impersonated.status, 403, await impersonated.clone().text());
+    await impersonated.text();
     const watch = await fetch(`${baseUrl}/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=1`, {
       headers: { authorization: "Bearer admin-token", "audit-id": "watch-audit-id" },
     });
@@ -1125,17 +1219,24 @@ rules:
     await server.close();
     const events = (await readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as {
       auditID: string; stage: string; sourceIPs?: string[];
+      user?: { username?: string };
+      impersonatedUser?: { username?: string };
       requestObject?: { metadata?: Record<string, unknown> };
       responseObject?: { metadata?: Record<string, unknown> };
     });
     const forwardedEvent = events.find((event) => event.auditID === "request-audit-id");
     const fallbackEvent = events.find((event) => event.auditID === "fallback-audit-id");
     const createEvent = events.find((event) => event.auditID === "create-audit-id" && event.stage === "ResponseComplete");
+    const impersonatedEvent = events.find((event) => event.auditID === "impersonated-audit-id" && event.stage === "ResponseComplete");
     const watchEvent = events.find((event) => event.auditID === "watch-audit-id" && event.stage === "ResponseStarted");
     assert.deepEqual(forwardedEvent?.sourceIPs, ["198.51.100.1", "::1", "203.0.113.4", "127.0.0.1"]);
     assert.deepEqual(fallbackEvent?.sourceIPs, ["127.0.0.1"]);
     assert.equal(createEvent?.requestObject?.metadata?.managedFields, undefined);
     assert.equal(createEvent?.responseObject?.metadata?.managedFields, undefined);
+    assert.equal(createEvent?.user?.username, "kubernetes-admin");
+    assert.equal(createEvent?.impersonatedUser, undefined);
+    assert.equal(impersonatedEvent?.user?.username, "kubernetes-admin");
+    assert.equal(impersonatedEvent?.impersonatedUser?.username, "audit-reader");
     assert.ok(watchEvent);
   } finally {
     await server.close();
@@ -1307,7 +1408,7 @@ test("Pod eviction handles concurrent status changes and honors client precondit
     { race: "mark", phase: "Running", clientVersion: false, expected: 201 },
     { race: "delete", phase: "Running", clientVersion: false, expected: 201 },
     { race: "mark", phase: "Running", clientVersion: true, expected: 409 },
-    { race: "mark", phase: "Pending", clientVersion: false, expected: 429 },
+    { race: "mark", phase: "Pending", clientVersion: false, expected: 201 },
   ] as const) {
     const store = new RacingStore(scenario.race);
     const pod = await store.create(pods, {
@@ -1501,23 +1602,24 @@ test("delete grace validation handles Namespaces, malformed values, and dry runs
 
   const namespace = await server.requestStoredDeletion(namespaces, undefined, "demo", {
     apiVersion: "v1", kind: "Namespace", metadata: { name: "demo" }, spec: { finalizers: ["kubernetes"] }, status: "malformed",
-  }, {}, undefined, true) as { pending: boolean; object: KubernetesObject };
+  } as unknown as KubernetesObject, {}, undefined, true) as { pending: boolean; object: KubernetesObject };
   assert.equal(namespace.pending, true);
   assert.deepEqual(namespace.object.status, { phase: "Terminating" });
   assert.equal(updates.length, 0);
 
   await assert.rejects(server.requestStoredDeletion(pods, "default", "web", {
     apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
-  }, { gracePeriodSeconds: "soon" }, undefined, true), /gracePeriodSeconds must be a non-negative integer/);
-  await assert.rejects(server.requestStoredDeletion(pods, "default", "web", {
-    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" },
-  }, { gracePeriodSeconds: -1 }, undefined, true), /gracePeriodSeconds must be a non-negative integer/);
+  }, { gracePeriodSeconds: "soon" }, undefined, true), /gracePeriodSeconds must be an integer/);
+  const negativeGrace = await server.requestStoredDeletion(pods, "default", "web", {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" }, spec: { nodeName: "worker" },
+  }, { gracePeriodSeconds: -1 }, undefined, true) as { object: KubernetesObject };
+  assert.equal(negativeGrace.object.metadata.deletionGracePeriodSeconds, 1);
 
   const malformedExistingGrace = await server.requestStoredDeletion(pods, "default", "web", {
     apiVersion: "v1", kind: "Pod",
     metadata: { name: "web", namespace: "default", deletionTimestamp: "2026-12-20T00:00:00.000Z", deletionGracePeriodSeconds: "bad" },
     spec: { nodeName: "worker" }, status: { phase: "Running" },
-  }, {}, undefined, true) as { pending: boolean };
+  } as unknown as KubernetesObject, {}, undefined, true) as { pending: boolean };
   assert.equal(malformedExistingGrace.pending, false);
 
   const configuredGrace = await server.requestStoredDeletion(pods, "default", "web", {
@@ -1566,6 +1668,11 @@ test("DELETE preserves finalizer policies and rejects invalid propagation option
     assert.equal(nullPolicy.status, 200, nullPolicy.body);
     assert.deepEqual(JSON.parse(nullPolicy.body).metadata.finalizers, [foregroundDeletionFinalizer]);
 
+    await createPod("primitive-options");
+    const primitiveOptions = await remove("primitive-options", 42);
+    assert.equal(primitiveOptions.status, 400);
+    assert.ok(await store.get(pods, "default", "primitive-options"));
+
     await createPod("explicit-policy", ["example.test/cleanup"]);
     const explicit = await remove("explicit-policy", { propagationPolicy: "Orphan" });
     assert.equal(explicit.status, 200, explicit.body);
@@ -1578,18 +1685,74 @@ test("DELETE preserves finalizer policies and rejects invalid propagation option
 
     await createPod("conflicting-options");
     const conflict = await remove("conflicting-options", { orphanDependents: true, propagationPolicy: "Foreground" });
-    assert.equal(conflict.status, 400);
+    assert.equal(conflict.status, 422);
     assert.ok(await store.get(pods, "default", "conflicting-options"));
 
     await createPod("invalid-policy");
     const invalidPolicy = await remove("invalid-policy", { propagationPolicy: "Unknown" });
-    assert.equal(invalidPolicy.status, 400);
+    assert.equal(invalidPolicy.status, 422);
     assert.ok(await store.get(pods, "default", "invalid-policy"));
 
     await createPod("background");
     const background = await remove("background", { orphanDependents: false });
     assert.equal(background.status, 200, background.body);
     assert.equal(await store.get(pods, "default", "background"), undefined);
+  } finally {
+    await server.close();
+    await store.close();
+  }
+});
+
+test("collection deletion applies selectors and direct or wrapped DeleteOptions", async () => {
+  const registry = new ResourceRegistry();
+  const configMaps = registry.getByPlural("configmaps")!;
+  const store = new MemoryObjectStore();
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
+  await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+    metadata: { name: "selected", namespace: "default", labels: { app: "remove" } } });
+  await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+    metadata: { name: "direct", namespace: "default", labels: { app: "remove" } } });
+  await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+    metadata: { name: "wrapped", namespace: "default", labels: { app: "remove" } } });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+  const collection = `http://127.0.0.1:${address.port}/api/v1/namespaces/default/configmaps`;
+  const headers = { authorization: "Bearer admin-token", "content-type": "application/json" };
+  const remove = async (path: string, body?: unknown) => {
+    const response = await fetch(collection + path, body === undefined
+      ? { method: "DELETE", headers }
+      : { method: "DELETE", headers, body: JSON.stringify(body) });
+    return { status: response.status, text: await response.text() };
+  };
+
+  try {
+    const selected = await remove("?labelSelector=app%3Dremove&propagationPolicy=Background");
+    assert.equal(selected.status, 200, selected.text);
+    assert.equal(await store.get(configMaps, "default", "selected"), undefined);
+    assert.equal(await store.get(configMaps, "default", "direct"), undefined);
+    assert.equal(await store.get(configMaps, "default", "wrapped"), undefined);
+
+    await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+      metadata: { name: "direct", namespace: "default" } });
+    await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+      metadata: { name: "wrapped", namespace: "default" } });
+    const direct = await remove("", { apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Background" });
+    assert.equal(direct.status, 200, direct.text);
+    assert.equal(await store.get(configMaps, "default", "direct"), undefined);
+    assert.equal(await store.get(configMaps, "default", "wrapped"), undefined);
+
+    await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+      metadata: { name: "wrapped", namespace: "default" } });
+    const wrapped = await remove("", { deleteOptions: { apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Background" } });
+    assert.equal(wrapped.status, 200, wrapped.text);
+    assert.equal(await store.get(configMaps, "default", "wrapped"), undefined);
+
+    await store.create(configMaps, { apiVersion: "v1", kind: "ConfigMap",
+      metadata: { name: "primitive", namespace: "default" } });
+    const primitive = await remove("", 42);
+    assert.equal(primitive.status, 400, primitive.text);
+    assert.ok(await store.get(configMaps, "default", "primitive"));
   } finally {
     await server.close();
     await store.close();
@@ -1736,7 +1899,7 @@ test("strategic merge patch is rejected for a stored custom resource", async () 
     const response = await sendBody(address.port, "PATCH", "/apis/example.com/v1/namespaces/default/widgets/demo",
       "admin-token", "application/strategic-merge-patch+json", { spec: { value: 2 } });
     assert.equal(response.status, 415, response.body);
-    assert.match(response.body, /strategic merge patch is not supported/);
+    assert.doesNotMatch(response.body, /strategic-merge-patch/);
   } finally {
     await server.close();
     await store.close();

@@ -1,8 +1,9 @@
 import type { ResourceDefinition } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import { storageResourceKey as resourceKey } from "./resource-key.js";
-import { cloneStoredObject } from "./clone-stored-object.js";
-import { averageSerializedObjectSize } from "./object-size.js";
+import { cloneIncomingObject, cloneStoredObject } from "./clone-stored-object.js";
+import { mapInSlices } from "./map-in-slices.js";
+import { averageSerializedObjectSize, clonePageObject } from "./object-size.js";
 import { withAbortSignal } from "./abortable.js";
 import { openWatch } from "./watch-loop.js";
 import type {
@@ -15,6 +16,7 @@ import type {
   StoreListPageOptions,
   StoreListProjection,
   StoreTransactionOperation,
+  StoreUpdateOptions,
   WatchOptions,
   WatchSubscription,
 } from "./object-store.js";
@@ -106,12 +108,10 @@ export class ReadCachingObjectStore implements ObjectStore {
     const loading = this.collection(resource);
     const collection = await (options?.signal === undefined ? loading : withAbortSignal(loading, options.signal));
     if (options?.podNodeName !== undefined) {
-      const matches = this.podNodeObjects(collection, namespace, options.podNodeName);
-      return { revision: collection.revision, items: matches.map((object) =>
-        projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection)) };
+      return this.cachedList(collection, this.podNodeObjects(collection, namespace, options.podNodeName), projection, options);
     }
     const candidates = namespace === undefined ? collection.objects : collection.namespaceObjects.get(namespace);
-    if (candidates === undefined) return { revision: collection.revision, items: [] };
+    if (candidates === undefined) return this.cachedList(collection, [], projection, options);
     collection.indexWrites = 0;
     let keys = collection.orderedKeys.get(namespace);
     if (keys === undefined) {
@@ -121,12 +121,20 @@ export class ReadCachingObjectStore implements ObjectStore {
         .map((entry) => entry.key);
       collection.orderedKeys.set(namespace, keys);
     }
-    const items: KubernetesObject[] = [];
-    for (const key of keys) {
-      const object = candidates.get(key)!;
-      items.push(projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
-    }
-    return { revision: collection.revision, items };
+    return this.cachedList(collection, keys.map((key) => candidates.get(key)!), projection, options);
+  }
+
+  private async cachedList(
+    collection: CachedCollection, objects: KubernetesObject[], projection?: StoreListProjection, options?: StoreListOptions,
+  ): Promise<StoreList> {
+    // A local write can appear before older changes from other writers. Report the revision through
+    // which every change has arrived, so a watch that starts there cannot miss one.
+    const { pageRevision, processedRevision } = collection;
+    const revision = pageRevision !== undefined && (compareRevision(pageRevision, processedRevision) ?? -1) > 0 ? pageRevision : processedRevision;
+    // Cached versions are replaced, never changed, so these references stay a consistent snapshot.
+    const items = await mapInSlices(objects, projection === undefined ? cloneStoredObject :
+      (object) => projectStoreObject(object, projection), options?.signal);
+    return { revision, items };
   }
 
   listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string, options?: StoreListOptions): Promise<StoreList> {
@@ -171,7 +179,7 @@ export class ReadCachingObjectStore implements ObjectStore {
     }
     return {
       revision: revision.toString(),
-      items: objects.slice(start, start + options.limit).map(cloneStoredObject),
+      items: objects.slice(start, start + options.limit).map(clonePageObject),
       more: objects.length - start > options.limit,
     };
   }
@@ -236,8 +244,9 @@ export class ReadCachingObjectStore implements ObjectStore {
     resource: ResourceDefinition,
     object: KubernetesObject,
     expectedResourceVersion?: string,
+    options?: StoreUpdateOptions,
   ): Promise<KubernetesObject> {
-    const updated = await this.backingStore.update(resource, object, expectedResourceVersion);
+    const updated = await this.backingStore.update(resource, object, expectedResourceVersion, options);
     this.writeThrough(resource, updated, "MODIFIED");
     return updated;
   }
@@ -282,7 +291,7 @@ export class ReadCachingObjectStore implements ObjectStore {
         const collection = this.collections.get(key), revision = object.metadata.resourceVersion;
         if (collection !== undefined && revision !== undefined) {
           this.observeCollectionChange(options.resource, collection, { type: "ADDED", revision, object });
-        } else if (collection !== undefined) unversioned.push(structuredClone(object));
+        } else if (collection !== undefined) unversioned.push(cloneIncomingObject(object));
         return project(object);
       } };
     }
@@ -530,7 +539,7 @@ export class ReadCachingObjectStore implements ObjectStore {
   private setCachedObject(
     resource: ResourceDefinition, collection: CachedCollection, key: string, object: KubernetesObject, owned = false,
   ): void {
-    const stored = owned ? object : structuredClone(object);
+    const stored = owned ? object : cloneIncomingObject(object);
     const previous = collection.objects.get(key);
     const sameOrder = previous !== undefined &&
       (previous.metadata.namespace ?? "") === (stored.metadata.namespace ?? "") &&

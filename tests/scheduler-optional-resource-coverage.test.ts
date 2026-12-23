@@ -43,6 +43,7 @@ test("scheduler binds a Pod when optional APIs are absent from the registry", { 
       if (Date.now() > deadline) assert.fail("scheduler did not bind a Pod without optional APIs");
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
+    assert.ok(current);
     assert.equal(current.spec?.nodeName, "node-1");
     assert.deepEqual(errors, []);
   } finally {

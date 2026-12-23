@@ -7,16 +7,17 @@ import { mandatoryFlowControlSpec } from "../src/server/api-priority-and-fairnes
 const apiVersion = "flowcontrol.apiserver.k8s.io/v1";
 
 function flowSchema(name: string, spec: unknown, status?: unknown): KubernetesObject {
-  return { apiVersion, kind: "FlowSchema", metadata: { name }, spec, ...(status === undefined ? {} : { status }) };
+  return { apiVersion, kind: "FlowSchema", metadata: { name }, spec: spec as Record<string, unknown> | undefined,
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }) };
 }
 
 function priorityLevel(name: string, spec: unknown, metadata: Record<string, unknown> = {}, status?: unknown): KubernetesObject {
-  return { apiVersion, kind: "PriorityLevelConfiguration", metadata: { name, ...metadata }, spec,
-    ...(status === undefined ? {} : { status }) };
+  return { apiVersion, kind: "PriorityLevelConfiguration", metadata: { name, ...metadata }, spec: spec as Record<string, unknown> | undefined,
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }) };
 }
 
 function fields(causes: ReturnType<typeof validateFlowControlObject>): string[] {
-  return causes.map((entry) => entry.field);
+  return causes.map((entry) => entry.field ?? "");
 }
 
 test("FlowSchema validation accepts supported subjects, rules, and status conditions", () => {
@@ -101,7 +102,7 @@ test("FlowSchema validation reports malformed identity, precedence, and rule det
   }));
   assert.ok(fields(missingReference).includes("spec.priorityLevelConfiguration.name"));
 
-  const missingName = validateFlowControlObject({ apiVersion, kind: "FlowSchema", metadata: {}, spec: null });
+  const missingName = validateFlowControlObject({ apiVersion, kind: "FlowSchema", metadata: {}, spec: null } as unknown as KubernetesObject);
   assert.ok(fields(missingName).includes("metadata.name"));
   assert.ok(fields(missingName).includes("spec.priorityLevelConfiguration.name"));
 
@@ -114,7 +115,7 @@ test("PriorityLevel validation covers exempt, reject, queue, and malformed setti
   assert.ok(exemptSpec);
   assert.deepEqual(validateFlowControlObject(priorityLevel("exempt", exemptSpec)), []);
 
-  const invalid = [
+  const invalid: KubernetesObject[] = [
     priorityLevel("Bad_Name", { type: "Unknown", limited: {}, exempt: {} }, {
       annotations: { "flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares": "true" },
     }),
@@ -133,10 +134,10 @@ test("PriorityLevel validation covers exempt, reject, queue, and malformed setti
     } } } }),
     priorityLevel("workloads", { type: "Limited", limited: { limitResponse: { type: "Unknown" } } }),
     priorityLevel("workloads", null),
-    { apiVersion, kind: "PriorityLevelConfiguration", metadata: {}, spec: null },
+    { apiVersion, kind: "PriorityLevelConfiguration", metadata: {}, spec: null } as unknown as KubernetesObject,
   ];
 
-  const results = invalid.map(validateFlowControlObject);
+  const results = invalid.map((object) => validateFlowControlObject(object));
   assert.ok(results.flat().length >= 20);
   assert.ok(fields(results[0] ?? []).includes("metadata.annotations"));
   assert.ok(fields(results[0] ?? []).includes("spec.type"));

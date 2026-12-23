@@ -148,6 +148,36 @@ test("StatefulSet validation rejects malformed selectors, policies, and rollout 
   }
 });
 
+test("StatefulSet selectors evaluate every expression operator against template labels", async () => {
+  const cases: Array<{ key: string; operator: string; values?: string[]; matches: boolean }> = [
+    { key: "app", operator: "In", values: ["web"], matches: true },
+    { key: "app", operator: "In", values: ["other"], matches: false },
+    { key: "app", operator: "NotIn", values: ["other"], matches: true },
+    { key: "app", operator: "NotIn", values: ["web"], matches: false },
+    { key: "app", operator: "Exists", matches: true },
+    { key: "missing", operator: "Exists", matches: false },
+    { key: "missing", operator: "DoesNotExist", matches: true },
+    { key: "app", operator: "DoesNotExist", matches: false },
+  ];
+
+  for (const scenario of cases) {
+    const f = fixture();
+    try {
+      const definition = f.statefulSet({ replicas: 0, volumeClaimTemplates: [] }, []);
+      (definition.spec as Record<string, unknown>).selector = { matchExpressions: [{
+        key: scenario.key, operator: scenario.operator, ...(scenario.values === undefined ? {} : { values: scenario.values }),
+      }] };
+      const set = await f.store.create(f.resources.statefulSets, definition);
+
+      const reconcile = f.controller.reconcileStatefulSet(set, [], [], [], f.resources);
+      if (scenario.matches) await assert.doesNotReject(reconcile);
+      else await assert.rejects(reconcile, /selector does not match its Pod template labels/);
+    } finally {
+      await f.store.close();
+    }
+  }
+});
+
 test("revision and claim creation races adopt the concurrent objects", async () => {
   const f = fixture();
   try {
@@ -247,6 +277,139 @@ test("StatefulSet Pod creation corrects a template claim volume and filters temp
     assert.deepEqual(created?.metadata.ownerReferences?.map((owner) => owner.kind), ["ConfigMap", "StatefulSet"]);
   } finally {
     await f.store.close();
+  }
+});
+
+test("StatefulSet replaces Pods whose immutable claim volumes drift", async () => {
+  for (const volumes of [[], [{ name: "data", persistentVolumeClaim: { claimName: "another-claim" } }]]) {
+    const f = fixture();
+    try {
+      const set = await f.store.create(f.resources.statefulSets, f.statefulSet({ podManagementPolicy: "Parallel" }));
+      const existing = await f.store.create(f.resources.pods, {
+        ...f.pod("web-0", { uid: "drifted-pod-uid" }),
+        spec: { ...f.pod().spec, volumes },
+      });
+
+      await f.controller.reconcileStatefulSet(set, [existing], [], [], f.resources);
+      assert.equal(await f.store.get(f.resources.pods, "default", "web-0"), undefined);
+
+      await f.controller.reconcileStatefulSet(set, [], [], [], f.resources);
+      const replacement = await f.store.get(f.resources.pods, "default", "web-0");
+      assert.notEqual(replacement?.metadata.uid, existing.metadata.uid);
+      assert.deepEqual(replacement?.spec?.volumes,
+        [{ name: "data", persistentVolumeClaim: { claimName: "data-web-0" } }]);
+    } finally {
+      await f.store.close();
+    }
+  }
+});
+
+test("StatefulSet waits for a finalizer before replacing a Pod with immutable volume drift", async () => {
+  const f = fixture();
+  try {
+    const set = await f.store.create(f.resources.statefulSets, f.statefulSet({ podManagementPolicy: "Parallel" }));
+    const existing = await f.store.create(f.resources.pods, {
+      ...f.pod("web-0", { finalizers: ["example.test/hold"] }),
+      spec: { ...f.pod().spec, volumes: [] },
+    });
+
+    await f.controller.reconcileStatefulSet(set, [existing], [], [], f.resources);
+    const terminating = await f.store.get(f.resources.pods, "default", "web-0");
+    assert.ok(terminating?.metadata.deletionTimestamp);
+
+    await f.controller.reconcileStatefulSet(set, [terminating!], [], [], f.resources);
+    assert.equal((await f.store.list(f.resources.pods, "default")).items.length, 1);
+
+    await f.store.delete(f.resources.pods, "default", "web-0", terminating?.metadata.resourceVersion);
+    await f.controller.reconcileStatefulSet(set, [], [], [], f.resources);
+    assert.deepEqual((await f.store.get(f.resources.pods, "default", "web-0"))?.spec?.volumes,
+      [{ name: "data", persistentVolumeClaim: { claimName: "data-web-0" } }]);
+  } finally {
+    await f.store.close();
+  }
+});
+
+test("StatefulSet ignores Pods and claims with malformed or unrelated ordinal names", async () => {
+  const f = fixture();
+  try {
+    const set = await f.store.create(f.resources.statefulSets, f.statefulSet({ podManagementPolicy: "Parallel" }));
+    const unrelatedPods = [f.pod("web-x"), f.pod("web-99999999999999999999"), f.pod("other-0")];
+    const unrelatedClaims = ["data-web-x", "data-web-99999999999999999999", "other-web-0"].map((name) => ({
+      apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: { name, namespace: "default" },
+      spec: { accessModes: ["ReadWriteOnce"] },
+    }));
+    for (const object of unrelatedPods) await f.store.create(f.resources.pods, object);
+    for (const object of unrelatedClaims) await f.store.create(f.resources.claims, object);
+
+    await f.controller.reconcileStatefulSet(set, unrelatedPods, unrelatedClaims, [], f.resources);
+
+    assert.equal((await f.store.list(f.resources.pods, "default")).items.length, 4);
+    assert.ok(await f.store.get(f.resources.pods, "default", "web-0"));
+    for (const claim of unrelatedClaims) assert.ok(await f.store.get(f.resources.claims, "default", claim.metadata.name));
+  } finally {
+    await f.store.close();
+  }
+});
+
+test("StatefulSet applies defaults when optional spec and metadata fields are absent", async () => {
+  const f = fixture();
+  try {
+    const definition = f.statefulSet({
+      replicas: null,
+      serviceName: undefined,
+      minReadySeconds: null,
+      revisionHistoryLimit: null,
+      podManagementPolicy: null,
+      updateStrategy: null,
+      ordinals: null,
+      persistentVolumeClaimRetentionPolicy: null,
+      volumeClaimTemplates: undefined,
+    });
+    delete (definition.metadata as Record<string, unknown>).generation;
+    const set = await f.store.create(f.resources.statefulSets, definition);
+
+    await f.controller.reconcileStatefulSet(set, [], [], [], f.resources);
+
+    const pod = await f.store.get(f.resources.pods, "default", "web-0");
+    assert.equal(pod?.spec?.hostname, "web-0");
+    assert.equal(pod?.spec?.subdomain, "");
+    assert.equal(pod?.spec?.restartPolicy, "Always");
+    assert.equal(pod?.spec?.serviceAccountName, "default");
+    const current = await f.store.get(f.resources.statefulSets, "default", "web");
+    assert.ok(current?.status?.observedGeneration === 1);
+  } finally {
+    await f.store.close();
+  }
+});
+
+test("OrderedReady StatefulSets wait for a valid ready condition and minReadySeconds", async () => {
+  const cases: Array<{ status: Record<string, unknown> | undefined; shouldCreateNext: boolean }> = [
+    { status: undefined, shouldCreateNext: false },
+    { status: { phase: "Pending", conditions: [] }, shouldCreateNext: false },
+    { status: { phase: "Running", conditions: {} }, shouldCreateNext: false },
+    { status: { phase: "Running", conditions: [{ type: "Ready", status: "False" }] }, shouldCreateNext: false },
+    { status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] }, shouldCreateNext: false },
+    { status: { phase: "Running", conditions: [{ type: "Ready", status: "True", lastTransitionTime: "invalid" }] }, shouldCreateNext: false },
+    { status: { phase: "Running", conditions: [{ type: "Ready", status: "True", lastTransitionTime: "2026-12-22T00:00:00Z" }] }, shouldCreateNext: true },
+  ];
+
+  for (const [index, scenario] of cases.entries()) {
+    const f = fixture();
+    try {
+      const set = await f.store.create(f.resources.statefulSets, f.statefulSet({ replicas: 2, minReadySeconds: 10,
+        volumeClaimTemplates: [], updateStrategy: { type: "OnDelete" } }));
+      const first = f.pod("web-0");
+      if (scenario.status === undefined) delete first.status;
+      else first.status = scenario.status;
+      await f.store.create(f.resources.pods, first);
+
+      await f.controller.reconcileStatefulSet(set, [first], [], [], f.resources);
+
+      assert.equal(await f.store.get(f.resources.pods, "default", "web-1") !== undefined, scenario.shouldCreateNext,
+        `readiness case ${index}`);
+    } finally {
+      await f.store.close();
+    }
   }
 });
 

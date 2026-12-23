@@ -21,8 +21,7 @@ type ControllerInternals = {
 
 function fixture(options: ConstructorParameters<typeof HorizontalPodAutoscalerController>[2] = {}) {
   const store = new MemoryObjectStore();
-  const controller = new HorizontalPodAutoscalerController(store, new ResourceRegistry(), options) as
-    HorizontalPodAutoscalerController & ControllerInternals;
+  const controller = new HorizontalPodAutoscalerController(store, new ResourceRegistry(), options) as unknown as ControllerInternals;
   const tolerances = { up: { numerator: 0n, denominator: 1n }, down: { numerator: 0n, denominator: 1n } };
   return { store, controller, tolerances };
 }

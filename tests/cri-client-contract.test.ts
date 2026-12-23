@@ -15,7 +15,7 @@ test("CRI client retries version negotiation and forwards requests to the approp
   } });
   const client = Object.assign(Object.create(CriV1Client.prototype) as object, {
     runtime: service("runtime"), image: service("image"), requestTimeoutMs: 1_000, clientVersion: "v1.37.0", closed: false,
-  }) as CriV1Client;
+  }) as unknown as CriV1Client;
   await assert.rejects(client.ensureCompatible(), /exposes API v1alpha2/);
   version = "v1";
   const [first, second] = await Promise.all([client.ensureCompatible(), client.ensureCompatible()]);

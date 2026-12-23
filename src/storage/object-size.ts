@@ -1,10 +1,16 @@
 import type { KubernetesObject } from "../api/types.js";
+import { cloneStoredObject } from "./clone-stored-object.js";
 import type { StoreChange } from "./object-store.js";
 
 export const objectSizeSampleLimit = 32;
 
 // Stored versions are immutable. Cache their serialized size while they remain live.
 const storedObjectSizes = new WeakMap<KubernetesObject, number>();
+
+// Decoders already know the encoded length, so the object need not be serialized to measure it.
+export function rememberObjectByteSize(object: KubernetesObject, bytes: number): void {
+  storedObjectSizes.set(object, bytes);
+}
 
 export function storedObjectByteSize(object: KubernetesObject): number {
   const cached = storedObjectSizes.get(object);
@@ -18,6 +24,13 @@ export function storedObjectByteSize(object: KubernetesObject): number {
   }
   storedObjectSizes.set(object, size);
   return size;
+}
+
+// The API limits the bytes of a page. Measure each stored version once instead of every copy of it.
+export function clonePageObject(stored: KubernetesObject): KubernetesObject {
+  const copy = cloneStoredObject(stored);
+  rememberObjectByteSize(copy, storedObjectByteSize(stored));
+  return copy;
 }
 
 export function storedChangeByteSize(change: StoreChange): number {

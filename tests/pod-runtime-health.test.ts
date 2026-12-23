@@ -64,7 +64,7 @@ test("runtime CSI report cache preserves incomplete samples and clears removed m
   context.mock.method(Date, "now", () => now);
   const previousStats = [{ name: "data", time: "2026-01-01T00:00:00Z", usedBytes: 42n }];
   const cachedReports = { ...reports(undefined, true), stats: previousStats };
-  let fresh = { ...reports(undefined, true), stats: [], driverKnownNames: new Set<string>() };
+  let fresh: CsiVolumeReports = { ...reports(undefined, true), stats: [], driverKnownNames: new Set<string>() };
   const cache = new Map([ ["uid", { observedAt: 0, reports: cachedReports }] ]);
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     csiVolumeReportsByPod: cache,

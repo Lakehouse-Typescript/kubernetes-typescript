@@ -1,7 +1,7 @@
 import { record, records } from "../api/json.js";
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { parseAllDocuments } from "yaml";
 import type { KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
@@ -93,6 +93,7 @@ export class StaticPodManager {
   private readonly syncIntervalMs: number;
   private readonly requestTimeoutMs: number;
   private readonly activePods = new Map<string, KubernetesObject>();
+  private readonly podSources = new Map<string, string>();
   private readonly pendingMirrorDeletes = new Map<string, PendingMirrorDelete>();
 
   constructor(
@@ -139,16 +140,23 @@ export class StaticPodManager {
   }
 
   private async syncOnce(signal: AbortSignal): Promise<void> {
-    const desiredPods = await this.readDesiredPods(signal);
+    const failures: unknown[] = [];
+    const desiredPods = await this.readDesiredPods(signal, failures);
     for (const [key, current] of this.activePods) {
       const desired = desiredPods.get(key);
       if (desired !== undefined && desired.metadata.uid === current.metadata.uid) continue;
-      await this.runtime.terminatePod(
-        stringValue(current.metadata.uid) ?? "",
-        record(current.spec)?.terminationGracePeriodSeconds,
-        undefined,
-        signal,
-      );
+      try {
+        await this.runtime.terminatePod(
+          stringValue(current.metadata.uid) ?? "",
+          record(current.spec)?.terminationGracePeriodSeconds,
+          undefined,
+          signal,
+        );
+      } catch (error) {
+        failures.push(error);
+        desiredPods.delete(key);
+        continue;
+      }
       this.activePods.delete(key);
       this.queueMirrorDelete(current);
     }
@@ -184,60 +192,91 @@ export class StaticPodManager {
     }
 
     await this.retryMirrorDeletes(signal);
+    if (failures.length > 1) throw new AggregateError(failures, "Several static Pod sources failed");
+    if (failures.length === 1) throw failures[0];
   }
 
-  private async readDesiredPods(signal: AbortSignal): Promise<Map<string, KubernetesObject>> {
-    const sources = await this.readSources(signal);
+  /** One broken source must not stop the Pods of the others, which may include the control plane. */
+  private async readDesiredPods(signal: AbortSignal, failures: unknown[]): Promise<Map<string, KubernetesObject>> {
+    const failedSources: string[] = [];
+    const attempt = async (identity: string, read: () => Promise<void>): Promise<void> => {
+      try { await read(); }
+      catch (error) {
+        signal.throwIfAborted();
+        failedSources.push(identity);
+        failures.push(error);
+      }
+    };
     const desired = new Map<string, KubernetesObject>();
-    for (const source of sources) {
-      const pods = this.decodeSource(source);
-      for (const [index, podValue] of pods.entries()) {
-        const pod = this.preparePod(podValue, source, index);
+    const identities = new Map<string, string>();
+    const accept = (source: StaticPodSource): void => {
+      const pods = this.decodeSource(source).map((value, index) => this.preparePod(value, source, index));
+      for (const pod of pods) {
         const key = podKey(pod);
         if (desired.has(key)) throw new Error(`static Pod sources define ${key} more than once`);
         desired.set(key, pod);
+        identities.set(key, source.identity);
       }
+    };
+    const path = this.manifestPath;
+    if (path !== undefined) {
+      await attempt(`file:${path}`, async () => {
+        for (const file of await this.manifestFiles(path)) {
+          await attempt(`file:${file}`, async () => {
+            const value = await this.readManifest(file);
+            if (value !== undefined) accept({ identity: `file:${file}`, source: "file", value });
+          });
+        }
+      });
     }
+    const url = this.manifestUrl;
+    if (url !== undefined) await attempt(`http:${url}`, async () => {
+      accept({ identity: `http:${url}`, source: "http", value: await this.fetchManifest(url, signal) });
+    });
+
+    // Pods of a source that cannot be read right now keep running.
+    for (const [key, pod] of this.activePods) {
+      const identity = this.podSources.get(key);
+      if (identity === undefined || desired.has(key) ||
+        !failedSources.some((failed) => identity === failed || identity.startsWith(failed + sep))) continue;
+      desired.set(key, pod);
+      identities.set(key, identity);
+    }
+    this.podSources.clear();
+    for (const [key, identity] of identities) this.podSources.set(key, identity);
     return desired;
   }
 
-  private async readSources(signal: AbortSignal): Promise<StaticPodSource[]> {
-    const sources: StaticPodSource[] = [];
-    if (this.manifestPath !== undefined) {
-      let entry;
-      try {
-        entry = await stat(this.manifestPath);
-      } catch (error) {
-        if (record(error)?.code === "ENOENT") entry = undefined;
-        else throw error;
-      }
-      if (entry?.isDirectory()) {
-        const files = await readdir(this.manifestPath, { withFileTypes: true });
-        for (const file of files.filter((candidate) => !candidate.name.startsWith(".")).sort((left, right) => left.name.localeCompare(right.name))) {
-          if (!file.isFile() && !file.isSymbolicLink()) continue;
-          const path = resolve(this.manifestPath, file.name);
-          const target = await stat(path);
-          if (!target.isFile()) continue;
-          sources.push({ identity: `file:${path}`, source: "file", value: await readFile(path, "utf8") });
-        }
-      } else if (entry?.isFile()) {
-        sources.push({ identity: `file:${this.manifestPath}`, source: "file", value: await readFile(this.manifestPath, "utf8") });
-      } else if (entry !== undefined) {
-        throw new Error(`static Pod manifest path ${JSON.stringify(this.manifestPath)} is not a regular file or directory`);
-      }
+  private async manifestFiles(path: string): Promise<string[]> {
+    let entry;
+    try { entry = await stat(path); }
+    catch (error) {
+      if (record(error)?.code === "ENOENT") return [];
+      throw error;
     }
-    if (this.manifestUrl !== undefined) {
-      const timeout = AbortSignal.timeout(this.requestTimeoutMs);
-      const requestSignal = AbortSignal.any([signal, timeout]);
-      const response = await fetch(this.manifestUrl, {
-        headers: this.manifestUrlHeaders,
-        signal: requestSignal,
-        cache: "no-store",
-      });
-      if (!response.ok) throw new Error(`static Pod URL returned HTTP ${response.status}`);
-      sources.push({ identity: `http:${this.manifestUrl}`, source: "http", value: await response.text() });
+    if (entry.isFile()) return [path];
+    if (!entry.isDirectory()) throw new Error(`static Pod manifest path ${JSON.stringify(path)} is not a regular file or directory`);
+    return (await readdir(path, { withFileTypes: true }))
+      .filter((file) => !file.name.startsWith(".") && (file.isFile() || file.isSymbolicLink()))
+      .map((file) => resolve(path, file.name)).sort((left, right) => left.localeCompare(right));
+  }
+
+  private async readManifest(path: string): Promise<string | undefined> {
+    try { return (await stat(path)).isFile() ? await readFile(path, "utf8") : undefined; }
+    catch (error) {
+      if (record(error)?.code === "ENOENT") return undefined;
+      throw error;
     }
-    return sources;
+  }
+
+  private async fetchManifest(url: string, signal: AbortSignal): Promise<string> {
+    const response = await fetch(url, {
+      headers: this.manifestUrlHeaders,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(this.requestTimeoutMs)]),
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`static Pod URL returned HTTP ${response.status}`);
+    return response.text();
   }
 
   private decodeSource(source: StaticPodSource): unknown[] {

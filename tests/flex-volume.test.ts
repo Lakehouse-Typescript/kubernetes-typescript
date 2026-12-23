@@ -94,7 +94,7 @@ test("FlexVolume validates source options and resolves platform driver paths", (
   assert.throws(() => normalizeObject(pod({}), pods, "ns"), invalid("spec.volumes[0].flexVolume.driver"));
   assert.throws(() => normalizeObject(pod({ driver: driverName, options: { "x.k8s.io/key": "v" } }), pods, "ns"),
     invalid("spec.volumes[0].flexVolume.options[x.k8s.io/key]"));
-  assert.throws(() => normalizeObject({ metadata: { name: "pv" }, spec: { flexVolume: {} } }, volumes),
+  assert.throws(() => normalizeObject({ metadata: { name: "pv" }, spec: { flexVolume: {} } }, volumes, undefined),
     invalid("spec.flexVolume.driver"));
   assert.doesNotThrow(() => normalizeObject(pod({ driver: driverName, options: { "example.com/key": "v" } }), pods, "ns"));
   assert.equal(flexDriverDirectory(driverName), "example.com~storage");

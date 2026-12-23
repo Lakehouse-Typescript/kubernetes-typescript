@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { WebSocket } from "ws";
 import { parsePodLogOptions } from "../src/api/pod-log-options.js";
+import type { KubernetesObject } from "../src/api/types.js";
 import { openContainerLogs } from "../src/node/container-logs.js";
 import { rotateContainerLog } from "../src/node/container-log-rotation.js";
 import { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
@@ -100,8 +101,8 @@ test("a non-following tail stays within its record limit while the file grows", 
 
 test("node log requests validate Pod identity, container status and log paths", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pod-runtime-log-validation-"));
-  const current: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", name: "web", namespace: "default" },
-    spec: { nodeName: "worker", containers: [] }, status: "malformed" };
+  const current = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid", name: "web", namespace: "default" },
+    spec: { nodeName: "worker", containers: [] }, status: "malformed" } as unknown as KubernetesObject;
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     nodeName: "worker", podLogsDirectory: directory,
     api: { async get() { return current; } },

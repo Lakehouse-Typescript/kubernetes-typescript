@@ -127,6 +127,8 @@ export async function saveEtcdSnapshot(options: EtcdSnapshotOptions): Promise<Sn
     file = undefined;
     // Publish atomically without replacing an existing backup.
     await link(part, options.path);
+    const directory = await open(dirname(options.path), "r");
+    try { await directory.sync(); } finally { await directory.close(); }
     return { ...info, revision, version };
   } finally {
     options.signal?.removeEventListener("abort", cancel);

@@ -21,6 +21,16 @@ test("deprecated built-in APIs warn and record metrics and audit annotations", {
     assert.equal(old.headers.get("warning"),
       '299 - "resource.k8s.io/v1beta1 ResourceClaim is deprecated in v1.35+, unavailable in v1.38+"');
     await old.text();
+    const warned = await fetch(base + "/apis/resource.k8s.io/v1beta1/namespaces/default/resourceclaims?fieldValidation=Warn", {
+      method: "POST",
+      headers: { authorization: "Bearer admin-token", "content-type": "application/json" },
+      body: JSON.stringify({ apiVersion: "resource.k8s.io/v1beta1", kind: "ResourceClaim",
+        metadata: { name: "warned-claim" }, unknownField: "warning" }),
+    });
+    assert.equal(warned.status, 201, await warned.clone().text());
+    assert.match(warned.headers.get("warning") ?? "", /deprecated in v1\.35\+/);
+    assert.match(warned.headers.get("warning") ?? "", /unknown field/);
+    await warned.text();
     const status = await request("/apis/resource.k8s.io/v1beta1/namespaces/default/resourceclaims/missing/status");
     assert.equal(status.status, 404);
     assert.match(status.headers.get("warning") ?? "", /deprecated in v1\.35/);

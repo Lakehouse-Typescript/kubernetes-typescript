@@ -23,7 +23,7 @@ test("volume attribute classes stay protected while referenced by volumes or cla
   const snapshots = structuredClone(objects);
   snapshots.find((object) => object.metadata.name === "stale")!.metadata.uid = "old-uid";
   const controller = new PersistentVolumeController(store, registry) as unknown as {
-    reconcileVolumeAttributesClassProtection(resource: typeof classes, classes: KubernetesObject[], volumes: KubernetesObject[],
+    reconcileVolumeAttributesClassProtection(resource: typeof classes, existing: KubernetesObject[], volumes: KubernetesObject[],
       claims: KubernetesObject[], signal: AbortSignal): Promise<void>;
   };
   try {

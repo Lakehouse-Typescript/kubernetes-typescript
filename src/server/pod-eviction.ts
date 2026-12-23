@@ -97,6 +97,8 @@ interface AdmittedEviction extends PreparedEviction {
   effectiveDryRun: boolean;
 }
 
+const maxPendingEvictionAttempts = 20;
+
 interface EvictionBudgetState {
   currentPod: KubernetesObject;
   matchedBudget: KubernetesObject | undefined;
@@ -149,8 +151,11 @@ async function prepareEviction(options: EvictionOptions): Promise<PreparedEvicti
     throw new ApiError("BadRequest", "Pod eviction requires a namespaced Pod path");
   }
   const warnings: string[] = [];
+  const body = await readBody(request);
   const normalized = validateOpenApiObject(
-    await readBody(request),
+    // policy/v1beta1 is no longer served, but its identical Eviction remains a valid request body.
+    isRecord(body) ? { ...body, kind: body.kind || "Eviction",
+      apiVersion: body.apiVersion === "policy/v1beta1" ? "policy/v1" : body.apiVersion || "policy/v1" } : body,
     "io.k8s.api.policy.v1.Eviction",
     "Eviction",
     name,
@@ -273,12 +278,43 @@ async function checkDisruptionBudget(options: EvictionOptions, eviction: Admitte
   return { currentPod, matchedBudget, addResourceVersionPrecondition };
 }
 
-function tooManyRequests(matchedBudget: KubernetesObject | undefined): ApiError {
+const integer = (value: unknown): number => typeof value === "number" ? value : 0;
+
+function budgetViolation(message: string, retryAfterSeconds?: number): ApiError {
   return new ApiError("TooManyRequests", "Cannot evict pod as it would violate the pod's disruption budget.", {
-    ...(matchedBudget?.metadata.name === undefined ? {} : { name: String(matchedBudget.metadata.name) }),
-    kind: "PodDisruptionBudget",
-    retryAfterSeconds: 1,
+    ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
+    causes: [{ reason: "DisruptionBudget", message }],
   });
+}
+
+/** The error for a budget whose controller has not caught up yet, which is worth retrying. */
+export function budgetBeingProcessed(name: string): ApiError {
+  return budgetViolation(`The disruption budget ${name} is still being processed by the server.`, 10);
+}
+
+/** Throws when the budget's status does not allow another eviction. */
+export function checkBudgetAllowsEviction(name: string, generation: number, status: Record<string, unknown>): void {
+  if (integer(status.observedGeneration) < generation) throw budgetBeingProcessed(name);
+  const forbidden = (reason: string, explanation: string): ApiError => new ApiError("Forbidden",
+    `poddisruptionbudgets.policy ${JSON.stringify(name)} is forbidden: ${reason}`, {
+      name, group: "policy", kind: "poddisruptionbudgets",
+      causes: [{ reason: "DisruptionBudget", message: `The disruption budget ${name} does not allow evicting pods currently: ${explanation}` }],
+    });
+  const allowed = integer(status.disruptionsAllowed);
+  if (allowed < 0) throw forbidden("pdb disruptions allowed is negative", "pdb disruptions allowed is negative");
+  if (isRecord(status.disruptedPods) && Object.keys(status.disruptedPods).length > 2_000) {
+    throw forbidden("DisruptedPods map too big - too many evictions not confirmed by PDB controller",
+      "too many pending evictions not confirmed by PDB controller");
+  }
+  if (allowed > 0) return;
+  const condition = (Array.isArray(status.conditions) ? status.conditions.filter(isRecord) : [])
+    .find((entry) => entry.type === "DisruptionAllowed" && entry.status === "False" && typeof entry.message === "string" && entry.message !== "");
+  const healthy = integer(status.currentHealthy), desired = integer(status.desiredHealthy);
+  const denied = `The disruption budget ${name} does not allow evicting pods currently`;
+  // The health counts cannot be trusted while the budget fails to sync.
+  if (condition?.reason === "SyncFailed") throw budgetViolation(`${denied} because it failed sync: ${String(condition.message)}`);
+  if (healthy <= desired) throw budgetViolation(`The disruption budget ${name} needs ${desired} healthy pods and has ${healthy} currently`);
+  throw budgetViolation(condition === undefined ? denied : `${denied} (${String(condition.reason)}): ${String(condition.message)}`);
 }
 
 async function markDisruptionTarget(
@@ -333,7 +369,7 @@ async function deleteEvictedPod(options: EvictionOptions, eviction: AdmittedEvic
       return;
     } catch (error) {
       if (!(error instanceof ApiError) || error.reason !== "Conflict") throw error;
-      if (bindBudgetVersion) throw tooManyRequests(budget.matchedBudget);
+      if (bindBudgetVersion) throw budget.matchedBudget === undefined ? error : budgetBeingProcessed(budget.matchedBudget.metadata.name ?? "");
       if (clientVersion != null || attempt >= 15) throw error;
       const current = await options.store.get(resource, namespace, name);
       if (current === undefined || current.metadata.uid !== latestPod.metadata.uid ||
@@ -345,7 +381,19 @@ async function deleteEvictedPod(options: EvictionOptions, eviction: AdmittedEvic
 export async function evictPod(options: EvictionOptions): Promise<void> {
   const prepared = await prepareEviction(options);
   const admitted = await admitEviction(options, prepared);
-  const budget = await checkDisruptionBudget(options, admitted);
-  await deleteEvictedPod(options, admitted, budget);
+  const { preconditions } = admitted.finalDeleteOptions;
+  const clientVersion = isRecord(preconditions) ? preconditions.resourceVersion : undefined;
+  for (let attempt = 1; ; attempt += 1) {
+    const budget = await checkDisruptionBudget(options, admitted);
+    try {
+      await deleteEvictedPod(options, admitted, budget);
+      break;
+    } catch (error) {
+      // A Pending Pod skipped the budget, so a changed Pod has to be checked again before it is deleted.
+      const skippedBudget = budget.addResourceVersionPrecondition && budget.matchedBudget === undefined;
+      if (!skippedBudget || clientVersion != null || attempt >= maxPendingEvictionAttempts ||
+        !(error instanceof ApiError) || error.reason !== "Conflict") throw error;
+    }
+  }
   options.sendAccepted(options.response, admitted.warnings, options.admissionWarnings);
 }

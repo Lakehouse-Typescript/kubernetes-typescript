@@ -1,8 +1,8 @@
-import { ApiError, notFound, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
+import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { storageKeyGroup, storageKeyVersion } from "./resource-key.js";
 import { cloneObject, isKubernetesObject, type KubernetesObject } from "../api/types.js";
-import { cloneStoredObject } from "./clone-stored-object.js";
+import { cloneStoredObject, markDecodedObject } from "./clone-stored-object.js";
 import type {
   ObjectStore,
   StoreChange,
@@ -13,15 +13,17 @@ import type {
   StoreListPageOptions,
   StoreListProjection,
   StoreTransactionOperation,
+  StoreUpdateOptions,
   StoreWatchEvent,
   WatchOptions,
   WatchSubscription,
 } from "./object-store.js";
-import { compareListKeys, compareListObjects, encodedListKey, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged, WatchProjectionError } from "./object-store.js";
+import { compareListKeys, compareListObjects, encodedListKey, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged, WatchProjectionError } from "./object-store.js";
 import type { StorageValueTransformer } from "./storage-encryption.js";
-import { EtcdHttpTransport, type EtcdTlsFiles } from "./etcd-http-transport.js";
+import { EtcdEndpointPool } from "./etcd-endpoints.js";
+import { EtcdHttpTransport, etcdRequestFailure, type EtcdTlsFiles } from "./etcd-http-transport.js";
 import { eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
-import { objectSizeSampleLimit } from "./object-size.js";
+import { clonePageObject, objectSizeSampleLimit, rememberObjectByteSize } from "./object-size.js";
 import { EtcdCompactor } from "./etcd-compactor.js";
 import { createWatchQueue } from "./watch-queue.js";
 import { ResourceWatchHub } from "./resource-watch-hub.js";
@@ -56,17 +58,74 @@ interface EtcdWatchResponse {
   header?: EtcdHeader;
   created?: boolean;
   canceled?: boolean;
+  // More events of the same revision follow in the next response.
+  fragment?: boolean;
   compact_revision?: string;
   cancel_reason?: string;
   events?: EtcdWatchEvent[];
 }
 
-interface WatchDecodeCache {
-  last?: { key: string; revision: string; object: KubernetesObject };
+interface EtcdTransactionResponse {
+  header?: EtcdHeader;
+  succeeded?: boolean;
+  responses?: Array<{ response_range?: EtcdRangeResponse }>;
 }
 
-// Retain at most one small decoded value for an owned projection.
+interface StorageWrite {
+  type: StoreTransactionOperation["type"];
+  resource: ResourceDefinition;
+  namespace: string | undefined;
+  name: string;
+  key: string;
+  object: KubernetesObject;
+  // The mod revision an update or deletion replaces.
+  expected?: string;
+  // The value to store. Deletions and unchanged updates have none.
+  encoded?: string;
+  // The stored version of an update that changes nothing.
+  unchanged?: KubernetesObject;
+}
+
+type WriteOutcome = { state: "applied"; revision: string } | { state: "rejected" | "pending" | "unknown" };
+
+// The events already delivered from the newest revision. A reconnect replays that revision from its start.
+interface WatchPosition {
+  revision: bigint;
+  delivered: number;
+  seen: number;
+  // Consecutive attempts that could not read the next event.
+  failures: number;
+}
+
 const maxCachedWatchValueLength = 64 * 1024;
+const maxCachedWatchValues = 1_024;
+const maxCachedWatchLength = 4 * 1024 * 1024;
+
+// An event repeats the previous value of its object. Reuse the version decoded for the event before it.
+export class WatchDecodeCache {
+  private readonly values = new Map<string, { revision: string; object: KubernetesObject; length: number }>();
+  private length = 0;
+
+  get({ key, mod_revision: modRevision }: EtcdKeyValue): KubernetesObject | undefined {
+    const cached = key === undefined ? undefined : this.values.get(key);
+    return cached !== undefined && cached.revision === modRevision ? cached.object : undefined;
+  }
+
+  set({ key, mod_revision: modRevision, value }: EtcdKeyValue, object: KubernetesObject): void {
+    this.delete(key);
+    if (key === undefined || modRevision === undefined || value === undefined || value.length > maxCachedWatchValueLength) return;
+    this.values.set(key, { revision: modRevision, object, length: value.length });
+    this.length += value.length;
+    while (this.values.size > maxCachedWatchValues || this.length > maxCachedWatchLength) this.delete(this.values.keys().next().value);
+  }
+
+  delete(key: string | undefined): void {
+    const cached = key === undefined ? undefined : this.values.get(key);
+    if (key === undefined || cached === undefined) return;
+    this.values.delete(key);
+    this.length -= cached.length;
+  }
+}
 
 interface WatchEventSink {
   push(event: StoreWatchEvent): boolean;
@@ -101,9 +160,26 @@ export interface EtcdV3ObjectStoreOptions {
   tls?: EtcdTlsFiles;
   eventTtlSeconds?: number;
   compactionIntervalMs?: number;
+  // How often an endpoint with open watches is checked while it serves no other requests.
+  watchProbeIntervalMs?: number;
+  watchProbeTimeoutMs?: number;
 }
 
 class MissingEtcdLeaseError extends Error {}
+
+// The connection failed after a write was sent, so etcd may or may not have applied it.
+class UnknownWriteOutcomeError extends Error {}
+
+const connectTimeoutMs = 5_000;
+const outcomeTimeoutMs = 10_000;
+const maxWriteAttempts = 3;
+const maxDeleteAttempts = 16;
+// etcd reports progress on idle watches every ten minutes. Replace a stream that misses it.
+const watchIdleTimeoutMs = 15 * 60 * 1_000;
+// Retry a value that cannot be read for about three seconds, then report it to the watch client.
+const maxUnreadableWatchAttempts = 6;
+const watchHeadersTimeoutMs = 10_000;
+const maxSharedReplayRevisions = 2_000n;
 
 type EventLease = { id: string; expiresAt: number; uses: number };
 const storageRangePageSize = 1_000;
@@ -157,6 +233,9 @@ function mapEtcdError(message: string, status = 503): ApiError {
   if (/future revision/i.test(message)) {
     return new ApiError("Timeout", "resourceVersion is not available", {}, 504);
   }
+  if (/request is too large|message larger than max/i.test(message)) {
+    return new ApiError("RequestEntityTooLarge", "the object is too large to store: " + message);
+  }
   if (/no space|database space exceeded/i.test(message)) {
     return new EtcdStorageQuotaError();
   }
@@ -169,8 +248,39 @@ function mapEtcdError(message: string, status = 503): ApiError {
   return new ApiError("ServiceUnavailable", "etcd request failed: " + message, {}, status);
 }
 
+// Whether an error response shows that etcd did not apply the request. Timeouts, leader
+// changes and shutdowns can interrupt a proposal that is committed afterward.
+function rejectedByEtcd(message: string, status: number): boolean {
+  return status < 500 && status !== 408 && status !== 499 || /no leader|no space|space exceeded/i.test(message);
+}
+
+function watchOverflow(): ApiError {
+  return new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
+}
+
 class EtcdStorageQuotaError extends ApiError {
   constructor() { super("ServiceUnavailable", "etcd storage quota exceeded"); }
+}
+
+function alreadyExists({ resource, name }: StorageWrite): ApiError {
+  return new ApiError("AlreadyExists", resource.kind + " " + name + " already exists", { name, kind: resource.kind });
+}
+
+function storageRevision(value: string | undefined, resource: ResourceDefinition, name: string): string {
+  if (value !== undefined && /^\d+$/.test(value)) return value;
+  throw new ApiError("Conflict", "metadata.resourceVersion must be a valid etcd revision", { name, kind: resource.kind });
+}
+
+function storedVersion(object: KubernetesObject, resourceVersion: string): KubernetesObject {
+  const stored = cloneObject(object);
+  stored.metadata.resourceVersion = resourceVersion;
+  return stored;
+}
+
+function precondition(write: StorageWrite): Record<string, unknown> {
+  return write.type === "create"
+    ? { key: encodeBytes(write.key), target: "CREATE", create_revision: "0", result: "EQUAL" }
+    : { key: encodeBytes(write.key), target: "MOD", mod_revision: write.expected, result: "EQUAL" };
 }
 
 export class EtcdV3ObjectStore implements ObjectStore {
@@ -187,7 +297,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
   private readonly podSnapshotBatches = new Map<string, PodSnapshotBatch>();
   private eventLease: EventLease | undefined;
   private eventLeaseQueue: Promise<void> = Promise.resolve();
-  private nextEndpoint = 0;
+  private readonly pool: EtcdEndpointPool;
   private initialized = false;
   private closed = false;
   private lastWatchErrorLoggedAt = Number.NEGATIVE_INFINITY;
@@ -208,6 +318,10 @@ export class EtcdV3ObjectStore implements ObjectStore {
     this.transformer = options.transformer;
     this.eventTtlSeconds = validateEventTtlSeconds(options.eventTtlSeconds);
     this.transport = new EtcdHttpTransport(this.endpoints, options.tls);
+    this.pool = new EtcdEndpointPool(this.endpoints, {
+      probe: (endpoint, signal) => this.probe(endpoint, signal),
+      probeIntervalMs: options.watchProbeIntervalMs ?? 30_000, probeTimeoutMs: options.watchProbeTimeoutMs ?? 10_000,
+    });
     this.compactor = new EtcdCompactor((path, body, signal) => this.request(path, body, signal), options.compactionIntervalMs);
   }
 
@@ -229,6 +343,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     this.podSnapshotBatches.clear();
     for (const hub of this.resourceWatches.values()) hub.close();
     for (const close of this.directWatches) close();
+    this.pool.close();
     await this.compactor.close();
     await this.transport.close();
     await this.transformer?.close?.();
@@ -310,7 +425,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
       sort_order: "ASCEND", sort_target: "KEY",
       ...(requested === undefined ? {} : { revision: requested.toString() }),
     }, requested?.toString(), options.signal);
-    const items = await Promise.all((response.kvs ?? []).map((keyValue) => this.decodeObject(keyValue)));
+    const items = await Promise.all((response.kvs ?? []).map((keyValue) => this.decodeObject(keyValue, true)));
     items.sort(compareListObjects);
     const count = response.count === undefined ? undefined : Number(response.count);
     return {
@@ -340,27 +455,37 @@ export class EtcdV3ObjectStore implements ObjectStore {
     const rangeEnd = prefixRangeEnd(prefix);
     const items: KubernetesObject[] = [];
     const entries: Array<{ order: string; object: KubernetesObject }> = [];
-    let key = encodeBytes(prefix);
     let snapshotRevision = requested;
-    while (true) {
-      const response = await this.listRangeRequest({
+    const read = (key: string): Promise<EtcdRangeResponse> => {
+      const page = this.listRangeRequest({
         key, range_end: rangeEnd, limit: String(storageRangePageSize), sort_order: "ASCEND", sort_target: "KEY",
         ...(snapshotRevision === undefined ? {} : { revision: snapshotRevision }),
       }, snapshotRevision, signal);
+      // Decoding the page before it may fail first.
+      page.catch(() => undefined);
+      return page;
+    };
+    let next: Promise<EtcdRangeResponse> | undefined = read(encodeBytes(prefix));
+    while (next !== undefined) {
+      const response: EtcdRangeResponse = await next;
+      next = undefined;
       snapshotRevision ??= revision(response.header?.revision);
       const values = response.kvs ?? [];
+      if (response.more) {
+        const lastKey = values.at(-1)?.key;
+        if (lastKey === undefined || snapshotRevision === "0") throw mapEtcdError("etcd returned an incomplete list page");
+        // Use the stored key so pagination remains correct even if metadata differs.
+        // etcd reads the next page while this one is decoded.
+        next = read(Buffer.concat([decodeBytesBuffer(lastKey), Buffer.from([0])]).toString("base64"));
+      }
       const objects = await Promise.all(values.map((value) => this.decodeObject(value)));
       for (const object of objects) {
         if (projection === undefined) items.push(object);
         else entries.push({ order: encodedListKey(object.metadata.namespace ?? "", object.metadata.name ?? ""),
           object: projectStoreObject(object, projection) });
       }
-      if (!response.more) break;
-      const lastKey = values.at(-1)?.key;
-      if (lastKey === undefined || snapshotRevision === "0") throw mapEtcdError("etcd returned an incomplete list page");
-      // Use the stored key so pagination remains correct even if metadata differs.
-      key = Buffer.concat([decodeBytesBuffer(lastKey), Buffer.from([0])]).toString("base64");
     }
+    snapshotRevision ??= "0";
     if (projection !== undefined) {
       entries.sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
       return { revision: snapshotRevision, items: entries.map((entry) => entry.object) };
@@ -405,68 +530,32 @@ export class EtcdV3ObjectStore implements ObjectStore {
   }
 
   async create(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject> {
-    const name = object.metadata.name;
-    if (typeof name !== "string" || name.length === 0) {
-      throw new ApiError("Invalid", "metadata.name is required");
-    }
-    const namespace = resource.namespaced ? object.metadata.namespace : undefined;
-    const key = this.objectKey(resource, namespace, name);
-    const encodedObject = await this.encodeObject(object, key);
-    const response = await this.eventTransaction<{ header?: EtcdHeader; succeeded?: boolean }>(async () => ({
-      compare: [{ key: encodeBytes(key), target: "CREATE", create_revision: "0", result: "EQUAL" }],
-      success: [await this.putRequest(resource, key, encodedObject)],
-      failure: [],
-    }));
-    if (response.succeeded !== true) {
-      throw new ApiError("AlreadyExists", resource.kind + " " + name + " already exists", {
-        name,
-        kind: resource.kind,
-      });
-    }
-    const stored = cloneObject(object);
-    stored.metadata.resourceVersion = revision(response.header?.revision);
-    return stored;
+    const write = this.storageWrite("create", resource, object);
+    write.encoded = await this.encodeObject(object, write.key);
+    const committed = await this.commit([write]);
+    if (committed === undefined) throw alreadyExists(write);
+    return storedVersion(object, committed);
   }
 
   async update(
     resource: ResourceDefinition,
     object: KubernetesObject,
     expectedResourceVersion?: string,
+    options?: StoreUpdateOptions,
   ): Promise<KubernetesObject> {
-    const name = object.metadata.name;
-    if (typeof name !== "string" || name.length === 0) {
-      throw new ApiError("Invalid", "metadata.name is required");
+    let expected = expectedResourceVersion ?? object.metadata.resourceVersion;
+    let previous = options?.previous;
+    if (expected === undefined) {
+      const { namespace, name } = this.storageWrite("update", resource, object);
+      previous = await this.get(resource, namespace, name);
+      if (previous === undefined) throw notFound(resource.kind, name, namespace);
+      expected = previous.metadata.resourceVersion;
     }
-    const namespace = resource.namespaced ? object.metadata.namespace : undefined;
-    const key = this.objectKey(resource, namespace, name);
-    const current = expectedResourceVersion === undefined
-      ? await this.get(resource, namespace, name)
-      : undefined;
-    if (expectedResourceVersion === undefined && current === undefined) {
-      throw notFound(resource.kind, name, namespace);
-    }
-    const expected = expectedResourceVersion ?? current?.metadata.resourceVersion;
-    if (expected === undefined || !/^\d+$/.test(expected)) {
-      throw new ApiError("Conflict", "metadata.resourceVersion must be a valid etcd revision", {
-        name,
-        kind: resource.kind,
-      });
-    }
-    const encodedObject = await this.encodeObject(object, key);
-    const response = await this.eventTransaction<{ header?: EtcdHeader; succeeded?: boolean }>(async () => ({
-      compare: [{ key: encodeBytes(key), target: "MOD", mod_revision: expected, result: "EQUAL" }],
-      success: [await this.putRequest(resource, key, encodedObject)],
-      failure: [],
-    }));
-    if (response.succeeded !== true) {
-      throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-        name,
-        kind: resource.kind,
-      });
-    }
-    const stored = cloneObject(object);
-    stored.metadata.resourceVersion = revision(response.header?.revision);
-    return stored;
+    const write = this.storageWrite("update", resource, object, expected);
+    const [updated] = await this.write([write], [previous]);
+    if (updated !== undefined) return updated;
+    if (await this.get(resource, write.namespace, write.name) === undefined) throw notFound(resource.kind, write.name, write.namespace);
+    throw objectModified(resource.kind, write.name);
   }
 
   async delete(
@@ -475,90 +564,190 @@ export class EtcdV3ObjectStore implements ObjectStore {
     name: string,
     expectedResourceVersion?: string,
   ): Promise<KubernetesObject> {
-    const key = this.objectKey(resource, namespace, name);
-    const current = await this.get(resource, namespace, name);
-    if (current === undefined) throw notFound(resource.kind, name, namespace);
-    const expected = expectedResourceVersion ?? current.metadata.resourceVersion;
-    if (expected === undefined || !/^\d+$/.test(expected)) {
-      throw new ApiError("Conflict", "metadata.resourceVersion must be a valid etcd revision", {
-        name,
-        kind: resource.kind,
-      });
+    for (let attempt = 1; ; attempt++) {
+      const current = await this.get(resource, namespace, name);
+      if (current === undefined) throw notFound(resource.kind, name, namespace);
+      const expected = expectedResourceVersion ?? current.metadata.resourceVersion;
+      const committed = await this.commit([{
+        type: "delete", resource, namespace, name, key: this.objectKey(resource, namespace, name), object: current,
+        expected: storageRevision(expected, resource, name),
+      }]);
+      if (committed !== undefined) {
+        current.metadata.resourceVersion = committed;
+        return current;
+      }
+      // Without a requested version, another writer changing the object does not stop its deletion.
+      if (expectedResourceVersion !== undefined || attempt === maxDeleteAttempts) throw objectModified(resource.kind, name);
     }
-    const response = await this.request<{ header?: EtcdHeader; succeeded?: boolean }>("/v3/kv/txn", {
-      compare: [{ key: encodeBytes(key), target: "MOD", mod_revision: expected, result: "EQUAL" }],
-      success: [{ request_delete_range: { key: encodeBytes(key), prev_kv: true } }],
-      failure: [],
-    });
-    if (response.succeeded !== true) {
-      throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-        name,
-        kind: resource.kind,
-      });
-    }
-    current.metadata.resourceVersion = revision(response.header?.revision);
-    return current;
   }
 
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
     if (operations.length === 0) return [];
     const keys = new Set<string>();
-    const prepared = await Promise.all(operations.map(async (operation) => {
-      const name = operation.object.metadata.name;
-      if (typeof name !== "string" || name.length === 0) {
-        throw new ApiError("Invalid", "metadata.name is required");
-      }
-      const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
-      if (operation.resource.namespaced && typeof namespace !== "string") {
+    const writes = operations.map((operation) => {
+      const write = this.storageWrite(operation.type, operation.resource, operation.object,
+        operation.type === "create" ? undefined : operation.expectedResourceVersion);
+      if (operation.resource.namespaced && typeof write.namespace !== "string") {
         throw new ApiError("Invalid", "metadata.namespace is required");
       }
-      const key = this.objectKey(operation.resource, namespace, name);
-      if (keys.has(key)) throw new ApiError("Invalid", "a storage transaction cannot modify the same object more than once");
-      keys.add(key);
-      const compare = operation.type === "create"
-        ? { key: encodeBytes(key), target: "CREATE", create_revision: "0", result: "EQUAL" }
-        : { key: encodeBytes(key), target: "MOD", mod_revision: operation.expectedResourceVersion, result: "EQUAL" };
-      const encoded = operation.type === "delete" ? undefined : await this.encodeObject(operation.object, key);
-      return { operation, compare, key, encoded };
-    }));
-    const response = await this.eventTransaction<{ header?: EtcdHeader; succeeded?: boolean }>(async () => ({
-      compare: prepared.map((entry) => entry.compare),
-      success: await Promise.all(prepared.map(({ operation, key, encoded }) => encoded === undefined
-        ? { request_delete_range: { key: encodeBytes(key), prev_kv: true } }
-        : this.putRequest(operation.resource, key, encoded))),
-      failure: [],
-    }));
-    if (response.succeeded !== true) {
-      for (const { operation } of prepared) {
-        const name = operation.object.metadata.name as string;
-        const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
-        const current = await this.get(operation.resource, namespace, name);
-        if (operation.type === "create") {
-          if (current !== undefined) {
-            throw new ApiError("AlreadyExists", operation.resource.kind + " " + name + " already exists", {
-              name,
-              kind: operation.resource.kind,
-            });
-          }
-          continue;
-        }
-        if (current === undefined) throw notFound(operation.resource.kind, name, namespace);
-        if (current.metadata.resourceVersion !== operation.expectedResourceVersion) {
-          throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-            name,
-            kind: operation.resource.kind,
-          });
-        }
-      }
-      throw new ApiError("Conflict", "storage transaction preconditions changed; retry the request");
-    }
-
-    const committedRevision = revision(response.header?.revision);
-    return prepared.map(({ operation }) => {
-      const stored = cloneObject(operation.object);
-      stored.metadata.resourceVersion = committedRevision;
-      return stored;
+      if (keys.has(write.key)) throw new ApiError("Invalid", "a storage transaction cannot modify the same object more than once");
+      keys.add(write.key);
+      return write;
     });
+    const results = await this.write(writes, operations.map((operation) => operation.type === "update" ? operation.previous : undefined));
+    if (results.length > 0) return results;
+    for (const write of writes) {
+      const current = await this.get(write.resource, write.namespace, write.name);
+      if (write.type === "create") {
+        if (current !== undefined) throw alreadyExists(write);
+        continue;
+      }
+      if (current === undefined) throw notFound(write.resource.kind, write.name, write.namespace);
+      if (current.metadata.resourceVersion !== write.expected) throw objectModified(write.resource.kind, write.name);
+    }
+    throw new ApiError("Conflict", "storage transaction preconditions changed; retry the request");
+  }
+
+  private storageWrite(
+    type: StorageWrite["type"], resource: ResourceDefinition, object: KubernetesObject, expected?: string,
+  ): StorageWrite {
+    const name = object.metadata.name;
+    if (typeof name !== "string" || name.length === 0) throw new ApiError("Invalid", "metadata.name is required");
+    const namespace = resource.namespaced ? object.metadata.namespace : undefined;
+    return { type, resource, namespace, name, key: this.objectKey(resource, namespace, name), object,
+      ...(expected === undefined ? {} : { expected: storageRevision(expected, resource, name) }) };
+  }
+
+  // Returns no results when a precondition no longer holds.
+  private async write(writes: StorageWrite[], previous: Array<KubernetesObject | undefined>): Promise<KubernetesObject[]> {
+    if (!await this.confirmUnchanged(writes, previous)) return [];
+    const changed = writes.filter((write) => write.unchanged === undefined);
+    let committed = "0";
+    if (changed.length > 0) {
+      await Promise.all(changed.map(async (write) => {
+        if (write.type !== "delete") write.encoded = await this.encodeObject(write.object, write.key);
+      }));
+      const revision = await this.commit(writes);
+      if (revision === undefined) return [];
+      committed = revision;
+    }
+    return writes.map((write) => write.unchanged ?? storedVersion(write.object, committed));
+  }
+
+  // Find the updates that would store what etcd already has. The read confirms the stored value,
+  // its version and its encryption key at one revision, so the hint itself need not be trusted.
+  private async confirmUnchanged(writes: StorageWrite[], previous: Array<KubernetesObject | undefined>): Promise<boolean> {
+    const candidates = writes.filter((write, index) => {
+      const hint = previous[index];
+      return write.type === "update" && hint !== undefined && storedObjectsEqual(hint, write.object);
+    });
+    if (candidates.length === 0) return true;
+    const response = await this.request<EtcdTransactionResponse>("/v3/kv/txn", {
+      compare: writes.map(precondition),
+      success: candidates.map((write) => ({ request_range: { key: encodeBytes(write.key) } })),
+      failure: [],
+    });
+    if (response.succeeded !== true) return false;
+    await Promise.all(candidates.map(async (write, index) => {
+      const stored = response.responses?.[index]?.response_range?.kvs?.[0];
+      if (stored?.value === undefined || await this.usesOutdatedEncryption(stored.value, write.key)) return;
+      const object = await this.decodeObject(stored);
+      if (storedObjectsEqual(object, write.object)) write.unchanged = object;
+    }));
+    return true;
+  }
+
+  private async usesOutdatedEncryption(value: string, key: string): Promise<boolean> {
+    const transformer = this.transformer;
+    if (transformer === undefined) return false;
+    const encoded = decodeBytesBuffer(value);
+    return await (transformer.isStale?.(encoded, key) ?? transformer.requiresMigration(encoded, key));
+  }
+
+  // Returns the committed revision, or undefined when a precondition no longer holds.
+  private async commit(writes: StorageWrite[]): Promise<string | undefined> {
+    // An object version is replaced only once, so repeating a transaction that names one cannot
+    // apply it twice. Repeating a creation could restore an object that was deleted in between.
+    const repeatable = writes.some((write) => write.type !== "create");
+    const started = Date.now();
+    for (let attempt = 1; ; attempt++) {
+      let failure: unknown;
+      try {
+        const response = await this.eventTransaction<EtcdTransactionResponse>(async () => ({
+          compare: writes.map(precondition),
+          success: await Promise.all(writes.filter((write) => write.unchanged === undefined).map((write) => write.encoded === undefined
+            ? { request_delete_range: { key: encodeBytes(write.key), prev_kv: true } }
+            : this.putRequest(write.resource, write.key, write.encoded))),
+          failure: [],
+        }));
+        if (response.succeeded === true) return revision(response.header?.revision);
+        if (attempt === 1) return undefined;
+      } catch (error) {
+        if (attempt === 1 && !(error instanceof UnknownWriteOutcomeError)) throw error;
+        failure = error;
+      }
+      // An earlier attempt may have been applied. Ask storage instead of reporting its result as a conflict.
+      const outcome = await this.writeOutcome(writes);
+      if (outcome.state === "applied") return outcome.revision;
+      if (outcome.state === "rejected") return undefined;
+      if (outcome.state === "unknown" || !repeatable || attempt === maxWriteAttempts || Date.now() - started >= this.requestTimeoutMs) {
+        throw new ApiError("Timeout", "etcd did not confirm the write, which may still have been applied; read the object before retrying" +
+          (failure instanceof Error ? ": " + failure.message : ""));
+      }
+    }
+  }
+
+  private async writeOutcome(writes: StorageWrite[]): Promise<WriteOutcome> {
+    const signal = AbortSignal.timeout(Math.min(this.requestTimeoutMs, outcomeTimeoutMs));
+    let pending = false;
+    try {
+      // The transaction is atomic, so one conclusive write decides for all of them. A missing
+      // object says little about who deleted it, so look at deletions last.
+      for (const write of [...writes].sort((left, right) => Number(left.type === "delete") - Number(right.type === "delete"))) {
+        if (write.unchanged !== undefined) continue;
+        const outcome = await this.singleWriteOutcome(write, signal);
+        if (outcome.state === "applied" || outcome.state === "rejected") return outcome;
+        pending ||= outcome.state === "pending";
+      }
+    } catch {
+      return { state: "unknown" };
+    }
+    return { state: pending ? "pending" : "unknown" };
+  }
+
+  private async singleWriteOutcome(write: StorageWrite, signal: AbortSignal): Promise<WriteOutcome> {
+    const latest = await this.readKey(write.key, signal);
+    let stored = latest.stored;
+    if (write.type === "create") {
+      // A missing object may have been created and deleted already, or its creation may still be in flight.
+      if (stored === undefined) return { state: "unknown" };
+      const applied: WriteOutcome = { state: "applied", revision: revision(stored.create_revision) };
+      if (stored.value === write.encoded) return applied;
+      if (stored.create_revision === stored.mod_revision) return { state: "rejected" };
+      const uid = write.object.metadata.uid;
+      if (typeof uid !== "string" || uid === "") return { state: "unknown" };
+      return (await this.decodeObject(stored)).metadata.uid === uid ? applied : { state: "rejected" };
+    }
+    if (stored?.mod_revision === write.expected) return { state: "pending" };
+    if (write.type === "delete") {
+      if (stored === undefined) return { state: "applied", revision: latest.revision };
+      return { state: BigInt(revision(stored.create_revision)) > BigInt(write.expected ?? 0) ? "unknown" : "rejected" };
+    }
+    // Another writer may have replaced the object since. Its first version after the expected one is decisive.
+    for (let step = 0; stored?.mod_revision !== undefined && step < 16; step++) {
+      if (stored.value === write.encoded) return { state: "applied", revision: stored.mod_revision };
+      const before: { stored?: EtcdKeyValue } = await this.readKey(write.key, signal, (BigInt(stored.mod_revision) - 1n).toString());
+      if (before.stored?.mod_revision === write.expected) return { state: "rejected" };
+      stored = before.stored;
+    }
+    return { state: "unknown" };
+  }
+
+  private async readKey(key: string, signal: AbortSignal, atRevision?: string): Promise<{ stored?: EtcdKeyValue; revision: string }> {
+    const response = await this.request<EtcdRangeResponse>("/v3/kv/range", {
+      key: encodeBytes(key), ...(atRevision === undefined ? {} : { revision: atRevision }),
+    }, signal);
+    return { stored: response.kvs?.[0], revision: revision(response.header?.revision) };
   }
 
   async watch(options: WatchOptions): Promise<WatchSubscription> {
@@ -582,7 +771,10 @@ export class EtcdV3ObjectStore implements ObjectStore {
       if (lastRevision > currentRevision) {
         throw tooLargeResourceVersion(lastRevision, currentRevision);
       }
-      canStartSharedWatch = lastRevision === currentRevision;
+      // A shared watch may replay a short gap. A long one would delay the watches that join it.
+      canStartSharedWatch = lastRevision === currentRevision ||
+        lastRevision > 0n && currentRevision - lastRevision <= maxSharedReplayRevisions &&
+        !this.resourceWatches.has(this.collectionPrefix(options.resource)) && await this.isRetained(lastRevision, options.signal);
     } else {
       lastRevision = BigInt(await this.currentRevision(options.signal));
     }
@@ -606,7 +798,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
             allowBookmarks: true, bookmarkCompleteRevisions: true },
           upstream, upstream.signal, () => upstream.isClosed,
           (nextRevision) => { if (nextRevision > upstreamRevision) upstreamRevision = nextRevision; },
-          () => upstreamRevision, (error) => upstream.fail(error), () => upstream.reuseDecodedValues,
+          () => upstreamRevision, (error) => upstream.fail(error), true,
         );
       }
       const subscription = hub?.subscribe(options, lastRevision);
@@ -633,11 +825,29 @@ export class EtcdV3ObjectStore implements ObjectStore {
 
     this.directWatches.add(close);
 
-    void this.consumeWatch(options, queue, controller.signal, () => closed, (nextRevision) => {
+    // Progress keeps the resume point of a quiet watch ahead of compaction, even when the client
+    // does not ask for bookmarks.
+    const sink: WatchEventSink = options.allowBookmarks ? queue : { push: (event) => event.type === "BOOKMARK" || queue.push(event) };
+    void this.consumeWatch({ ...options, allowBookmarks: true,
+      bookmarkCompleteRevisions: options.allowBookmarks === true && options.bookmarkCompleteRevisions === true,
+    }, sink, controller.signal, () => closed, (nextRevision) => {
       if (lastRevision === undefined || nextRevision > lastRevision) lastRevision = nextRevision;
     }, () => lastRevision, fail);
 
     return { initial, resourceVersion: watchResourceVersion, events: queue, close };
+  }
+
+  // Whether etcd still has the events after this revision.
+  private async isRetained(atRevision: bigint, signal?: AbortSignal): Promise<boolean> {
+    try {
+      await this.request("/v3/kv/range", {
+        key: encodeBytes(this.prefix + "/"), revision: atRevision.toString(), limit: "1", keys_only: true,
+      }, signal);
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.reason === "Gone") return false;
+      throw error;
+    }
   }
 
   private watchSnapshot(options: WatchOptions): Promise<StoreList> {
@@ -712,7 +922,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
         }
         const projection = request.projection;
         request.items.push(projection !== undefined ? projectStoreObject(object, projection) :
-          request === node.lastFull ? object : cloneStoredObject(object));
+          request === node.lastFull ? object : clonePageObject(object));
       }
       if (remaining === 0) return false;
     }, () => {
@@ -761,44 +971,54 @@ export class EtcdV3ObjectStore implements ObjectStore {
     saveRevision: (revision: bigint) => void,
     getLastRevision: () => bigint | undefined,
     fail: (error: unknown) => void,
-    reuseSharedDecodes?: () => boolean,
+    copiesEvents = false,
   ): Promise<void> {
     let delayMs = 100;
     const key = this.collectionPrefix(options.resource, options.namespace);
+    const position: WatchPosition = { revision: 0n, delivered: 0, seen: 0, failures: 0 };
     while (!isClosed()) {
+      const attempt = new AbortController();
+      const idle = setTimeout(() => attempt.abort(new Error("etcd watch received no progress")), watchIdleTimeoutMs);
+      idle.unref();
+      const startRevision = getLastRevision();
+      const { revision: startPosition, delivered: startDelivered } = position;
+      const progressed = (): boolean => getLastRevision() !== startRevision ||
+        position.revision !== startPosition || position.delivered !== startDelivered;
+      const openedAt = Date.now();
       try {
-        const attempt = new AbortController();
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
         try {
-          const startRevision = getLastRevision();
-          const response = await this.openWatch(key, startRevision, AbortSignal.any([signal, attempt.signal]), options.allowBookmarks === true);
+          position.seen = 0;
+          const response = await this.openWatch(key, startRevision, AbortSignal.any([signal, attempt.signal]), options.allowBookmarks === true, attempt);
           if (response.body === null) throw mapEtcdError("etcd watch response has no body");
           reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          const decodeCache: WatchDecodeCache | undefined = this.transformer === undefined &&
-            (options.projectedObjectsOwned === true || reuseSharedDecodes !== undefined) ? {} : undefined;
-          const activeDecodeCache = (): WatchDecodeCache | undefined => {
-            if (reuseSharedDecodes?.() !== false) return decodeCache;
-            if (decodeCache !== undefined) decodeCache.last = undefined;
-            return undefined;
+          // Reusing a decoded version is safe only when consumers cannot change it.
+          const decodeCache = this.transformer === undefined && (options.projectedObjectsOwned === true || copiesEvents) ?
+            new WatchDecodeCache() : undefined;
+          // Search only new bytes for the end of a line. Large events arrive in many chunks.
+          const partial: Buffer[] = [];
+          const processLine = async (): Promise<void> => {
+            const line = (partial.length === 1 ? partial[0]! : Buffer.concat(partial)).toString("utf8").trim();
+            partial.length = 0;
+            if (line !== "") await this.processWatchMessage(line, options, queue, saveRevision, getLastRevision, decodeCache, position);
           };
-          let buffered = "";
           while (!isClosed()) {
-            const chunk = await reader.read();
-            if (chunk.value?.byteLength) delayMs = 100;
-            buffered += decoder.decode(chunk.value, { stream: !chunk.done });
-            let lineBreak = buffered.indexOf("\n");
-            while (lineBreak >= 0) {
-              const line = buffered.slice(0, lineBreak).trim();
-              buffered = buffered.slice(lineBreak + 1);
-              if (line !== "") await this.processWatchMessage(line, options, queue, saveRevision, getLastRevision, activeDecodeCache());
-              lineBreak = buffered.indexOf("\n");
+            const { done, value } = await reader.read();
+            if (done) break;
+            idle.refresh();
+            const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            let start = 0;
+            for (let end = chunk.indexOf(10); end >= 0 && !isClosed(); end = chunk.indexOf(10, start)) {
+              partial.push(chunk.subarray(start, end));
+              start = end + 1;
+              await processLine();
             }
-            if (chunk.done) break;
+            if (start < chunk.length) partial.push(chunk.subarray(start));
           }
-          if (buffered.trim() !== "") await this.processWatchMessage(buffered.trim(), options, queue, saveRevision, getLastRevision, activeDecodeCache());
+          if (partial.length > 0 && !isClosed()) await processLine();
           if (!isClosed()) throw new Error("etcd watch stream ended");
         } finally {
+          clearTimeout(idle);
           // A decode, projection, or queue error may leave the response unread.
           // Abort this attempt before reconnecting so its socket is released.
           attempt.abort();
@@ -813,6 +1033,10 @@ export class EtcdV3ObjectStore implements ObjectStore {
           fail(error);
           return;
         }
+        if (position.failures >= maxUnreadableWatchAttempts) {
+          fail(new ApiError("InternalError", "the watch cannot read a stored event: " + (error instanceof Error ? error.message : String(error))));
+          return;
+        }
         const now = Date.now();
         if (!(error instanceof Error && error.name === "AbortError") && now - this.lastWatchErrorLoggedAt >= 60_000) {
           this.lastWatchErrorLoggedAt = now;
@@ -825,6 +1049,8 @@ export class EtcdV3ObjectStore implements ObjectStore {
             ...(code === undefined ? {} : { code }),
           });
         }
+        // An endpoint that accepts a watch and then drops it must not be retried without a pause.
+        if (progressed() || now - openedAt >= 5_000) delayMs = 100;
         await waitForAbort(signal, delayMs);
         delayMs = Math.min(delayMs * 2, 5_000);
       }
@@ -838,6 +1064,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     saveRevision: (revision: bigint) => void,
     getLastRevision: () => bigint | undefined,
     decodeCache?: WatchDecodeCache,
+    position: WatchPosition = { revision: 0n, delivered: 0, seen: 0, failures: 0 },
   ): Promise<void> {
     let envelope: { result?: EtcdWatchResponse } & EtcdWatchResponse;
     try {
@@ -858,116 +1085,134 @@ export class EtcdV3ObjectStore implements ObjectStore {
       const last = getLastRevision();
       if (progress > 0n && (last === undefined || progress >= last)) {
         if (!queue.push({ type: "BOOKMARK", revision: progress.toString() })) {
-          throw new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
+          throw watchOverflow();
         }
         saveRevision(progress);
       }
     }
-    // A transaction can emit several events at one revision. Commit the resume point only
-    // after the whole response has entered the queue, so a failed decode can be replayed.
-    let newestRevision: bigint | undefined;
-    const project = (object: KubernetesObject): KubernetesObject => options.metadataFields === undefined ? object :
-      projectObjectMetadata(object, options.metadataFields);
-    for (const event of result.events ?? []) {
-      const eventRevision = BigInt(revision(event.kv?.mod_revision, result.header?.revision ?? "0"));
-      if (event.type === "DELETE") {
-        const previousKv = event.prev_kv;
-        if (previousKv === undefined) {
-          throw new ApiError("Gone", "watch deletion is missing its previous object; reconnect and relist the resource");
+    // A transaction can emit several events at one revision. Move the resume point only past
+    // complete revisions, and count the events delivered from the newest one. A replay then
+    // neither misses nor repeats an event.
+    let completed: bigint | undefined;
+    try {
+      for (const event of result.events ?? []) {
+        const eventRevision = BigInt(revision(event.kv?.mod_revision, result.header?.revision ?? "0"));
+        if (eventRevision < position.revision) continue;
+        if (eventRevision > position.revision) {
+          if (position.seen > 0) completed = position.revision;
+          position.revision = eventRevision;
+          position.delivered = position.seen = 0;
         }
-        const cached = decodeCache?.last;
-        const original = cached !== undefined && cached.key === previousKv.key && cached.revision === previousKv.mod_revision ?
-          cached.object : await this.decodeObject(previousKv);
-        if (decodeCache !== undefined) decodeCache.last = undefined;
-        if (options.podNodeName === undefined || podNodeNameFor(original) === options.podNodeName) {
-          const previous = project(original);
-          // A live projector reads its input and returns owned output or receives
-          // a copy at the projection boundary. Only the revision needs a copy here.
-          const object = options.projectLiveChange === undefined ? cloneStoredObject(previous) :
-            { ...previous, metadata: { ...previous.metadata } };
-          if (options.metadataFields === undefined || options.metadataFields.includes("resourceVersion")) {
-            object.metadata.resourceVersion = eventRevision.toString();
-          }
-          const change: StoreChange = { type: "DELETED", revision: eventRevision.toString(), object, previous };
-          const projected = options.projectLiveChange === undefined ? change :
-            projectWatchChange(change, options.projectLiveChange, options.projectedObjectsOwned === true, options.podNodeName);
-          if (projected !== undefined && !queue.push(projected)) {
-            throw new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
-          }
+        if (++position.seen <= position.delivered) continue;
+        try {
+          await this.deliverWatchEvent(event, eventRevision, options, queue, decodeCache);
+        } catch (error) {
+          position.failures++;
+          throw error;
         }
-      } else {
-        // The JSON gateway may omit PUT, the default value of the protobuf enum.
-        if ((event.type !== undefined && event.type !== "PUT") || event.kv === undefined) {
-          throw mapEtcdError("etcd returned an invalid watch event");
-        }
-        const object = await this.decodeObject(event.kv);
-        const cached = decodeCache?.last;
-        const previousKv = event.prev_kv;
-        const previous = previousKv === undefined ? undefined :
-          cached !== undefined && cached.key === previousKv.key && cached.revision === previousKv.mod_revision ?
-            cached.object : await this.decodeObject(previousKv);
-        const change: StoreChange = {
-          type: event.kv.create_revision === event.kv.mod_revision ? "ADDED" : "MODIFIED",
-          revision: eventRevision.toString(), object, ...(previous === undefined ? {} : { previous }),
-        };
-        if (watchMatchesPodNode(change, options.podNodeName) &&
-          (!options.metadataChangesOnly || watchMetadataChanged(change, options.metadataFields))) {
-          let projected: StoreChange | undefined = change;
-          if (options.projectLiveChange !== undefined) {
-            projected = projectWatchChange(change, options.projectLiveChange, options.projectedObjectsOwned === true, options.podNodeName);
-          } else {
-            change.object = project(object);
-            if (previous !== undefined) change.previous = project(previous);
-          }
-          if (projected !== undefined && !queue.push(projected)) throw new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
-        }
-        if (decodeCache !== undefined) {
-          const { key, mod_revision: revision, value } = event.kv;
-          decodeCache.last = key !== undefined && revision !== undefined && value !== undefined && value.length <= maxCachedWatchValueLength ?
-            { key, revision, object } : undefined;
-        }
+        position.delivered = position.seen;
+        position.failures = 0;
       }
-      if (newestRevision === undefined || eventRevision > newestRevision) newestRevision = eventRevision;
+      if (!result.fragment && position.seen > 0 && (result.events?.length ?? 0) > 0) completed = position.revision;
+    } finally {
+      if (completed !== undefined) saveRevision(completed);
     }
-    if (newestRevision !== undefined) {
-      saveRevision(newestRevision);
-      // etcd watch responses contain complete revisions unless fragmentation is requested.
-      const completed = newestRevision.toString();
-      if (options.allowBookmarks && options.bookmarkCompleteRevisions &&
-        !(queue.completeRevision?.(completed) ?? queue.push({ type: "BOOKMARK", revision: completed }))) {
-        throw new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
-      }
+    if (completed !== undefined && options.allowBookmarks && options.bookmarkCompleteRevisions &&
+      !(queue.completeRevision?.(completed.toString()) ?? queue.push({ type: "BOOKMARK", revision: completed.toString() }))) {
+      throw watchOverflow();
     }
   }
 
-  private async openWatch(key: string, startRevision: bigint | undefined, signal: AbortSignal, progressNotify: boolean): Promise<Response> {
+  private async deliverWatchEvent(
+    event: EtcdWatchEvent, eventRevision: bigint, options: WatchOptions, queue: WatchEventSink, decodeCache: WatchDecodeCache | undefined,
+  ): Promise<void> {
+    const project = (object: KubernetesObject): KubernetesObject => options.metadataFields === undefined ? object :
+      projectObjectMetadata(object, options.metadataFields);
+    const previousKv = event.prev_kv;
+    if (event.type === "DELETE") {
+      if (previousKv === undefined) {
+        throw new ApiError("Gone", "watch deletion is missing its previous object; reconnect and relist the resource");
+      }
+      const original = decodeCache?.get(previousKv) ?? await this.decodeWatchedObject(previousKv);
+      decodeCache?.delete(previousKv.key);
+      if (options.podNodeName !== undefined && podNodeNameFor(original) !== options.podNodeName) return;
+      const previous = project(original);
+      // A live projector reads its input and returns owned output or receives
+      // a copy at the projection boundary. Only the revision needs a copy here.
+      const object = options.projectLiveChange === undefined ? cloneStoredObject(previous) :
+        { ...previous, metadata: { ...previous.metadata } };
+      if (options.metadataFields === undefined || options.metadataFields.includes("resourceVersion")) {
+        object.metadata.resourceVersion = eventRevision.toString();
+      }
+      const change: StoreChange = { type: "DELETED", revision: eventRevision.toString(), object, previous };
+      const projected = options.projectLiveChange === undefined ? change :
+        projectWatchChange(change, options.projectLiveChange, options.projectedObjectsOwned === true, options.podNodeName);
+      if (projected !== undefined && !queue.push(projected)) throw watchOverflow();
+      return;
+    }
+    // The JSON gateway may omit PUT, the default value of the protobuf enum.
+    if ((event.type !== undefined && event.type !== "PUT") || event.kv === undefined) {
+      throw mapEtcdError("etcd returned an invalid watch event");
+    }
+    const created = event.kv.create_revision === event.kv.mod_revision;
+    // Filters need the previous version to report objects that leave a selection.
+    if (!created && previousKv === undefined) {
+      throw new ApiError("Gone", "watch update is missing its previous object; reconnect and relist the resource");
+    }
+    const previous = previousKv === undefined ? undefined : decodeCache?.get(previousKv) ?? await this.decodeWatchedObject(previousKv);
+    const object = await this.decodeWatchedObject(event.kv);
+    decodeCache?.set(event.kv, object);
+    const change: StoreChange = {
+      type: created ? "ADDED" : "MODIFIED", revision: eventRevision.toString(), object, ...(previous === undefined ? {} : { previous }),
+    };
+    if (!watchMatchesPodNode(change, options.podNodeName) ||
+      options.metadataChangesOnly && !watchMetadataChanged(change, options.metadataFields)) return;
+    let projected: StoreChange | undefined = change;
+    if (options.projectLiveChange !== undefined) {
+      projected = projectWatchChange(change, options.projectLiveChange, options.projectedObjectsOwned === true, options.podNodeName);
+    } else {
+      change.object = project(object);
+      if (previous !== undefined) change.previous = project(previous);
+    }
+    if (projected !== undefined && !queue.push(projected)) throw watchOverflow();
+  }
+
+  private async openWatch(
+    key: string, startRevision: bigint | undefined, signal: AbortSignal, progressNotify: boolean, attempt?: AbortController,
+  ): Promise<Response> {
     const request: Record<string, unknown> = {
       key: encodeBytes(key),
       range_end: prefixRangeEnd(key),
       prev_kv: true,
+      // One response can otherwise hold more events than a string can store.
+      fragment: true,
       ...(progressNotify ? { progress_notify: true } : {}),
     };
     if (startRevision !== undefined) request.start_revision = (startRevision + 1n).toString();
-    let lastError: unknown;
-    const endpoint = this.endpoints[this.nextEndpoint++ % this.endpoints.length] ?? this.endpoints[0];
-    if (endpoint === undefined) throw mapEtcdError("no etcd endpoint is configured");
+    const endpoint = this.pool.watchCandidate();
+    // Register first, so an endpoint that stops answering also ends requests that are still waiting for it.
+    const stream = attempt === undefined ? undefined : this.pool.watch(endpoint, (error) => attempt.abort(error));
+    if (stream !== undefined) attempt?.signal.addEventListener("abort", stream.release, { once: true });
     try {
       const response = await this.transport.fetch(endpoint + "/v3/watch", {
         method: "POST",
-        headers: this.headers(),
+        // Ask a member that loses its leader to end the watch instead of leaving it silent.
+        headers: { ...this.headers(), "grpc-metadata-hasleader": "true" },
         body: JSON.stringify({ create_request: request }),
         signal,
-        headersTimeoutMs: this.requestTimeoutMs,
+        connectTimeoutMs,
+        headersTimeoutMs: Math.min(this.requestTimeoutMs, watchHeadersTimeoutMs),
       }, true);
       if (!response.ok) {
         throw mapEtcdError(parseErrorText(await response.text()), response.status);
       }
+      stream?.opened();
       return response;
     } catch (error) {
-      lastError = error;
+      if (!signal.aborted && (!(error instanceof ApiError) || error.reason === "ServiceUnavailable")) this.pool.failed(endpoint);
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      throw error instanceof ApiError ? error : mapEtcdError(String(error));
     }
-    if (lastError instanceof Error && lastError.name === "AbortError") throw lastError;
-    throw lastError instanceof ApiError ? lastError : mapEtcdError(String(lastError));
   }
 
   private async putRequest(resource: ResourceDefinition, key: string, encoded: string): Promise<Record<string, unknown>> {
@@ -1003,7 +1248,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     for (let attempt = 0; ; attempt += 1) {
       const body = await build();
       try {
-        return await this.request<T>("/v3/kv/txn", body);
+        return await this.request<T>("/v3/kv/txn", body, undefined, true);
       } catch (error) {
         if (!(error instanceof MissingEtcdLeaseError) || attempt >= 2) throw error;
         this.eventLease = undefined;
@@ -1011,37 +1256,55 @@ export class EtcdV3ObjectStore implements ObjectStore {
     }
   }
 
-  private async request<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  private async request<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal, write = false): Promise<T> {
     let lastError: unknown;
-    for (let attempt = 0; attempt < this.endpoints.length; attempt += 1) {
+    const endpoints = this.pool.candidates();
+    const encodedBody = JSON.stringify(body);
+    for (let attempt = 0; attempt < endpoints.length; attempt += 1) {
       signal?.throwIfAborted();
-      const endpoint = this.endpoints[this.nextEndpoint++ % this.endpoints.length];
-      if (endpoint === undefined) continue;
+      const endpoint = endpoints[attempt]!;
+      let rejected = false;
       try {
-        const response = await this.transport.fetch(endpoint + path, {
-          method: "POST",
-          headers: this.headers(),
-          body: JSON.stringify(body),
-          signal: signal === undefined ? AbortSignal.timeout(this.requestTimeoutMs) :
-            AbortSignal.any([signal, AbortSignal.timeout(this.requestTimeoutMs)]),
+        const { status, text } = await this.transport.send(endpoint + path, {
+          headers: this.headers(), body: encodedBody, signal, timeoutMs: this.requestTimeoutMs, connectTimeoutMs,
         });
-        const text = await response.text();
-        if (!response.ok) {
+        if (status > 299) {
           const message = parseErrorText(text);
+          rejected = rejectedByEtcd(message, status);
           if (/requested lease not found/i.test(message)) throw new MissingEtcdLeaseError(message);
-          throw mapEtcdError(message, response.status);
+          throw mapEtcdError(message, status);
         }
-        return JSON.parse(text) as T;
+        const result = JSON.parse(text) as T;
+        // A member without a quorum still answers serializable reads.
+        if (body.serializable !== true) this.pool.succeeded(endpoint);
+        return result;
       } catch (error) {
         signal?.throwIfAborted();
         if (error instanceof MissingEtcdLeaseError) throw error;
         if (error instanceof ApiError && error.reason !== "ServiceUnavailable") throw error;
+        if (!rejected || error instanceof Error && /no leader/i.test(error.message)) this.pool.failed(endpoint);
+        const failure = etcdRequestFailure(error);
+        if (write && !rejected && failure?.sent !== false) {
+          throw new UnknownWriteOutcomeError(error instanceof Error ? error.message : String(error), { cause: error });
+        }
+        // etcd can close an idle connection just before a request reuses it.
+        if (!write && endpoints.length === 1 && failure?.reusedConnection && (error as NodeJS.ErrnoException).code === "ECONNRESET") {
+          endpoints.push(endpoint);
+        }
         lastError = error;
       }
     }
     const message = lastError instanceof Error ? lastError.message : String(lastError ?? "no etcd endpoint is available");
     if (lastError instanceof EtcdStorageQuotaError) throw lastError;
     throw new ApiError("ServiceUnavailable", "etcd is unavailable: " + message);
+  }
+
+  private async probe(endpoint: string, signal: AbortSignal): Promise<void> {
+    const { status, text } = await this.transport.send(endpoint + "/v3/kv/range", {
+      headers: this.headers(), signal, timeoutMs: this.requestTimeoutMs, connectTimeoutMs,
+      body: JSON.stringify({ key: encodeBytes(this.prefix + "/"), limit: "1", keys_only: true }),
+    });
+    if (status >= 500) throw mapEtcdError(parseErrorText(text), status);
   }
 
   private headers(): Record<string, string> {
@@ -1063,14 +1326,14 @@ export class EtcdV3ObjectStore implements ObjectStore {
   }
 
   private async encodeObject(object: KubernetesObject, key: string): Promise<string> {
-    const stored = cloneObject(object);
+    const stored = { ...object, metadata: { ...object.metadata } };
     delete stored.metadata.resourceVersion;
     const plaintext = Buffer.from(JSON.stringify(stored), "utf8");
     const encoded = this.transformer === undefined ? plaintext : await this.transformer.encode(plaintext, key);
     return encodeBytes(encoded);
   }
 
-  private async decodeObject(keyValue: EtcdKeyValue): Promise<KubernetesObject> {
+  private async decodeObject(keyValue: EtcdKeyValue, measured = false): Promise<KubernetesObject> {
     if (keyValue.value === undefined) throw mapEtcdError("etcd returned a key without an object value");
     if (this.transformer !== undefined && keyValue.key === undefined) {
       throw mapEtcdError("etcd returned an encrypted object without its key");
@@ -1083,11 +1346,20 @@ export class EtcdV3ObjectStore implements ObjectStore {
       const decoded: unknown = JSON.parse(plaintext.toString("utf8"));
       if (!isKubernetesObject(decoded)) throw new Error("stored value is not a Kubernetes object");
       object = decoded;
+      if (measured) rememberObjectByteSize(object, plaintext.byteLength);
     } catch (error) {
       const detail = error instanceof Error ? ": " + error.message : "";
       throw mapEtcdError("etcd contains an unreadable Kubernetes object" + detail);
     }
     object.metadata.resourceVersion = revision(keyValue.mod_revision);
+    return object;
+  }
+
+  // Watched objects are measured by every queue and copied for every consumer.
+  // Record what decoding already shows about them.
+  private async decodeWatchedObject(keyValue: EtcdKeyValue): Promise<KubernetesObject> {
+    const object = await this.decodeObject(keyValue, true);
+    markDecodedObject(object);
     return object;
   }
 

@@ -3,13 +3,18 @@ import { KeyedReconcileQueue } from "./keyed-reconcile-queue.js";
 import { PodLabelIndex } from "./pod-label-index.js";
 import { EndpointPodNodeIndex, projectEndpointPod, projectEndpointPodChange } from "./endpoint-pod.js";
 import { serviceEndpointSelector, ServiceSelectorIndex } from "./service-selector-index.js";
-import { record } from "../api/json.js";
+import { ControllerEventRecorder } from "./controller-event-recorder.js";
+import { planEndpointSlices, recycleEndpointSlices, type EndpointGroup } from "./endpoint-slice-plan.js";
+import { portsKey, repackSubsets, truncateSubsets, type EndpointSubset } from "./endpoint-subsets.js";
+import { EndpointTopologyHints, nodeReady, nodeZone, topologyHintsEnabled } from "./endpoint-topology-hints.js";
+import { EndpointTriggerTimes, TRIGGER_TIME_ANNOTATION } from "./endpoint-trigger-time.js";
+import { record, records } from "../api/json.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
-import type { ResourceRegistry } from "../api/resources.js";
-import type { KubernetesObject, OwnerReference } from "../api/types.js";
+import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
+import type { KubernetesObject, ObjectMeta, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import type { StoreChange } from "../storage/object-store.js";
 
@@ -20,6 +25,9 @@ const HEADLESS_SERVICE_LABEL = "service.kubernetes.io/headless";
 const ENDPOINTS_CONTROLLER_NAME = "endpoint-controller";
 const ENDPOINT_SLICE_CONTROLLER_NAME = "endpointslice-controller.k8s.io";
 const MAX_ENDPOINTS_PER_SLICE = 100;
+const MAX_ENDPOINTS_CAPACITY = 1_000;
+const OVER_CAPACITY_ANNOTATION = "endpoints.kubernetes.io/over-capacity";
+const LEADER_ANNOTATION = "control-plane.alpha.kubernetes.io/leader";
 
 type RecordValue = Record<string, unknown>;
 type AddressType = "IPv4" | "IPv6";
@@ -232,16 +240,6 @@ function endpointPort(servicePort: RecordValue, port: number | undefined): Recor
   return result;
 }
 
-function endpointPortsKey(ports: RecordValue[]): string {
-  const ordered = [...ports].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
-  return JSON.stringify(ordered.map((port) => [
-    stringValue(port.name) ?? "",
-    typeof port.port === "number" ? port.port : null,
-    stringValue(port.protocol) ?? "TCP",
-    stringValue(port.appProtocol) ?? null,
-  ]));
-}
-
 function serviceOwnerReferences(service: KubernetesObject): OwnerReference[] {
   const name = objectName(service);
   const uid = stringValue(service.metadata.uid);
@@ -276,17 +274,30 @@ function endpointSliceLabels(service: KubernetesObject): Record<string, string> 
 }
 
 function endpointsLabels(service: KubernetesObject): Record<string, string> {
+  const labels = stringMap(service.metadata.labels);
+  delete labels[HEADLESS_SERVICE_LABEL];
   const clusterIP = record(service.spec)?.clusterIP;
   return {
-    ...serviceLabels(service),
+    ...labels,
     ...(clusterIP === undefined || clusterIP === null || clusterIP === "" || clusterIP === "None" ? { [HEADLESS_SERVICE_LABEL]: "" } : {}),
     [ENDPOINTS_MANAGED_BY_LABEL]: ENDPOINTS_CONTROLLER_NAME,
   };
 }
 
+function managedSlice(slice: KubernetesObject): boolean {
+  return stringMap(slice.metadata.labels)[ENDPOINT_SLICE_MANAGED_BY_LABEL] === ENDPOINT_SLICE_CONTROLLER_NAME;
+}
+
+function setAnnotation(metadata: ObjectMeta, key: string, value: string | undefined): void {
+  if (value !== undefined) metadata.annotations = { ...metadata.annotations, [key]: value };
+  else if (metadata.annotations?.[key] !== undefined) {
+    metadata.annotations = { ...metadata.annotations };
+    delete metadata.annotations[key];
+  }
+}
+
 function podTargetReference(pod: KubernetesObject): RecordValue {
   return {
-    apiVersion: "v1",
     kind: "Pod",
     name: objectName(pod) ?? "",
     namespace: objectNamespace(pod) ?? "",
@@ -324,6 +335,7 @@ function endpointSliceEndpoint(
   service: KubernetesObject,
   ips: string[],
   nodesByName: ReadonlyMap<string, KubernetesObject>,
+  topologyHints: boolean,
 ): RecordValue {
   const spec = record(pod.spec) ?? {};
   const terminating = podIsTerminating(pod);
@@ -334,7 +346,7 @@ function endpointSliceEndpoint(
   const zone = stringValue(record(node?.metadata.labels)?.["topology.kubernetes.io/zone"]);
   const hostname = endpointHostname(pod, service);
   const ready = publishNotReady || serving && !terminating;
-  const distribution = stringValue(record(service.spec)?.trafficDistribution);
+  const distribution = topologyHints ? undefined : stringValue(record(service.spec)?.trafficDistribution);
   const preferClose = distribution === "PreferClose" || distribution === "PreferSameZone" || distribution === "PreferSameNode";
   const zoneHint = ready && preferClose && zone !== undefined && zone !== "" ? [{ name: zone }] : undefined;
   const nodeHint = ready && distribution === "PreferSameNode" && nodeName !== undefined && nodeName !== ""
@@ -381,55 +393,32 @@ function podShouldBeInEndpoints(pod: KubernetesObject, includeTerminating: boole
   return includeTerminating || !podIsTerminating(pod);
 }
 
-function endpointAddressKey(ip: string, uid: string | undefined): string {
-  return ip + "\0" + (uid === undefined ? "0" : "1" + uid);
-}
-
-function endpointSubsets(service: KubernetesObject, pods: KubernetesObject[]): RecordValue[] {
+function endpointSubsets(service: KubernetesObject, pods: KubernetesObject[]): EndpointSubset[] {
   const spec = record(service.spec) ?? {};
   const publishNotReady = spec.publishNotReadyAddresses === true;
   const family = legacyAddressType(service, pods);
-  const groups = new Map<string, {
-    ports: RecordValue[];
-    addresses: RecordValue[];
-    notReadyAddresses: RecordValue[];
-    addressKeys?: Set<string>;
-    notReadyKeys?: Set<string>;
-  }>();
+  const groups = new Map<string, EndpointSubset>();
   const rawPorts = Array.isArray(spec.ports) ? spec.ports : [];
   const headlessWithoutPorts = rawPorts.length === 0 && spec.clusterIP === "None";
 
-  const addAddress = (ports: RecordValue[], pod: KubernetesObject, ip: string): void => {
-    const key = endpointPortsKey(ports);
+  const addAddress = (ports: RecordValue[], pod: KubernetesObject, address: RecordValue): void => {
+    const key = portsKey(ports);
     let group = groups.get(key);
     if (group === undefined) {
       group = { ports, addresses: [], notReadyAddresses: [] };
       groups.set(key, group);
     }
-    const address = legacyEndpointAddress(pod, service, ip);
     const ready = publishNotReady || podIsReady(pod) && !podIsTerminating(pod);
-    const target = ready ? group.addresses : group.notReadyAddresses;
-    let keys = ready ? group.addressKeys : group.notReadyKeys;
-    if (keys === undefined && target.length >= 32) {
-      keys = new Set(target.map((current) => endpointAddressKey(String(current.ip), stringValue(record(current.targetRef)?.uid))));
-      if (ready) group.addressKeys = keys;
-      else group.notReadyKeys = keys;
-    }
-    const uid = stringValue(record(address.targetRef)?.uid);
-    if (keys !== undefined) {
-      const key = endpointAddressKey(ip, uid);
-      if (keys.has(key)) return;
-      keys.add(key);
-    } else if (target.some((current) => current.ip === ip && record(current.targetRef)?.uid === uid)) return;
-    target.push(address);
+    (ready ? group.addresses : group.notReadyAddresses).push(address);
   };
 
   for (const pod of pods) {
     if (!podShouldBeInEndpoints(pod, publishNotReady)) continue;
     const ip = podAddresses(pod).find((address) => address.addressType === family)?.ip;
     if (ip === undefined) continue;
+    const address = legacyEndpointAddress(pod, service, ip);
     if (headlessWithoutPorts) {
-      addAddress([], pod, ip);
+      addAddress([], pod, address);
       continue;
     }
     for (const rawPort of rawPorts) {
@@ -437,84 +426,88 @@ function endpointSubsets(service: KubernetesObject, pods: KubernetesObject[]): R
       if (servicePort === undefined) continue;
       const port = servicePortNumber(servicePort, pod);
       if (port === undefined) continue;
-      addAddress([endpointPort(servicePort, port)], pod, ip);
+      addAddress([endpointPort(servicePort, port)], pod, address);
     }
   }
 
-  return [...groups.values()]
-    .filter((group) => group.addresses.length > 0 || group.notReadyAddresses.length > 0)
-    .map((group) => ({
-      addresses: group.addresses,
-      notReadyAddresses: group.notReadyAddresses,
-      ports: group.ports,
-    }));
+  return repackSubsets([...groups.values()]).map(({ ports, addresses }) => ({
+    addresses: addresses.filter(({ ready }) => ready).map(({ value }) => value),
+    notReadyAddresses: addresses.filter(({ ready }) => !ready).map(({ value }) => value),
+    ports,
+  }));
 }
 
-function endpointSlices(
+// Group the endpoints of one address type by the ports that their Pods serve.
+function endpointGroups(
   service: KubernetesObject,
   pods: KubernetesObject[],
   nodesByName: ReadonlyMap<string, KubernetesObject>,
-): KubernetesObject[] {
-  const name = objectName(service);
-  const namespace = objectNamespace(service);
-  if (name === undefined || namespace === undefined) return [];
-  const desired: KubernetesObject[] = [];
-
-  for (const addressType of serviceAddressTypes(service)) {
-    const groups = new Map<string, { ports: RecordValue[]; endpoints: RecordValue[] }>();
-    for (const pod of pods) {
-      if (!podShouldBeInEndpoints(pod, true)) continue;
-      const podSpec = record(pod.spec) ?? {};
-      const nodeName = stringValue(podSpec.nodeName);
-      const node = nodeName === undefined ? undefined : nodesByName.get(nodeName);
-      if (node === undefined && record(service.spec)?.publishNotReadyAddresses !== true) continue;
-      const ips = podAddresses(pod)
-        .filter((address) => address.addressType === addressType)
-        .map((address) => address.ip);
-      if (ips.length === 0) continue;
-      const ports = endpointPortsForPod(service, pod);
-      const key = endpointPortsKey(ports);
-      let group = groups.get(key);
-      if (group === undefined) {
-        group = { ports, endpoints: [] };
-        groups.set(key, group);
-      }
-      group.endpoints.push(endpointSliceEndpoint(pod, service, ips, nodesByName));
+  addressType: AddressType,
+  topologyHints: boolean,
+): EndpointGroup[] {
+  const groups = new Map<string, EndpointGroup>();
+  for (const pod of pods) {
+    if (!podShouldBeInEndpoints(pod, true)) continue;
+    const podSpec = record(pod.spec) ?? {};
+    const nodeName = stringValue(podSpec.nodeName);
+    const node = nodeName === undefined ? undefined : nodesByName.get(nodeName);
+    if (node === undefined && record(service.spec)?.publishNotReadyAddresses !== true) continue;
+    const ips = podAddresses(pod)
+      .filter((address) => address.addressType === addressType)
+      .map((address) => address.ip);
+    if (ips.length === 0) continue;
+    const ports = endpointPortsForPod(service, pod);
+    const key = portsKey(ports);
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = { ports, endpoints: [] };
+      groups.set(key, group);
     }
-
-    if (groups.size === 0) {
-      groups.set(endpointPortsKey([]), { ports: [], endpoints: [] });
-    }
-
-    const orderedGroups = [...groups.entries()].sort(([left], [right]) => left.localeCompare(right));
-    for (const [portsKey, group] of orderedGroups) {
-      for (let offset = 0, sliceIndex = 0; offset < Math.max(group.endpoints.length, 1); offset += MAX_ENDPOINTS_PER_SLICE, sliceIndex += 1) {
-        const endpoints = group.endpoints.slice(offset, offset + MAX_ENDPOINTS_PER_SLICE);
-        const identity = `${namespace}/${name}/${addressType}/${portsKey}/${sliceIndex}`;
-        const generatedName = `eps-${createHash("sha256").update(identity).digest("hex").slice(0, 32)}`;
-        desired.push({
-          apiVersion: "discovery.k8s.io/v1",
-          kind: "EndpointSlice",
-          metadata: {
-            name: generatedName,
-            namespace,
-            labels: endpointSliceLabels(service),
-            ownerReferences: serviceOwnerReferences(service),
-          },
-          addressType,
-          ports: group.ports,
-          endpoints,
-        });
-      }
-    }
+    group.endpoints.push(endpointSliceEndpoint(pod, service, ips, nodesByName, topologyHints));
   }
-  return desired;
+  return [...groups.values()];
+}
+
+function emptySlice(service: KubernetesObject, addressType: AddressType): KubernetesObject {
+  return {
+    apiVersion: "discovery.k8s.io/v1",
+    kind: "EndpointSlice",
+    metadata: {
+      namespace: objectNamespace(service),
+      labels: endpointSliceLabels(service),
+      ownerReferences: serviceOwnerReferences(service),
+    },
+    addressType,
+    ports: [],
+    endpoints: [],
+  };
+}
+
+function endpointPortsKey(ports: RecordValue[]): string {
+  const ordered = [...ports].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+  return JSON.stringify(ordered.map((port) => [
+    stringValue(port.name) ?? "",
+    typeof port.port === "number" ? port.port : null,
+    stringValue(port.protocol) ?? "TCP",
+    stringValue(port.appProtocol) ?? null,
+  ]));
+}
+
+// Derive the first free name from the Service, address type and ports, so a repeated create cannot duplicate a slice.
+function newSliceName(serviceKey: string, slice: KubernetesObject, taken: (name: string) => boolean): string {
+  const identity = `${serviceKey}/${String(slice.addressType)}/${endpointPortsKey(records(slice.ports))}`;
+  for (let index = 0; ; index += 1) {
+    const name = `eps-${createHash("sha256").update(`${identity}/${index}`).digest("hex").slice(0, 32)}`;
+    if (!taken(name)) return name;
+  }
 }
 
 function desiredEndpoints(service: KubernetesObject, pods: KubernetesObject[]): KubernetesObject | undefined {
   const name = objectName(service);
   const namespace = objectNamespace(service);
   if (name === undefined || namespace === undefined) return undefined;
+  const subsets = endpointSubsets(service, pods);
+  const truncated = truncateSubsets(subsets, MAX_ENDPOINTS_CAPACITY);
   return {
     apiVersion: "v1",
     kind: "Endpoints",
@@ -522,9 +515,23 @@ function desiredEndpoints(service: KubernetesObject, pods: KubernetesObject[]): 
       name,
       namespace,
       labels: endpointsLabels(service),
+      ...(truncated ? { annotations: { [OVER_CAPACITY_ANNOTATION]: "truncated" } } : {}),
     },
-    subsets: endpointSubsets(service, pods),
+    subsets,
   };
+}
+
+function isConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.reason === "Conflict";
+}
+
+// Finish all operations even if one fails. The queue retries conflicts without reporting them.
+async function settleAll(operations: Promise<void>[]): Promise<void> {
+  const errors = (await Promise.allSettled(operations)).flatMap((result) => result.status === "rejected" ? [result.reason as unknown] : []);
+  if (errors.length === 0) return;
+  const failures = errors.filter((error) => !isConflict(error));
+  if (failures.length > 1) throw new AggregateError(failures, "Service endpoint reconciliation failed");
+  throw failures[0] ?? errors[0];
 }
 
 export interface ServiceEndpointControllerOptions {
@@ -535,6 +542,9 @@ export interface ServiceEndpointControllerOptions {
 export class ServiceEndpointController {
   private readonly onError: (error: unknown) => void;
   private readonly concurrentServiceEndpointSyncs: number;
+  private readonly recorder: ControllerEventRecorder;
+  private readonly topologyHints = new EndpointTopologyHints();
+  private readonly triggerTimes = new EndpointTriggerTimes();
 
   constructor(
     private readonly store: ObjectStore,
@@ -545,6 +555,7 @@ export class ServiceEndpointController {
     this.concurrentServiceEndpointSyncs = options.concurrentServiceEndpointSyncs ?? 5;
     if (!Number.isSafeInteger(this.concurrentServiceEndpointSyncs) || this.concurrentServiceEndpointSyncs < 1 ||
       this.concurrentServiceEndpointSyncs > 50) throw new RangeError("concurrentServiceEndpointSyncs must be between 1 and 50");
+    this.recorder = new ControllerEventRecorder(store, registry.getByPlural("events"), "endpoint-slice-controller");
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -575,18 +586,20 @@ export class ServiceEndpointController {
     });
     const ready = new Set<Kind>();
     const queue = new KeyedReconcileQueue(signal, this.concurrentServiceEndpointSyncs,
-      (key) => this.reconcileService(signal, key, indexes, podLabels), this.onError);
+      (key) => this.reconcileService(signal, key, indexes, podLabels, indexes.slices), this.onError);
     const enqueue = (key: string | undefined): void => {
       if (key !== undefined && ready.size === watched.length) queue.request(key);
     };
+    let started = false;
     const enqueueAll = (): void => {
       for (const [key] of indexes.services.all()) enqueue(key);
       for (const [key, endpoint] of indexes.endpoints.all()) {
-        if (stringMap(endpoint.metadata.labels)[ENDPOINTS_MANAGED_BY_LABEL] === ENDPOINTS_CONTROLLER_NAME) enqueue(key);
+        // Endpoints of a Service deleted while the controller was down may lack the label.
+        if (started ? stringMap(endpoint.metadata.labels)[ENDPOINTS_MANAGED_BY_LABEL] === ENDPOINTS_CONTROLLER_NAME
+          : endpoint.metadata.annotations?.[LEADER_ANNOTATION] === undefined) enqueue(key);
       }
-      for (const slice of indexes.slices.all().values()) {
-        if (stringMap(slice.metadata.labels)[ENDPOINT_SLICE_MANAGED_BY_LABEL] === ENDPOINT_SLICE_CONTROLLER_NAME) enqueue(sliceServiceKey(slice));
-      }
+      for (const slice of indexes.slices.all().values()) if (managedSlice(slice)) enqueue(sliceServiceKey(slice));
+      started = true;
     };
     const changed = (kind: Kind, change: StoreChange): void => {
       const index = indexes[kind];
@@ -614,11 +627,13 @@ export class ServiceEndpointController {
           for (const service of serviceSelectors.matching(pod)) enqueue(service);
         }
       } else if (kind === "nodes") {
-        const zone = (node: KubernetesObject | undefined): string | undefined =>
-          node === undefined ? undefined : stringValue(record(node.metadata.labels)?.["topology.kubernetes.io/zone"]);
-        if (ready.size !== watched.length || (previous !== undefined && current !== undefined && zone(previous) === zone(current))) return;
+        if (ready.size !== watched.length) return;
+        const sameZone = previous !== undefined && current !== undefined && nodeZone(previous) === nodeZone(current);
+        if (sameZone && nodeReady(previous) === nodeReady(current)) return;
+        this.topologyHints.invalidateNodes();
+        for (const service of this.topologyHints.overloadedServices(indexes.nodes.all().values())) enqueue(service);
         const node = objectName(change.object);
-        if (node === undefined) return;
+        if (sameZone || node === undefined) return;
         const affected = new Set<string>();
         for (const podKey of podNodes.forNode(node)) {
           const pod = indexes.pods.get(podKey);
@@ -630,9 +645,7 @@ export class ServiceEndpointController {
           stringMap(endpoint.metadata.labels)[ENDPOINTS_MANAGED_BY_LABEL] === ENDPOINTS_CONTROLLER_NAME)) enqueue(key);
       } else {
         for (const slice of [previous, current]) {
-          if (slice !== undefined && stringMap(slice.metadata.labels)[ENDPOINT_SLICE_MANAGED_BY_LABEL] === ENDPOINT_SLICE_CONTROLLER_NAME) {
-            enqueue(sliceServiceKey(slice));
-          }
+          if (slice !== undefined && managedSlice(slice)) enqueue(sliceServiceKey(slice));
         }
       }
     };
@@ -643,12 +656,16 @@ export class ServiceEndpointController {
             projectedObjectsOwned: true } : {}) }, signal, {
           onInitial: (changes) => {
             const index = indexes[kind];
+            const previousServices = kind === "services" ? [...index.all().keys()] : [];
             if (kind === "pods") { podLabels.clear(); podNodes.clear(); }
+            if (kind === "nodes") this.topologyHints.invalidateNodes();
             if (kind === "services") serviceSelectors.clear();
             index.clear();
             for (const change of changes) index.set(change.object);
             ready.add(kind);
             if (ready.size === watched.length) enqueueAll();
+            // A Service may have been deleted while the watch was interrupted.
+            for (const key of previousServices) enqueue(key);
           },
           onChange: (change) => changed(kind, change),
           onError: this.onError,
@@ -664,87 +681,173 @@ export class ServiceEndpointController {
     nodes: EndpointObjectIndex;
     endpoints: EndpointObjectIndex;
     slices: EndpointObjectIndex;
-  }, podLabels: PodLabelIndex): Promise<void> {
+  }, podLabels: PodLabelIndex, writtenSlices?: EndpointObjectIndex): Promise<void> {
     if (signal.aborted) return;
     const endpointResource = this.registry.getByPlural("endpoints");
     const sliceResource = this.registry.getByPlural("endpointslices", "discovery.k8s.io", "v1");
     const service = indexes.services.get(key);
-    const desiredSlices = new Set<string>();
-    const namespace = service === undefined ? undefined : objectNamespace(service);
-    const selector = service === undefined ? undefined : serviceEndpointSelector(service);
-    if (service !== undefined && namespace !== undefined && service.metadata.deletionTimestamp === undefined && selector !== undefined) {
-      const pods = podLabels.matching(namespace, selector)
-        .sort((left, right) => (objectName(left) ?? "").localeCompare(objectName(right) ?? ""));
-      const endpoint = desiredEndpoints(service, pods);
-      if (endpoint !== undefined && endpointResource !== undefined) await this.reconcileObject(endpointResource, endpoint);
-      if (sliceResource !== undefined) {
-        for (const slice of endpointSlices(service, pods, indexes.nodes.all())) {
-          const sliceKey = metadataKey(slice);
-          if (sliceKey === undefined) continue;
-          desiredSlices.add(sliceKey);
-          await this.reconcileObject(sliceResource, slice);
-        }
-      }
-    }
-    if (service === undefined && endpointResource !== undefined) {
+    const slices = [...indexes.slices.group(key)].filter(managedSlice);
+    const operations: Promise<void>[] = [];
+    if (service === undefined) {
+      this.triggerTimes.delete(key);
+      this.topologyHints.delete(key);
       const endpoint = indexes.endpoints.get(key);
-      if (endpoint !== undefined && stringMap(endpoint.metadata.labels)[ENDPOINTS_MANAGED_BY_LABEL] === ENDPOINTS_CONTROLLER_NAME) {
-        await this.deleteObject(endpointResource, endpoint);
-      }
+      if (endpoint !== undefined && endpointResource !== undefined) operations.push(this.deleteLeftoverEndpoints(endpointResource, endpoint));
+      if (sliceResource !== undefined) operations.push(this.writeSlices(slices, (slice) => this.deleteSlice(sliceResource, slice, writtenSlices)));
+      return settleAll(operations);
     }
-    if (sliceResource !== undefined) {
-      for (const slice of indexes.slices.group(key)) {
-        if (stringMap(slice.metadata.labels)[ENDPOINT_SLICE_MANAGED_BY_LABEL] !== ENDPOINT_SLICE_CONTROLLER_NAME) continue;
-        const sliceKey = metadataKey(slice);
-        if (sliceKey !== undefined && !desiredSlices.has(sliceKey)) await this.deleteObject(sliceResource, slice);
+    const namespace = objectNamespace(service);
+    const selector = serviceEndpointSelector(service);
+    // Like upstream, keep existing endpoints when a Service loses its selector or becomes an ExternalName Service.
+    if (namespace === undefined || selector === undefined) return;
+    const pods = podLabels.matching(namespace, selector)
+      .sort((left, right) => (objectName(left) ?? "").localeCompare(objectName(right) ?? ""));
+    const triggerTime = this.triggerTimes.observe(key, service, pods);
+    const endpoint = desiredEndpoints(service, pods);
+    if (endpoint !== undefined && endpointResource !== undefined) operations.push(this.reconcileObject(endpointResource, endpoint, triggerTime));
+    if (sliceResource !== undefined && objectName(service) !== undefined) {
+      operations.push(this.reconcileSlices(sliceResource, key, service, pods, indexes, slices, triggerTime, writtenSlices));
+    }
+    // One failure, such as a quota on Endpoints, must not hold back the other resource.
+    await settleAll(operations);
+  }
+
+  private async reconcileSlices(
+    resource: ResourceDefinition,
+    key: string,
+    service: KubernetesObject,
+    pods: KubernetesObject[],
+    indexes: { nodes: EndpointObjectIndex; slices: EndpointObjectIndex },
+    existing: KubernetesObject[],
+    triggerTime: string | undefined,
+    written: EndpointObjectIndex | undefined,
+  ): Promise<void> {
+    const operations: Promise<void>[] = [];
+    const nodes = indexes.nodes.all();
+    const addressTypes: unknown[] = serviceAddressTypes(service);
+    const unsupported = existing.filter((slice) => !addressTypes.includes(slice.addressType));
+    for (const { addressType } of unsupported) this.topologyHints.remove(key, String(addressType));
+    operations.push(this.writeSlices(unsupported, (slice) => this.deleteSlice(resource, slice, written)));
+
+    const topologyHints = topologyHintsEnabled(service);
+    for (const addressType of serviceAddressTypes(service)) {
+      const placeholder = emptySlice(service, addressType);
+      const plan = planEndpointSlices({
+        existing: existing.filter((slice) => slice.addressType === addressType),
+        groups: endpointGroups(service, pods, nodes, addressType, topologyHints),
+        placeholder, maximum: MAX_ENDPOINTS_PER_SLICE, ignoreHints: topologyHints,
+      });
+      const event = topologyHints ? this.topologyHints.assign(key, addressType, plan, nodes.values())
+        : this.topologyHints.remove(key, addressType);
+      if (event !== undefined) operations.push(this.recorder.record(service, event.type, event.reason, event.message).catch(this.onError));
+      recycleEndpointSlices(plan, placeholder);
+      for (const slice of [...plan.create, ...plan.update]) setAnnotation(slice.metadata, TRIGGER_TIME_ANNOTATION, triggerTime);
+      const names = new Set<string>();
+      for (const slice of plan.create) {
+        slice.metadata.name = newSliceName(key, slice, (name) =>
+          names.has(name) || indexes.slices.get(objectKey(String(slice.metadata.namespace), name)) !== undefined);
+        names.add(slice.metadata.name);
       }
+      operations.push((async () => {
+        // Create before deleting, so the endpoints of a replaced slice stay available. A terminating Service gets no new slices.
+        if (service.metadata.deletionTimestamp === undefined) {
+          await this.writeSlices(plan.create, async (slice) => {
+            const created = await this.createObject(resource, slice);
+            if (created !== undefined) written?.set(created);
+          });
+        }
+        await settleAll([
+          this.writeSlices(plan.update, async (slice) => {
+            try {
+              const updated = await this.store.update(resource, slice, slice.metadata.resourceVersion);
+              written?.set(updated);
+            } catch (error) {
+              // The watch reports the deletion and requests the Service again.
+              if (!(error instanceof ApiError && error.reason === "NotFound")) throw error;
+            }
+          }),
+          this.writeSlices(plan.remove, (slice) => this.deleteSlice(resource, slice, written)),
+        ]);
+      })());
+    }
+    await settleAll(operations);
+  }
+
+  // Write one slice at a time and continue with the others when a write fails.
+  private async writeSlices(slices: KubernetesObject[], write: (slice: KubernetesObject) => Promise<void>): Promise<void> {
+    const results: Promise<void>[] = [];
+    for (const slice of slices) {
+      const result = write(slice);
+      results.push(result);
+      await result.catch(() => {});
+    }
+    await settleAll(results);
+  }
+
+  private async deleteSlice(resource: ResourceDefinition, slice: KubernetesObject, written: EndpointObjectIndex | undefined): Promise<void> {
+    await this.deleteObject(resource, slice);
+    const key = metadataKey(slice);
+    if (key !== undefined) written?.remove(key);
+  }
+
+  // Endpoints follow their Service, whoever created them. Ask the store first because
+  // the Service may have been created again before its watch event arrived.
+  private async deleteLeftoverEndpoints(resource: ResourceDefinition, endpoint: KubernetesObject): Promise<void> {
+    const services = this.registry.getByPlural("services");
+    const name = objectName(endpoint);
+    if (services === undefined || name === undefined || await this.store.get(services, objectNamespace(endpoint), name) !== undefined) return;
+    await this.deleteObject(resource, endpoint);
+  }
+
+  private async createObject(resource: ResourceDefinition, desired: KubernetesObject): Promise<KubernetesObject | undefined> {
+    const namespace = resource.namespaced ? objectNamespace(desired) : undefined;
+    const created = structuredClone(desired);
+    created.metadata.uid = randomUUID();
+    created.metadata.creationTimestamp = new Date().toISOString();
+    try {
+      return await this.store.create(resource, created);
+    } catch (error) {
+      const namespaces = this.registry.getByPlural("namespaces");
+      if (error instanceof ApiError && error.reason === "Forbidden" && namespace !== undefined && namespaces !== undefined) {
+        const currentNamespace = await this.store.get(namespaces, undefined, namespace);
+        if (currentNamespace?.metadata.deletionTimestamp !== undefined || currentNamespace?.status?.phase === "Terminating") return undefined;
+      }
+      throw error;
     }
   }
 
-  private async reconcileObject(
-    resource: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
-    desired: KubernetesObject,
-  ): Promise<void> {
+  private async reconcileObject(resource: ResourceDefinition, desired: KubernetesObject, triggerTime?: string): Promise<void> {
     const namespace = resource.namespaced ? objectNamespace(desired) : undefined;
     const name = objectName(desired);
     if (name === undefined) return;
     const current = await this.store.get(resource, namespace, name);
     if (current === undefined) {
-      const created = structuredClone(desired);
-      created.metadata.uid = randomUUID();
-      created.metadata.creationTimestamp = new Date().toISOString();
-      try {
-        await this.store.create(resource, created);
-      } catch (error) {
-        const namespaces = this.registry.getByPlural("namespaces");
-        if (error instanceof ApiError && error.reason === "Forbidden" && namespace !== undefined && namespaces !== undefined) {
-          const currentNamespace = await this.store.get(namespaces, undefined, namespace);
-          if (currentNamespace?.metadata.deletionTimestamp !== undefined || currentNamespace?.status?.phase === "Terminating") return;
-        }
-        throw error;
-      }
+      const created = { ...desired, metadata: { ...desired.metadata } };
+      setAnnotation(created.metadata, TRIGGER_TIME_ANNOTATION, triggerTime);
+      await this.createObject(resource, created);
       return;
     }
 
+    const { annotations, ...metadata } = structuredClone(desired.metadata);
     const updated: KubernetesObject = {
       ...structuredClone(current),
       ...structuredClone(desired),
       metadata: {
         ...structuredClone(current.metadata),
-        ...structuredClone(desired.metadata),
+        ...metadata,
         uid: current.metadata.uid,
         creationTimestamp: current.metadata.creationTimestamp,
         resourceVersion: current.metadata.resourceVersion,
       },
     };
+    setAnnotation(updated.metadata, OVER_CAPACITY_ANNOTATION, annotations?.[OVER_CAPACITY_ANNOTATION]);
     if (isDeepStrictEqual(current, updated)) return;
+    // The trigger time describes a change and is not a reason to write the object.
+    setAnnotation(updated.metadata, TRIGGER_TIME_ANNOTATION, triggerTime);
     await this.store.update(resource, updated, current.metadata.resourceVersion);
   }
 
-  private async deleteObject(
-    resource: NonNullable<ReturnType<ResourceRegistry["getByPlural"]>>,
-    object: KubernetesObject,
-  ): Promise<void> {
+  private async deleteObject(resource: ResourceDefinition, object: KubernetesObject): Promise<void> {
     const name = objectName(object);
     if (name === undefined) return;
     try {

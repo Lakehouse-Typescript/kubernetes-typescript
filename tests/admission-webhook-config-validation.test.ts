@@ -13,7 +13,7 @@ const mutatingResource = {
 } as ResourceDefinition;
 
 function configuration(webhooks: unknown, name = "example.com"): KubernetesObject {
-  return { metadata: { name }, webhooks };
+  return { apiVersion: "admissionregistration.k8s.io/v1", kind: "ValidatingWebhookConfiguration", metadata: { name }, webhooks };
 }
 
 function causes(resource: ResourceDefinition, object: KubernetesObject): string[] {
@@ -125,6 +125,7 @@ test("mutating webhook-only settings are checked only for mutating configuration
 
 test("webhook validation handles missing metadata and non-array optional fields", () => {
   const object: KubernetesObject = {
+    apiVersion: "admissionregistration.k8s.io/v1", kind: "ValidatingWebhookConfiguration",
     metadata: {},
     webhooks: [{
       clientConfig: "invalid",

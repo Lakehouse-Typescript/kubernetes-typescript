@@ -1,13 +1,15 @@
 import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
-import { namespaceDeletionFinalizer } from "../api/finalizers.js";
+import { foregroundDeletionFinalizer, namespaceDeletionFinalizer, orphanDependentsFinalizer } from "../api/finalizers.js";
 import type { NamespaceRemoteResource, NamespaceResourceClient, NamespaceResourceDiscovery } from "../api/namespace-resources.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { storageResourceKey as storageKey, storageKeyGroup, storageKeyVersion } from "../storage/resource-key.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import { RetryBackoff } from "./retry-backoff.js";
+import { parallelBatch } from "./slow-start-batch.js";
 
 type DeletionPropagationPolicy = "Background" | "Foreground" | "Orphan";
 
@@ -163,6 +165,13 @@ function estimatePodGracePeriodMs(objects: KubernetesObject[], namespaceDeletion
   return Date.now() - deletionTime >= estimateMs ? 0 : estimateMs;
 }
 
+// Another background deletion changes a terminating object only while it still propagates to dependents.
+function deletionRequested(object: KubernetesObject): boolean {
+  const finalizers = object.metadata.finalizers ?? [];
+  return object.metadata.deletionTimestamp !== undefined &&
+    !finalizers.includes(foregroundDeletionFinalizer) && !finalizers.includes(orphanDependentsFinalizer);
+}
+
 function hasNamespaceDeletionFinalizer(namespace: KubernetesObject): boolean {
   const spec = record(namespace.spec);
   return Array.isArray(spec?.finalizers) && spec.finalizers.includes(namespaceDeletionFinalizer);
@@ -182,6 +191,9 @@ export class NamespaceController {
   private readonly resourceClient: NamespaceResourceClient | undefined;
   private readonly graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly deletionObservations = new Map<string, { uid: string; deletionTimestamp: string; observedAt: number }>();
+  // Content changes matter only in these namespaces. The set is replaced before each pass lists content.
+  private terminating = new Set<string>();
+  private readonly backoff = new RetryBackoff(500, 30_000);
   private reconcilePromise: Promise<void> | undefined;
   private reconcileDirty = false;
 
@@ -223,15 +235,16 @@ export class NamespaceController {
     resource: ResourceDefinition,
     namespaces: ResourceDefinition,
     signal: AbortSignal,
-    watchInitialState: boolean,
+    watchesNamespaces: boolean,
   ): Promise<void> {
-    await runWatchLoop(this.store, { resource, includeInitialState: true }, signal, {
-      onInitial: (changes) => watchInitialState && changes.length > 0
+    await runWatchLoop(this.store, { resource, includeInitialState: watchesNamespaces }, signal, {
+      onInitial: (changes) => watchesNamespaces && changes.length > 0
         ? this.requestReconcile(signal, namespaces)
         : undefined,
       onChange: (change) => {
-        const name = change.object.metadata.name;
-        if (watchInitialState && change.type === "DELETED" && typeof name === "string") {
+        const { name, namespace } = change.object.metadata;
+        if (!watchesNamespaces && (namespace === undefined || !this.terminating.has(namespace))) return undefined;
+        if (watchesNamespaces && change.type === "DELETED" && typeof name === "string") {
           this.clearGraceTimer(name);
           this.deletionObservations.delete(name);
         }
@@ -278,9 +291,11 @@ export class NamespaceController {
     const resources = namespacedResources(this.registry.list());
     const pods = resources.find((resource) => resource.group === "" && resource.plural === "pods");
     const namespaceList = await this.store.list(namespaces);
+    this.terminating = new Set(namespaceList.items.filter((namespace) =>
+      namespace.metadata.deletionTimestamp !== undefined && hasNamespaceDeletionFinalizer(namespace))
+      .map((namespace) => namespace.metadata.name ?? ""));
     let discovery: NamespaceResourceDiscovery = { resources: [], discoveryErrors: [], parsingErrors: [] };
-    if (this.resourceClient !== undefined && namespaceList.items.some((namespace) =>
-      namespace.metadata.deletionTimestamp !== undefined && hasNamespaceDeletionFinalizer(namespace))) {
+    if (this.resourceClient !== undefined && this.terminating.size > 0) {
       try {
         discovery = await this.resourceClient.discoverNamespacedResources();
       } catch (error) {
@@ -378,9 +393,14 @@ export class NamespaceController {
         if (!podsRemain && remainingResources.size === 0 && deletionErrors.size === 0 &&
             discovery.discoveryErrors.length === 0 && discovery.parsingErrors.length === 0) {
           await this.finalizeNamespace(namespace);
+          this.backoff.forget(uid);
+        } else {
+          // Custom resources and content that another component finalizes may change without an event here.
+          this.scheduleGraceReconcile(name, namespaces, signal, this.backoff.next(uid));
         }
       } catch (error) {
         this.reportError(error);
+        this.scheduleGraceReconcile(name, namespaces, signal, this.backoff.next(uid));
       }
     }
   }
@@ -391,11 +411,12 @@ export class NamespaceController {
     signal: AbortSignal,
     delayMs: number,
   ): void {
-    if (this.graceTimers.has(namespace)) return;
+    if (this.graceTimers.has(namespace) || signal.aborted) return;
     const timer = setTimeout(() => {
       this.graceTimers.delete(namespace);
       void this.requestReconcile(signal, resource);
     }, Math.max(0, delayMs));
+    timer.unref();
     this.graceTimers.set(namespace, timer);
   }
 
@@ -414,16 +435,17 @@ export class NamespaceController {
       errors.add("failed to list " + resource.plural + " in namespace " + namespace + ": " + errorMessage(error));
       return;
     }
-    for (const object of objects) {
-      const name = object.metadata.name;
-      if (typeof name !== "string") continue;
+    const pending = objects.filter((object) => typeof object.metadata.name === "string" && !deletionRequested(object));
+    await parallelBatch(pending.length, async (index) => {
+      const object = pending[index]!;
       try {
         await this.deleteObject(resource, object, "Background");
       } catch (error) {
-        if (error instanceof ApiError && error.reason === "NotFound") continue;
-        errors.add("failed to delete " + resourceLabel(resource) + " " + namespace + "/" + name + ": " + errorMessage(error));
+        if (error instanceof ApiError && error.reason === "NotFound") return;
+        errors.add("failed to delete " + resourceLabel(resource) + " " + namespace + "/" + String(object.metadata.name) + ": " +
+          errorMessage(error));
       }
-    }
+    });
   }
 
   private async requestRemoteDeletion(resource: NamespaceRemoteResource, namespace: string, errors: Set<string>): Promise<void> {

@@ -1,17 +1,20 @@
 import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
+import { ApiError } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { StoreChange, ObjectStore } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { PodLabelIndex } from "./pod-label-index.js";
+import { ObjectReconciler } from "./reconcile-each.js";
 
 type RecordValue = Record<string, unknown>;
 type ControllerScale = { key: string; replicas: number };
 type ControllerScaleCache = Map<string, Promise<ControllerScale | undefined>>;
 
 const disruptionDeletionTimeoutMs = 2 * 60 * 1_000;
-
+const workloadGroups = new Set(["apps", "extensions"]);
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -33,6 +36,15 @@ function conditionIsTrue(pod: KubernetesObject, type: string): boolean {
 function podIsTerminal(pod: KubernetesObject): boolean {
   const phase = stringValue(record(pod.status)?.phase);
   return phase === "Succeeded" || phase === "Failed";
+}
+
+function hasStaleDisruptionTarget(pod: KubernetesObject, now: number): boolean {
+  const conditions = record(pod.status)?.conditions;
+  if (!Array.isArray(conditions) || pod.metadata.deletionTimestamp !== undefined || podIsTerminal(pod)) return false;
+  const current = record(conditions.find((entry) => record(entry)?.type === "DisruptionTarget"));
+  if (current?.status !== "True" || current.reason === "TerminationByKubelet") return false;
+  const transitionTime = typeof current.lastTransitionTime === "string" ? Date.parse(current.lastTransitionTime) : Number.NaN;
+  return !Number.isFinite(transitionTime) || transitionTime + disruptionDeletionTimeoutMs <= now;
 }
 
 function labelsMatch(selector: unknown, pod: KubernetesObject): boolean {
@@ -73,6 +85,15 @@ function controllerScaleKey(reference: RecordValue, namespace: string): string |
   const name = stringValue(reference.name), kind = stringValue(reference.kind);
   if (name === undefined || kind === undefined) return undefined;
   return JSON.stringify([namespace, stringValue(reference.apiVersion) ?? "v1", kind, name, stringValue(reference.uid)]);
+}
+
+function apiGroup(apiVersion: unknown): string {
+  return stringValue(apiVersion)?.split("/").at(-2) ?? "";
+}
+
+function scaleNotImplemented(resource: ResourceDefinition): Error {
+  const name = resource.group === "" ? resource.plural : resource.plural + "." + resource.group;
+  return new Error(name + " does not implement the scale subresource");
 }
 
 function intOrPercent(value: unknown, expected: number): number | undefined {
@@ -139,6 +160,7 @@ export interface DisruptionBudgetControllerOptions {
 export class DisruptionBudgetController {
   private readonly resyncIntervalMs: number;
   private readonly onError: (error: unknown) => void;
+  private readonly budgets: ObjectReconciler;
 
   constructor(
     private readonly store: ObjectStore,
@@ -147,6 +169,7 @@ export class DisruptionBudgetController {
   ) {
     this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
     this.onError = options.onError ?? ((error) => console.error("PodDisruptionBudget reconciliation failed", error));
+    this.budgets = new ObjectReconciler((error) => this.reportError(error));
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -154,6 +177,7 @@ export class DisruptionBudgetController {
     const pods = this.registry.getByPlural("pods");
     if (budgets === undefined || pods === undefined) return;
     const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(budgets, namespace), (error) => this.reportError(error));
+    this.budgets.queue = queue;
     const resync = setInterval(() => {
       void queue.request();
     }, this.resyncIntervalMs);
@@ -176,6 +200,7 @@ export class DisruptionBudgetController {
     await runWatchLoop(this.store, { resource, includeInitialState: true }, signal, {
       onInitial: (changes) => {
         if (watchingBudgets) {
+          knownSpecs.clear();
           for (const change of changes) {
             const key = `${change.object.metadata.namespace ?? ""}/${change.object.metadata.name ?? ""}`;
             knownSpecs.set(key, structuredClone(change.object.spec));
@@ -224,42 +249,35 @@ export class DisruptionBudgetController {
     for (const pod of podList.items) {
       const namespace = pod.metadata.namespace;
       if (typeof namespace !== "string") continue;
-      const namespacePods = podsByNamespace.get(namespace) ?? [];
-      namespacePods.push(pod);
-      podsByNamespace.set(namespace, namespacePods);
-      await this.clearStaleDisruptionTarget(podsResource, pod);
+      const namespacePods = podsByNamespace.get(namespace);
+      if (namespacePods === undefined) podsByNamespace.set(namespace, [pod]);
+      else namespacePods.push(pod);
+      if (hasStaleDisruptionTarget(pod, Date.now())) await this.clearStaleDisruptionTarget(podsResource, pod);
     }
+    const labels = new PodLabelIndex((key) => podsByNamespace.get(key) ?? [], (key) => podsByNamespace.get(key)?.length ?? 0);
     const scales: ControllerScaleCache = new Map();
-    for (const budget of budgetList.items) {
+    await this.budgets.each(budgetList.items, (budget) => budget, async (budget) => {
       const namespace = budget.metadata.namespace;
       const name = budget.metadata.name;
-      if (typeof namespace !== "string" || typeof name !== "string" || budget.metadata.deletionTimestamp !== undefined) continue;
+      if (typeof namespace !== "string" || typeof name !== "string" || budget.metadata.deletionTimestamp !== undefined) return;
       try {
-        const namespacePods = podsByNamespace.get(namespace) ?? [];
-        await this.reconcileBudget(budgetsResource, budget, namespacePods, scales);
+        const candidates = labels.matching(namespace, record(record(record(budget.spec)?.selector)?.matchLabels) ?? {});
+        await this.reconcileBudget(budgetsResource, budget, candidates, scales);
       } catch (error) {
-        this.reportError(error);
-        await this.failClosed(budgetsResource, budget, error);
+        if (!(error instanceof ApiError) || error.reason !== "Conflict") await this.failClosed(budgetsResource, budget, error);
+        throw error;
       }
-    }
+    });
   }
 
   private async clearStaleDisruptionTarget(resource: ResourceDefinition, pod: KubernetesObject): Promise<void> {
-    if (pod.metadata.deletionTimestamp !== undefined || podIsTerminal(pod)) return;
     const status = record(pod.status);
     const conditions = Array.isArray(status?.conditions)
       ? status.conditions.map(record).filter((value): value is RecordValue => value !== undefined)
       : [];
     const index = conditions.findIndex((entry) => entry.type === "DisruptionTarget");
-    if (index < 0) return;
-    const current = conditions[index];
-    if (current?.status !== "True" || current.reason === "TerminationByKubelet") return;
-    const transitionTime = typeof current.lastTransitionTime === "string"
-      ? Date.parse(current.lastTransitionTime)
-      : Number.NaN;
-    if (Number.isFinite(transitionTime) && transitionTime + disruptionDeletionTimeoutMs > Date.now()) return;
     conditions[index] = {
-      ...current,
+      ...conditions[index],
       status: "False",
       reason: "",
       message: "",
@@ -267,11 +285,12 @@ export class DisruptionBudgetController {
       ...(typeof pod.metadata.generation === "number" ? { observedGeneration: pod.metadata.generation } : {}),
     };
     const updated = structuredClone(pod);
-    updated.status = { ...(status ?? {}), conditions };
+    updated.status = { ...status!, conditions };
     try {
       await this.store.update(resource, updated, pod.metadata.resourceVersion);
     } catch (error) {
-      this.reportError(error);
+      // The change that caused a conflict brings the Pod back.
+      if (!(error instanceof ApiError) || !["Conflict", "NotFound"].includes(error.reason)) this.reportError(error);
     }
   }
 
@@ -380,37 +399,43 @@ export class DisruptionBudgetController {
 
   private async readControllerScale(reference: RecordValue, namespace: string, scales: ControllerScaleCache): Promise<ControllerScale | undefined> {
     const apiVersion = stringValue(reference.apiVersion) ?? "v1";
-    const separator = apiVersion.indexOf("/");
-    const group = separator < 0 ? "" : apiVersion.slice(0, separator);
-    const version = separator < 0 ? apiVersion : apiVersion.slice(separator + 1);
-    const name = stringValue(reference.name);
-    const kind = stringValue(reference.kind);
+    const group = apiGroup(apiVersion);
+    const version = apiVersion.slice(apiVersion.indexOf("/") + 1);
+    const name = stringValue(reference.name)!;
+    const kind = stringValue(reference.kind)!;
     const uid = stringValue(reference.uid);
-    if (name === undefined || kind === undefined) return undefined;
     const resource = this.registry.getByKind(kind, group, version);
     if (resource === undefined) return undefined;
     const object = await this.store.get(resource, resource.namespaced ? namespace : undefined, name);
     if (object === undefined || (uid !== undefined && object.metadata.uid !== uid)) return undefined;
 
-    if (kind === "ReplicaSet") {
+    if (kind === "ReplicaSet" && workloadGroups.has(group)) {
       const parent = controllerReference(object);
-      if (parent?.kind === "Deployment") {
+      if (parent?.kind === "Deployment" && workloadGroups.has(apiGroup(parent.apiVersion))) {
         const parentScale = await this.resolveControllerScale(parent, namespace, scales);
         if (parentScale !== undefined) return parentScale;
       }
     }
-    const scale = this.replicaCount(object, kind);
+    const scale = this.scaleReplicas(object, resource);
     if (scale === undefined) return undefined;
     const controllerUID = stringValue(object.metadata.uid) ?? `${group}/${kind}/${name}`;
     return { key: `${group}/${kind}/${controllerUID}`, replicas: scale };
   }
 
-  private replicaCount(object: KubernetesObject, kind: string): number | undefined {
-    const spec = record(object.spec) ?? {};
+  private scaleReplicas(object: KubernetesObject, resource: ResourceDefinition): number | undefined {
     let value: unknown;
-    if (kind === "DaemonSet") value = record(object.status)?.desiredNumberScheduled;
-    else if (kind === "Job") value = spec.parallelism ?? 1;
-    else value = spec.replicas ?? 1;
+    if (resource.customResourceDefinition === undefined) {
+      if (!resource.implementedSubresources?.includes("scale")) throw scaleNotImplemented(resource);
+      value = record(object.spec)?.replicas ?? 1;
+    } else {
+      // The object keeps its stored version, whose replicas path can differ from the owner reference's version.
+      const version = object.apiVersion.slice(object.apiVersion.indexOf("/") + 1);
+      const scale = this.registry.getByKind(resource.kind, resource.group, version)?.customScale ?? resource.customScale;
+      if (scale === undefined) throw scaleNotImplemented(resource);
+      value = object;
+      for (const segment of scale.specReplicasPath.slice(1).split(".")) value = record(value)?.[segment];
+      if (value === undefined) throw new Error(`the spec replicas field "${scale.specReplicasPath}" does not exist`);
+    }
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   }
 
@@ -454,6 +479,7 @@ export class DisruptionBudgetController {
     else conditions[index] = next;
     const updated = structuredClone(budget);
     updated.status = { ...status, disruptionsAllowed: 0, conditions };
+    if (isDeepStrictEqual(budget.status, updated.status)) return;
     try {
       await this.store.update(resource, updated, budget.metadata.resourceVersion);
     } catch (updateError) {

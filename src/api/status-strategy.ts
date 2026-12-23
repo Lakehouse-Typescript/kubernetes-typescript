@@ -1,6 +1,6 @@
 import type { ResourceDefinition } from "./resources.js";
 import type { ObjectMeta } from "./types.js";
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
 
 function statusAcceptsMetadata(resource: ResourceDefinition): boolean {
   return resource.customResourceDefinition === undefined && (
@@ -22,14 +22,14 @@ function statusResetsMetadataField(resource: ResourceDefinition, field: string):
 }
 
 export function statusUpdateMetadata(resource: ResourceDefinition, requested: ObjectMeta, current: ObjectMeta): ObjectMeta {
-  if (!statusAcceptsMetadata(resource)) return clonePlainObject(current);
+  if (!statusAcceptsMetadata(resource)) return copyPlainObject(current);
   const metadata = resource.group === "certificates.k8s.io"
-    ? { ...clonePlainObject(current), ...clonePlainObject(requested) }
-    : clonePlainObject(requested);
+    ? { ...copyPlainObject(current), ...copyPlainObject(requested) }
+    : copyPlainObject(requested);
   for (const field of ["ownerReferences", "labels"] as const) {
     if (!statusResetsMetadataField(resource, field)) continue;
     if (current[field] === undefined) delete metadata[field];
-    else metadata[field] = clonePlainObject(current[field]) as never;
+    else metadata[field] = copyPlainObject(current[field]) as never;
   }
   return metadata;
 }

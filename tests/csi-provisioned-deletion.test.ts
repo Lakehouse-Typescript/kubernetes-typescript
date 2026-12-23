@@ -172,7 +172,7 @@ test("CSI deletion stops on abort and skips snapshots without names", async () =
         return { revision: "1", items: resource.plural === "persistentvolumes" ? [unnamed] : [] };
       },
     },
-    clients: new Map<string, object>(),
+    clients: new Map<string, object>(), operations: new Map<string, Promise<void>>(),
   }) as unknown as {
     reconcileProvisionedVolumeDeletion(claims: ResourceDefinition, volumes: ResourceDefinition,
       attachments: ResourceDefinition, signal: AbortSignal): Promise<void>;
@@ -231,7 +231,7 @@ test("CSI deletion rechecks volume policy and phase before changing finalizers",
       async delete(_resource: ResourceDefinition, _namespace: string | undefined, name: string) { deletedNames.push(name); },
     },
     clients: new Map([[driver, {}]]),
-    retryAfter: new Map<string, number>(),
+    retryAfter: new Map<string, number>(), operations: new Map<string, Promise<void>>(),
   }) as unknown as {
     reconcileProvisionedVolumeDeletion(claims: ResourceDefinition, volumes: ResourceDefinition,
       attachments: ResourceDefinition, signal: AbortSignal): Promise<void>;

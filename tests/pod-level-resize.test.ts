@@ -201,12 +201,12 @@ test("unchanged sandbox resources skip CRI updates and absent cgroups are harmle
 test("container-level sandbox resize treats CRI update errors as best effort", async () => {
   const old = pod();
   delete old.spec!.resources;
-  old.spec!.containers![0]!.resources = { requests: { cpu: "500m", memory: "512Mi" } };
+  (old.spec!.containers as Array<Record<string, unknown>>)[0]!.resources = { requests: { cpu: "500m", memory: "512Mi" } };
   const desired = structuredClone(old);
   desired.status = { containerStatuses: [{
     name: "app", resources: { requests: { cpu: "500m", memory: "512Mi" } }, state: { running: {} },
   }] };
-  desired.spec!.containers![0]!.resources = { requests: { cpu: "1", memory: "1Gi" } };
+  (desired.spec!.containers as Array<Record<string, unknown>>)[0]!.resources = { requests: { cpu: "1", memory: "1Gi" } };
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     podLevelResizeEnabled: false,
     cri: { async updatePodSandboxResources() { throw new Error("container sandbox update unsupported"); } },

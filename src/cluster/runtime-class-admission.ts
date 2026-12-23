@@ -1,3 +1,4 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { record } from "../api/json.js";
 import { taintInteger } from "../api/taint-toleration.js";
 import { ApiError, invalid } from "../api/errors.js";
@@ -213,6 +214,8 @@ function immutablePodCauses(
 }
 
 export class RuntimeClassAdmission {
+  private readonly reads = new AdmissionReadBatch<KubernetesObject | undefined>();
+
   constructor(
     private readonly store: ObjectStore,
     private readonly registry: ResourceRegistry,
@@ -363,7 +366,7 @@ export class RuntimeClassAdmission {
     }
     const resource = this.registry.getByPlural("runtimeclasses", "node.k8s.io", "v1");
     if (resource === undefined) throw new Error("RuntimeClass API resource is not registered");
-    const runtimeClass = await this.store.get(resource, undefined, requested);
+    const runtimeClass = await this.reads.read(requested, () => this.store.get(resource, undefined, requested));
     if (runtimeClass === undefined) {
       throw this.podAdmissionError(pod, "RuntimeClass " + requested + " was not found", [{
         reason: "FieldValueNotFound",

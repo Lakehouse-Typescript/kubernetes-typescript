@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
+import type { KubernetesObject } from "../src/api/types.js";
 import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
 import { defaultSchedulerProfile, parseSchedulerComponentConfiguration, parseSchedulerConfiguration } from "../src/scheduler/scheduler-config.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -73,22 +74,27 @@ test("scheduler profile cycle validation rejects missing plugin dependencies", (
 
 test("volume binding timeouts clear reservations, retry the Pod, and report expiry", async () => {
   const reported: unknown[] = [];
-  const expired: Array<[string, number, boolean]> = [];
+  const expired: Array<[string, number, boolean]> = [], released: string[] = [];
   const store = new MemoryObjectStore();
   const scheduler = new DefaultScheduler(store, new ResourceRegistry(), { onError: (error) => { reported.push(error); } });
   const internal = scheduler as unknown as {
     volumeBindings: { begin(pod: string, node: string, seconds: number): void; close(): void };
     volumeReservations: Map<string, unknown>;
-    backoff?: { begin(pod: string): number; fail(pod: string, attempt: number, immediate: boolean): void };
+    backoff?: {
+      begin(pod: string): number; fail(pod: string, attempt: number, immediate: boolean): void;
+      notify(resource: string, change: { object: KubernetesObject }): boolean;
+    };
   };
   internal.backoff = { begin: (pod) => { assert.equal(pod, "default/web"); return 3; },
-    fail: (pod, attempt, immediate) => { expired.push([pod, attempt, immediate]); } };
-  internal.volumeReservations.set("default/web", {});
+    fail: (pod, attempt, immediate) => { expired.push([pod, attempt, immediate]); },
+    notify: (resource, change) => released.push(resource + " " + String(change.object.spec?.nodeName)) > 0 };
+  internal.volumeReservations.set("default/web", { candidate: { name: "node" } });
   internal.volumeBindings.begin("default/web", "node-a", 0);
   try {
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
     assert.equal(internal.volumeReservations.has("default/web"), false);
     assert.deepEqual(expired, [["default/web", 3, true]]);
+    assert.deepEqual(released, ["pods node"]);
     assert.equal(reported.length, 1);
     assert.match((reported[0] as Error).message, /volume binding timed out for Pod default\/web on node node-a/);
   } finally {
@@ -143,7 +149,7 @@ test("a newly available node wakes a failed Pod after its backoff", async () => 
   }
 });
 
-test("a late watch startup refreshes failed scheduling state", async () => {
+test("no Pod is judged before every watch has delivered its first state", async () => {
   let releaseNodeWatch: () => void = () => {};
   const gate = new Promise<void>((resolve) => { releaseNodeWatch = resolve; });
   class DelayedNodeWatchStore extends MemoryObjectStore {
@@ -163,7 +169,8 @@ test("a late watch startup refreshes failed scheduling state", async () => {
   const controller = new AbortController();
   const running = new DefaultScheduler(store, registry).run(controller.signal);
   try {
-    await until(async () => (await store.get(pods, "default", "p"))?.status?.conditions !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await store.get(pods, "default", "p"))?.status?.conditions, undefined);
     await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name: "n" },
       status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
     releaseNodeWatch();
@@ -326,7 +333,7 @@ test("custom topology defaults and ratio scoring affect placement", async () => 
   assert.ok(nodes);
   assert.ok(services);
   const store = new MemoryObjectStore();
-  for (const [name, zone] of [["a", "one"], ["b", "two"]]) {
+  for (const [name, zone] of [["a", "one"], ["b", "two"]] as const) {
     await store.create(nodes, { apiVersion: "v1", kind: "Node",
       metadata: { name, labels: { "topology.kubernetes.io/zone": zone } },
       status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
@@ -369,7 +376,7 @@ test("named profiles apply independent affinity and resource scoring in one sche
   assert.ok(pods);
   assert.ok(nodes);
   const store = new MemoryObjectStore();
-  for (const [name, pool] of [["a", "blue"], ["b", "blue"], ["c", "green"]]) {
+  for (const [name, pool] of [["a", "blue"], ["b", "blue"], ["c", "green"]] as const) {
     await store.create(nodes, { apiVersion: "v1", kind: "Node", metadata: { name, labels: { pool } },
       status: { allocatable: { cpu: "4", memory: "8Gi", pods: "100" }, conditions: [{ type: "Ready", status: "True" }] } });
   }

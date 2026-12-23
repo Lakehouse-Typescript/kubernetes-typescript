@@ -14,7 +14,6 @@ const decimalSuffixes: Readonly<Record<string, QuantityRatio>> = {
   u: { numerator: 1n, denominator: 1_000_000n },
   m: { numerator: 1n, denominator: 1_000n },
   k: { numerator: 1_000n, denominator: 1n },
-  K: { numerator: 1_000n, denominator: 1n },
   M: { numerator: 1_000_000n, denominator: 1n },
   G: { numerator: 1_000_000_000n, denominator: 1n },
   T: { numerator: 1_000_000_000_000n, denominator: 1n },
@@ -66,13 +65,14 @@ export function parseQuantityRatio(value: unknown): QuantityRatio | undefined {
 }
 
 function parseUncachedQuantityRatio(value: string): QuantityRatio | undefined {
-  const match = /^([+]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?([a-zA-Z]*)$/.exec(value);
+  // Like upstream, a quantity has either a decimal exponent or a suffix, never both.
+  const match = /^([+]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+)|([a-zA-Z]*))$/.exec(value);
   if (match === null) return undefined;
   const whole = match[2] ?? "0";
   const fraction = match[3] ?? match[4] ?? "";
   const exponent = Number(match[5] ?? "0");
   if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return undefined;
-  const suffix = match[6]!;
+  const suffix = match[6] ?? "";
   const factor = Object.hasOwn(decimalSuffixes, suffix) ? decimalSuffixes[suffix] : undefined;
   const binaryFactor = Object.hasOwn(binarySuffixes, suffix) ? binarySuffixes[suffix] : undefined;
   if (factor === undefined && binaryFactor === undefined) return undefined;
@@ -105,11 +105,11 @@ export function formatExactResourceQuantity(value: bigint): string {
   const sign = value < 0n ? "-" : "";
   const magnitude = value < 0n ? -value : value;
   for (const [scale, suffix] of [
-    [resourceQuantityScale, ""], [1_000_000n, "m"], [1_000n, "u"], [1n, "n"],
+    [resourceQuantityScale, ""], [1_000_000n, "m"], [1_000n, "u"],
   ] as const) {
     if (magnitude % scale === 0n) return sign + (magnitude / scale).toString() + suffix;
   }
-  return sign + magnitude.toString();
+  return sign + magnitude.toString() + "n";
 }
 
 export function addResources(target: ResourceVector, source: ResourceVector): void {

@@ -546,7 +546,7 @@ const coordinatedElectionTask = featureGates.CoordinatedLeaderElection === true
   : Promise.resolve();
 
 const schedulerTask = runWithLeadership("kube-scheduler", (signal) => {
-  const scheduler = new DefaultScheduler(server.controllerStore, server.registry, {
+  const scheduler = new DefaultScheduler(server.schedulerStore, server.registry, {
     profiles: schedulerConfiguration.profiles,
     extenders: schedulerConfiguration.extenders,
     podInitialBackoffSeconds: schedulerConfiguration.podInitialBackoffSeconds,

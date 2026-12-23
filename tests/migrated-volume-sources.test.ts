@@ -7,6 +7,7 @@ import { csiDriverForProvisioner, inlineMigrationVolume, translateInTreeVolume, 
   translatedStorageClass } from "../src/storage/csi-migration.js";
 
 const registry = new ResourceRegistry();
+const storageClassBase = { apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: "sc" } };
 const pods = registry.getByPlural("pods")!, volumes = registry.getByPlural("persistentvolumes")!;
 
 function invalid(field: string) {
@@ -21,18 +22,18 @@ test("Migrated sources validate the upstream Pod and PersistentVolume fields", (
     const pod = { metadata: { name: "app" }, spec: { containers: [{ name: "app", image: "app" }], volumes: [{ name: "data", [kind]: {} }] } };
     const volume = { metadata: { name: "pv" }, spec: { [kind]: {} } };
     assert.throws(() => normalizeObject(pod, pods, "ns"), invalid(`spec.volumes[0].${kind}.${field}`));
-    assert.throws(() => normalizeObject(volume, volumes), invalid(`spec.${kind}.${field}`));
+    assert.throws(() => normalizeObject(volume, volumes, undefined), invalid(`spec.${kind}.${field}`));
   }
   const pv = (kind: string, value: object) => ({ metadata: { name: "pv" }, spec: { [kind]: value } });
-  assert.throws(() => normalizeObject(pv("awsElasticBlockStore", { volumeID: "vol", partition: 256 }), volumes),
+  assert.throws(() => normalizeObject(pv("awsElasticBlockStore", { volumeID: "vol", partition: 256 }), volumes, undefined),
     invalid("spec.awsElasticBlockStore.partition"));
-  assert.throws(() => normalizeObject(pv("azureDisk", { diskName: "disk", diskURI: "https://blob", kind: "Managed" }), volumes),
+  assert.throws(() => normalizeObject(pv("azureDisk", { diskName: "disk", diskURI: "https://blob", kind: "Managed" }), volumes, undefined),
     invalid("spec.azureDisk.diskURI"));
-  assert.throws(() => normalizeObject(pv("azureDisk", { diskName: "disk", diskURI: "/subscriptions/id", kind: "Managed", cachingMode: "bad" }), volumes),
+  assert.throws(() => normalizeObject(pv("azureDisk", { diskName: "disk", diskURI: "/subscriptions/id", kind: "Managed", cachingMode: "bad" }), volumes, undefined),
     invalid("spec.azureDisk.cachingMode"));
-  assert.throws(() => normalizeObject(pv("cinder", { volumeID: "id", secretRef: { name: "secret" } }), volumes),
+  assert.throws(() => normalizeObject(pv("cinder", { volumeID: "id", secretRef: { name: "secret" } }), volumes, undefined),
     invalid("spec.cinder.secretRef.namespace"));
-  assert.throws(() => normalizeObject(pv("azureFile", { secretName: "secret", shareName: "share", secretNamespace: "" }), volumes),
+  assert.throws(() => normalizeObject(pv("azureFile", { secretName: "secret", shareName: "share", secretNamespace: "" }), volumes, undefined),
     invalid("spec.azureFile.secretNamespace"));
 });
 
@@ -94,12 +95,12 @@ test("StorageClass migration translates Azure zones and vSphere parameters", () 
     csimigration: "true",
   });
 
-  assert.throws(() => translatedStorageClass({ provisioner: "kubernetes.io/aws-ebs", parameters: { zone: "a", zones: "b" } }),
+  assert.throws(() => translatedStorageClass({ ...storageClassBase, provisioner: "kubernetes.io/aws-ebs", parameters: { zone: "a", zones: "b" } }),
     /both zone and zones/);
-  assert.throws(() => translatedStorageClass({ provisioner: "kubernetes.io/gce-pd", parameters: { zone: "a" },
+  assert.throws(() => translatedStorageClass({ ...storageClassBase, provisioner: "kubernetes.io/gce-pd", parameters: { zone: "a" },
     allowedTopologies: [{ matchLabelExpressions: [] }] }), /both allowedTopologies and zone parameters/);
 
-  const portworx = translatedStorageClass({ provisioner: "kubernetes.io/portworx-volume", parameters: {
+  const portworx = translatedStorageClass({ ...storageClassBase, provisioner: "kubernetes.io/portworx-volume", parameters: {
     "openstorage.io/auth-secret-name": "storage-auth", "openstorage.io/auth-secret-namespace": "team",
   } });
   assert.equal((portworx.parameters as Record<string, string>)?.["csi.storage.k8s.io/provisioner-secret-name"], "storage-auth");

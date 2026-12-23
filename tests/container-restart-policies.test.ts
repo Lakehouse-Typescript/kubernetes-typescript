@@ -29,6 +29,7 @@ function fixture(state: string | undefined, type: string, exitCode = 1) {
         ? { state: "terminated", exitCode, status: { ready: true, state: { terminated: { exitCode } } } }
         : { state: "running", status: { ready: true, state: { running: {} } } };
     },
+    recordPodWarningEvent() {},
     async startContainerWithLifecycle() { calls.push("start-existing"); return false; },
     async createAndStartContainer(...args: unknown[]) {
       calls.push("create:" + args[10] + ":" + args[11] + ":" + args[15]);
@@ -45,9 +46,7 @@ function fixture(state: string | undefined, type: string, exitCode = 1) {
   return { calls, containers, retryStates, ensure, omitContainers: () => { omitContainers = true; } };
 }
 
-test("container restart policies honor exit codes and preserve termination details", async (context) => {
-  let now = 10_000;
-  context.mock.method(Date, "now", () => now);
+test("container restart policies honor exit codes and preserve termination details", async () => {
   for (const entry of [
     { policy: "Never", code: 1, restart: false },
     { policy: "OnFailure", code: 0, restart: false },
@@ -56,38 +55,36 @@ test("container restart policies honor exit codes and preserve termination detai
   ]) {
     const f = fixture("CONTAINER_EXITED", "container", entry.code);
     const first = await f.ensure({ policy: entry.policy });
-    assert.equal(first.state, entry.restart ? "waiting" : "terminated");
+    assert.equal(first.state, entry.restart ? "running" : "terminated");
     if (!entry.restart) {
       assert.equal(f.retryStates.size, 0);
       continue;
     }
     assert.deepEqual(first.status.lastState, { terminated: { exitCode: entry.code } });
-    now += 1_001;
-    const restarted = await f.ensure({ policy: entry.policy });
-    assert.equal(restarted.state, "running");
-    assert.deepEqual(restarted.status.lastState, { terminated: { exitCode: entry.code } });
     assert.deepEqual(f.calls.slice(-2), ["remove:current", "create:3:false:false"]);
+    const second = await f.ensure({ policy: entry.policy });
+    assert.equal(second.state, "waiting");
+    assert.deepEqual(second.status.lastState, { terminated: { exitCode: entry.code } });
   }
 });
 
-test("container restart rules select restart-all and fall back to the container policy", async (context) => {
-  let now = 10_000;
-  context.mock.method(Date, "now", () => now);
+test("container restart rules select restart-all and fall back to the container policy", async () => {
   const rules = [{ action: "RestartAllContainers", exitCodes: { operator: "In", values: [42] } },
     { action: "Restart", exitCodes: { operator: "NotIn", values: [0, 42] } }];
   for (const [code, expected] of [[42, "all"], [7, "one"], [0, "none"]] as const) {
     const f = fixture("CONTAINER_EXITED", "container", code);
     const options = { policy: "Never", spec: { restartPolicy: "OnFailure", restartPolicyRules: rules } };
-    const first = await f.ensure(options);
+    const result = await f.ensure(options);
     if (expected === "none") {
-      assert.equal(first.state, "terminated");
+      assert.equal(result.state, "terminated");
       continue;
     }
-    assert.equal(first.state, "waiting");
-    now += 1_001;
-    const result = await f.ensure(options);
     assert.equal(result.restartAllRequested, expected === "all" ? true : undefined);
     assert.equal(f.calls.includes("remove:current"), expected === "one");
+    // Like upstream, a rule that restarts the container backs off, and one that restarts the whole Pod never does.
+    const again = await f.ensure(options);
+    assert.equal(again.restartAllRequested, expected === "all" ? true : undefined);
+    assert.equal(again.state, expected === "all" ? "terminated" : "waiting");
   }
 });
 
@@ -95,9 +92,11 @@ test("completed init and ephemeral containers do not restart", async () => {
   const init = fixture("CONTAINER_EXITED", "init", 0);
   assert.equal((await init.ensure({ init: true })).state, "terminated");
   const sidecar = fixture("CONTAINER_EXITED", "init", 0);
-  assert.equal((await sidecar.ensure({ init: true, spec: { restartPolicy: "Always" } })).state, "waiting");
+  assert.equal((await sidecar.ensure({ init: true, spec: { restartPolicy: "Always" } })).state, "running");
   const startedSidecar = fixture("CONTAINER_EXITED", "init", 1);
-  const started = await startedSidecar.ensure({ init: true, spec: { restartPolicy: "Always" }, status: { started: true } });
+  const crashed = { init: true, spec: { restartPolicy: "Always" }, status: { started: true } };
+  await startedSidecar.ensure(crashed);
+  const started = await startedSidecar.ensure(crashed);
   assert.equal(started.state, "waiting");
   assert.equal(started.status.started, true);
   const ephemeral = fixture("CONTAINER_EXITED", "ephemeral", 1);
@@ -170,14 +169,14 @@ test("container restart rules skip malformed entries and fall back after unknown
       { action: "Restart", exitCodes: { operator: "Unknown", values: [7] } },
     ],
   } });
-  assert.equal(malformedResult.state, "waiting");
+  assert.equal(malformedResult.state, "running");
 
   const unknownAction = fixture("CONTAINER_EXITED", "container", 42);
   const actionResult = await unknownAction.ensure({ policy: "Never", spec: {
     restartPolicy: "OnFailure",
     restartPolicyRules: [{ action: "Ignore", exitCodes: { operator: "In", values: [42] } }],
   } });
-  assert.equal(actionResult.state, "waiting");
+  assert.equal(actionResult.state, "running");
 });
 
 test("container recovery handles sparse specs and empty CRI lists", async () => {

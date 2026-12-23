@@ -26,7 +26,7 @@ test("image locality accounts for image spread and includes init and volume imag
       volumes: [{ image: { reference: "missing" } }] } };
   const scores = imageLocalityScores(pod, nodes);
   assert.ok((scores.get("a") ?? 0) > (scores.get("b") ?? 0));
-  assert.equal(imageLocalityScores(pod, [node("c", [])]).get("c"), 0);
+  assert.equal(imageLocalityScores(pod, [node("c", [])]).get("c") ?? 0, 0);
 });
 
 test("node image inventory sorts, deduplicates names, and honors the limit", () => {

@@ -858,7 +858,7 @@ test("group snapshot selectors cover expression operators and malformed selector
     const controller = new SnapshotCommonController(store, registry, async () => {}, true);
     try {
       await store.create(claims, { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
-        name: "source", namespace: "ns", uid: "claim-uid", labels: scenario.labels,
+        name: "source", namespace: "ns", uid: "claim-uid", labels: scenario.labels as Record<string, string>,
       }, spec: { volumeName: "pv" }, status: { phase: "Bound" } });
       await store.create(volumes, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: "pv" },
         spec: { claimRef: { name: "source", namespace: "ns", uid: "claim-uid" },

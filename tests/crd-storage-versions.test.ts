@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
-import { ResourceRegistry } from "../src/api/resources.js";
+import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -164,7 +164,7 @@ test("conversion webhooks receive only objects that need conversion", async () =
   const target = resources.find((resource) => resource.version === "v1")!;
   const server = new KubeApiServer();
   const internal = server as unknown as {
-    convertCustomResourceObjects(objects: KubernetesObject[], source: typeof source, target: typeof target): Promise<KubernetesObject[]>;
+    convertCustomResourceObjects(objects: KubernetesObject[], source: ResourceDefinition, target: ResourceDefinition): Promise<KubernetesObject[]>;
     webhookClient: { target: () => Promise<object>; postReview: (target: object, review: {
       apiVersion: string; request: { uid: string; desiredAPIVersion: string; objects: KubernetesObject[] };
     }) => Promise<unknown> };

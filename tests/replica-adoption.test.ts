@@ -106,3 +106,24 @@ test("ReplicaSet availability updates when the minimum ready interval elapses", 
     await store.close();
   }
 });
+
+test("ReplicaSet Pods use generateName with a five-character suffix like the API server", async () => {
+  const store = new MemoryObjectStore();
+  const controller = new ReplicaController(store, registry);
+  try {
+    const long = "a".repeat(70);
+    await store.create(sets, replicaSet(2));
+    await store.create(sets, { ...replicaSet(1), metadata: { name: long, namespace: "ns", uid: long },
+      spec: { ...replicaSet(1).spec as Record<string, unknown>, selector: { matchLabels: { app: "long" } },
+        template: { metadata: { labels: { app: "long" } }, spec: { containers: [{ name: "web", image: "web" }] } } } });
+    await reconcile(controller);
+    const created = (await store.list(pods, "ns")).items;
+    const web = created.filter((item) => item.metadata.generateName === "web-");
+    assert.equal(web.length, 2);
+    for (const item of web) assert.match(item.metadata.name!, /^web-[bcdfghjklmnpqrstvwxz2456789]{5}$/);
+    const truncated = created.find((item) => item.metadata.generateName === long + "-");
+    assert.match(truncated?.metadata.name ?? "", new RegExp(`^${"a".repeat(58)}[bcdfghjklmnpqrstvwxz2456789]{5}$`));
+  } finally {
+    await store.close();
+  }
+});

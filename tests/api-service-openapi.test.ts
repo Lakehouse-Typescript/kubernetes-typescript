@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
-import { ApiServiceProxy } from "../src/server/api-service-proxy.js";
+import type { KubernetesObject } from "../src/api/types.js";
+import type { UserInfo } from "../src/auth/authentication.js";
+import { ApiServiceProxy, type ApiServiceBackendTarget } from "../src/server/api-service-proxy.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 async function fixture() {
@@ -24,11 +26,11 @@ test("APIService OpenAPI discovery merges routes by priority and falls back to v
   await add("apps", 100);
   let now = Date.now();
   context.mock.method(Date, "now", () => now);
-  context.mock.method(proxy, "backendTarget", async (service) => ({ hostname: service.metadata.name!, port: 443,
+  context.mock.method(proxy, "backendTarget", async (service: KubernetesObject) => ({ hostname: service.metadata.name!, port: 443,
     servername: "localhost", host: "localhost", rejectUnauthorized: true }));
   let unavailable = false;
   const calls: string[] = [];
-  context.mock.method(proxy, "requestBody", async (target, path) => {
+  context.mock.method(proxy, "requestBody", async (target: ApiServiceBackendTarget, path: string) => {
     calls.push(target.hostname + path);
     if (path === "/openapi/v3") {
       if (target.hostname === "v1.fallback.example") return { statusCode: 404, body: Buffer.alloc(0) };
@@ -70,6 +72,29 @@ test("APIService OpenAPI discovery merges routes by priority and falls back to v
   assert.equal(removed.routes.get("apis/shared.example/v1")?.metadata.name, "v1.beta.example");
 });
 
+test("APIService OpenAPI v3 skips a fallback when the remote v2 document is unavailable", async (context) => {
+  const { proxy, store, add } = await fixture();
+  await add("unavailable-v2.example", 10);
+  const paths: string[] = [];
+  context.mock.method(proxy, "backendTarget", async (service: KubernetesObject) => ({
+    hostname: service.metadata.name!, port: 443, servername: "localhost", host: "localhost", rejectUnauthorized: true,
+  }));
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string) => {
+    paths.push(path);
+    return { statusCode: path === "/openapi/v3" ? 404 : 503, body: Buffer.alloc(0) };
+  });
+
+  try {
+    const discovery = await proxy.openApiV3Discovery();
+    assert.deepEqual(discovery.paths, {});
+    assert.equal(discovery.routes.size, 0);
+    assert.equal(discovery.documents.size, 0);
+    assert.deepEqual(paths.sort(), ["/openapi/v2", "/openapi/v3"]);
+  } finally {
+    await store.close();
+  }
+});
+
 test("APIService OpenAPI v2 reuses ETags and retains the last successful document", async (context) => {
   const { proxy, add } = await fixture();
   await add("widgets.example", 10);
@@ -78,7 +103,7 @@ test("APIService OpenAPI v2 reuses ETags and retains the last successful documen
   context.mock.method(proxy, "backendTarget", async () => ({ hostname: "localhost", port: 443,
     servername: "localhost", host: "localhost", rejectUnauthorized: true }));
   const etags: Array<string | undefined> = [];
-  context.mock.method(proxy, "requestBody", async (_target, path, _limit, _timeout, _signal, _headers, etag) => {
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string, _limit: number, _timeout: number, _identity: UserInfo | undefined, _accept: string | undefined, etag: string | undefined) => {
     assert.equal(path, "/openapi/v2");
     etags.push(etag);
     if (response === "unchanged") return { statusCode: 304, body: Buffer.alloc(0) };
@@ -95,4 +120,35 @@ test("APIService OpenAPI v2 reuses ETags and retains the last successful documen
   now += 16_000;
   assert.equal(await proxy.openApiV2Document(), first);
   assert.deepEqual(etags, [undefined, '"version-1"', '"version-1"']);
+});
+
+test("concurrent APIService OpenAPI v2 requests share one upstream read", async (context) => {
+  const { proxy, store, add } = await fixture();
+  await add("concurrent.example", 10);
+  let finishRequest!: (response: { statusCode: number; body: Buffer }) => void;
+  let requestStarted!: () => void;
+  const pendingRequest = new Promise<{ statusCode: number; body: Buffer }>((resolve) => { finishRequest = resolve; });
+  const started = new Promise<void>((resolve) => { requestStarted = resolve; });
+  let calls = 0;
+  context.mock.method(proxy, "backendTarget", async () => ({ hostname: "localhost", port: 443,
+    servername: "localhost", host: "localhost", rejectUnauthorized: true }));
+  context.mock.method(proxy, "requestBody", () => {
+    calls++;
+    requestStarted();
+    return pendingRequest;
+  });
+
+  try {
+    const first = proxy.openApiV2Document();
+    await started;
+    const second = proxy.openApiV2Document();
+    finishRequest({ statusCode: 200, body: Buffer.from(JSON.stringify({ swagger: "2.0", paths: {
+      "/apis/concurrent.example/v1/widgets": { get: { responses: { "200": { description: "ok" } } } },
+    } })) });
+    const [firstDocument, secondDocument] = await Promise.all([first, second]);
+    assert.strictEqual(secondDocument, firstDocument);
+    assert.equal(calls, 1);
+  } finally {
+    await store.close();
+  }
 });

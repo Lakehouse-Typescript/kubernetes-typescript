@@ -8,8 +8,8 @@ function hpa(spec: unknown, apiVersion = "autoscaling/v2", status?: unknown): Ku
     apiVersion,
     kind: "HorizontalPodAutoscaler",
     metadata: { name: "web", namespace: "default" },
-    spec,
-    ...(status === undefined ? {} : { status }),
+    spec: spec as Record<string, unknown> | undefined,
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }),
   };
 }
 

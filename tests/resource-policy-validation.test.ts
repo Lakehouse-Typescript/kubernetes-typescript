@@ -49,7 +49,7 @@ test("resource quotas reject malformed status and quantity maps with precise fie
   const quotas = resource("resourcequotas");
   checkFields(fields(() => validateResourceQuotaStatus({
     apiVersion: "v1", kind: "ResourceQuota", metadata: { name: "budget" }, status: "invalid",
-  })), ["status"]);
+  } as unknown as KubernetesObject)), ["status"]);
   assert.doesNotThrow(() => normalizeObject({ metadata: { name: "budget" }, spec: {
     hard: { "requests.cpu": "1.5" },
   } }, quotas, "ns", { validateSchema: false }));
@@ -123,7 +123,7 @@ test("quota selectors validate scope operators and resource compatibility", () =
       { scopeName: "PriorityClass", operator: "NotIn", values: [1] },
       { scopeName: "Terminating", operator: "In", values: ["x"] },
       { scopeName: "VolumeAttributesClass", operator: "Exists" }] } })),
-  ["spec.scopes", "spec.scopeSelector.matchExpressions[0]", "spec.scopeSelector.matchExpressions[1].scopeName",
+  ["spec.scopes", "spec.scopeSelector.matchExpressions[0].scopeName", "spec.scopeSelector.matchExpressions[1].scopeName",
     "spec.scopeSelector.matchExpressions[1].operator", "spec.scopeSelector.matchExpressions[2].values",
     "spec.scopeSelector.matchExpressions[3].operator", "spec.scopeSelector.matchExpressions", "spec.hard[requests.cpu]"]);
   checkFields(fields(() => quota({ hard: [], scopes: "BestEffort", scopeSelector: { matchExpressions: "invalid" } })),
@@ -139,7 +139,7 @@ test("LimitRange checks ratios and non-overcommittable defaults", () => {
   ["spec.limits[0].default.cpu", "spec.limits[0].defaultRequest.cpu", "spec.limits[0].defaultRequest.example.com/gpu",
     "spec.limits[0].maxLimitRequestRatio.cpu", "spec.limits[0].maxLimitRequestRatio.memory"]);
   checkFields(fields(() => limit([null, { type: "Container", min: "invalid" }, { type: "Container", max: { cpu: "-1" } }])),
-    ["spec.limits[0]", "spec.limits[1].min", "spec.limits[2].type", "spec.limits[2].max.cpu"]);
+    ["spec.limits[0].type", "spec.limits[1].min", "spec.limits[2].type", "spec.limits[2].max.cpu"]);
 });
 
 test("disruption budgets validate selector shapes and health counters", () => {

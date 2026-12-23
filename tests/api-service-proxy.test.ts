@@ -3,7 +3,7 @@ import test from "node:test";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { initializeApiServiceStatus } from "../src/api/api-service-status.js";
 import { ResourceRegistry } from "../src/api/resources.js";
-import { ApiServiceProxy } from "../src/server/api-service-proxy.js";
+import { ApiServiceProxy, type ApiServiceBackendTarget } from "../src/server/api-service-proxy.js";
 import { legacyResourcesToDiscovery, remoteVersionDiscovery } from "../src/server/aggregated-discovery.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
@@ -204,7 +204,7 @@ test("APIService group discovery merges priorities and ignores malformed or loca
       apiVersion: resource.apiVersion,
       kind: resource.kind,
       metadata: { name },
-      spec,
+      spec: spec as Record<string, unknown> | undefined,
     });
   };
   try {
@@ -310,7 +310,7 @@ test("APIService probes handle malformed specs and core group discovery", async 
     apiVersion: "apiregistration.k8s.io/v1",
     kind: "APIService",
     metadata: { name: "malformed" },
-    spec: "invalid",
+    spec: "invalid" as unknown as Record<string, unknown>,
   }), { available: false, reason: "FailedDiscoveryCheck", message: "APIService must declare a version" });
   assert.deepEqual(await proxy.checkApiService({
     apiVersion: "apiregistration.k8s.io/v1",
@@ -327,7 +327,7 @@ test("APIService probes handle malformed specs and core group discovery", async 
     host: "localhost",
     rejectUnauthorized: true,
   }));
-  const request = context.mock.method(coreProxy, "requestBody", async (_target, path) => {
+  const request = context.mock.method(coreProxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string) => {
     assert.equal(path, "/api/v1");
     return { statusCode: 200, body: Buffer.from(JSON.stringify({ groupVersion: "v1" })) };
   });
@@ -459,7 +459,7 @@ test("remote discovery falls back to legacy and retains stale resources after fa
   context.mock.method(Date, "now", () => now);
   let failed = false;
   const paths: string[] = [];
-  context.mock.method(proxy, "requestBody", async (_target, path) => {
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string) => {
     paths.push(path);
     if (failed) return { statusCode: 503, body: Buffer.alloc(0) };
     if (path === "/apis") return { statusCode: 404, body: Buffer.alloc(0) };

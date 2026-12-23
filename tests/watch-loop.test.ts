@@ -31,7 +31,7 @@ test("shared watch loop observes changes and closes when aborted", async () => {
   let resolveChange: (() => void) | undefined;
   const changed = new Promise<void>((resolve) => { resolveChange = resolve; });
   const watch = runWatchLoop(store, { resource, includeInitialState: true }, controller.signal, {
-    onInitial: (changes) => initialCount.push(changes.length),
+    onInitial: (changes) => { initialCount.push(changes.length); },
     onChange: () => resolveChange?.(),
     onError: (error) => { throw error; },
   });
@@ -157,7 +157,7 @@ test("shared watch loop stops initial delivery when cancellation arrives between
   let closed = false;
   const events: AsyncIterable<StoreWatchEvent> = { async *[Symbol.asyncIterator]() {} };
 
-  await runWatchLoop(watchStore(subscription(initial, events, () => { closed = true; })), { resource }, controller.signal, {
+  await runWatchLoop(watchStore(subscription(initial, events, () => { closed = true; })), { resource, includeInitialState: false }, controller.signal, {
     onChange: () => { delivered += 1; },
     onError: (error) => { throw error; },
   });
@@ -181,7 +181,7 @@ test("shared watch loop skips bookmarks and stops event delivery after cancellat
   let delivered = 0;
   let closed = false;
 
-  await runWatchLoop(watchStore(subscription([], events(), () => { closed = true; })), { resource }, controller.signal, {
+  await runWatchLoop(watchStore(subscription([], events(), () => { closed = true; })), { resource, includeInitialState: false }, controller.signal, {
     onChange: () => { delivered += 1; },
     onError: (error) => { throw error; },
   });

@@ -1,15 +1,16 @@
-import { ApiError, notFound, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
+import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
-import { cloneObject, type KubernetesObject } from "../api/types.js";
-import { cloneStoredObject } from "./clone-stored-object.js";
+import type { KubernetesObject } from "../api/types.js";
+import { cloneIncomingObject, cloneStoredObject } from "./clone-stored-object.js";
 import { storageResourceKey } from "./resource-key.js";
-import { averageSerializedObjectSize, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
+import { averageSerializedObjectSize, clonePageObject, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
+import { mapInSlices } from "./map-in-slices.js";
 import { createWatchQueue } from "./watch-queue.js";
 import type { AsyncQueue } from "./async-queue.js";
 import { defaultEventTtlSeconds, eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
 import { EventExpirationQueue } from "./event-expiration-queue.js";
-import { compareListKeys, compareListObjects, encodedListKey, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, updatePodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
+import { compareListKeys, compareListObjects, encodedListKey, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, updatePodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
 import type {
   ObjectStore,
   StoreChange,
@@ -27,8 +28,14 @@ import type {
   WatchSubscription,
 } from "./object-store.js";
 
+interface HistoryEntry {
+  change: StoreChange;
+  collection: string;
+  bytes: number;
+}
+
 class ChangeHistory {
-  private readonly entries: Array<{ change: StoreChange; bytes: number } | undefined> = [];
+  private readonly entries: Array<HistoryEntry | undefined> = [];
   private first = 0;
   private count = 0;
   private bytes = 0;
@@ -40,23 +47,23 @@ class ChangeHistory {
 
   get length(): number { return this.count; }
 
-  at(index: number): StoreChange | undefined {
+  at(index: number): HistoryEntry | undefined {
     if (index < 0 || index >= this.count) return undefined;
-    return this.entries[(this.first + index) % this.limit]?.change;
+    return this.entries[(this.first + index) % this.limit];
   }
 
   firstAfter(revision: bigint): number {
     let start = 0, end = this.length;
     while (start < end) {
       const middle = Math.floor((start + end) / 2);
-      const change = this.at(middle);
+      const change = this.at(middle)?.change;
       if (change !== undefined && BigInt(change.revision) <= revision) start = middle + 1;
       else end = middle;
     }
     return start;
   }
 
-  push(change: StoreChange): StoreChange | undefined {
+  push(change: StoreChange, collection: string): StoreChange | undefined {
     if (this.limit === 0 || this.byteLimit === 0) return change;
     const bytes = storedChangeByteSize(change);
     let removed: StoreChange | undefined;
@@ -69,7 +76,7 @@ class ChangeHistory {
       this.count--;
     }
     if (this.limit === 0 || bytes > this.byteLimit) return change;
-    this.entries[(this.first + this.count) % this.limit] = { change, bytes };
+    this.entries[(this.first + this.count) % this.limit] = { change, collection, bytes };
     this.count++;
     this.bytes += bytes;
     return removed;
@@ -84,6 +91,24 @@ interface MemoryCollection {
   podNodeKeys?: Map<string, Set<string>>;
   indexWrites?: number;
 }
+
+interface RewoundKey {
+  key: string;
+  order: string;
+  // Undefined when the object did not exist at the snapshot revision.
+  previous: KubernetesObject | undefined;
+}
+
+// The keys changed since a snapshot revision, with their versions at that revision.
+interface Rewind {
+  revision: bigint;
+  processedRevision: bigint;
+  keys: Map<string, RewoundKey>;
+  ordered: RewoundKey[];
+}
+
+// Clients page through a few snapshots at a time. An evicted entry is rebuilt from history.
+const maxRewinds = 16;
 
 interface StoreWatcher {
   resourceKey: string;
@@ -117,7 +142,7 @@ export class MemoryObjectStore implements ObjectStore {
   private readonly watchersByResource = new Map<string, Set<StoreWatcher>>();
   private readonly podWatchersByNode = new Map<string, Set<StoreWatcher>>();
   private readonly history: ChangeHistory;
-  private readonly historyResources = new WeakMap<StoreChange, string>();
+  private readonly rewinds = new Map<string, Rewind>();
   private readonly eventExpirations = new EventExpirationQueue();
   private eventExpirationTimer?: NodeJS.Timeout;
   private eventExpirationDeadline?: number;
@@ -167,17 +192,11 @@ export class MemoryObjectStore implements ObjectStore {
         .map((object) => projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
       return { revision: this.revision.toString(), items };
     }
-    const items: KubernetesObject[] = [];
-    const collection = this.collection(resource);
-    if (collection !== undefined) {
-      for (const key of this.orderedKeys(collection, namespace)) {
-        const object = collection.objects.get(key);
-        if (object !== undefined && sameScope(object, namespace)) {
-          items.push(projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
-        }
-      }
-    }
-    return { revision: this.revision.toString(), items };
+    // Stored versions are immutable. These references stay a consistent snapshot while they are copied.
+    const revision = this.revision.toString();
+    const items = await mapInSlices(this.orderedObjects(resource, namespace), projection === undefined ? cloneStoredObject :
+      (object) => projectStoreObject(object, projection), options?.signal);
+    return { revision, items };
   }
 
   async listAtRevision(resource: ResourceDefinition, namespace: string | undefined, revision: string, options?: StoreListOptions): Promise<StoreList> {
@@ -187,9 +206,8 @@ export class MemoryObjectStore implements ObjectStore {
     if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
     if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
     if (requested === this.revision) return this.list(resource, namespace, undefined, options);
-    const objects = this.objectsAtRevision(resource, namespace, requested);
-    const items = [...objects.values()].filter((object) => options?.podNodeName === undefined || podNodeNameFor(object) === options.podNodeName);
-    return { revision: requested.toString(), items: items.sort(compareListObjects).map(cloneStoredObject) };
+    const objects = this.objectsAtRevision(resource, namespace, requested, options?.podNodeName);
+    return { revision: requested.toString(), items: await mapInSlices(objects, cloneStoredObject, options?.signal) };
   }
 
   async listPage(resource: ResourceDefinition, namespace: string | undefined, options: StoreListPageOptions): Promise<StoreListPage> {
@@ -202,8 +220,7 @@ export class MemoryObjectStore implements ObjectStore {
     if (options.podNodeName !== undefined) {
       const objects = requested === this.revision
         ? this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)
-        : [...this.objectsAtRevision(resource, namespace, requested).values()]
-          .filter((object) => podNodeNameFor(object) === options.podNodeName).sort(compareListObjects);
+        : this.objectsAtRevision(resource, namespace, requested, options.podNodeName);
       let start = 0, end = objects.length;
       if (after !== undefined) {
         while (start < end) {
@@ -214,7 +231,7 @@ export class MemoryObjectStore implements ObjectStore {
         }
       }
       const totalCount = objects.length - start;
-      return { revision: requested.toString(), items: objects.slice(start, start + options.limit).map(cloneStoredObject),
+      return { revision: requested.toString(), items: objects.slice(start, start + options.limit).map(clonePageObject),
         more: totalCount > options.limit, totalCount };
     }
     if (requested !== this.revision) return this.historicalPage(resource, namespace, requested, options);
@@ -228,7 +245,7 @@ export class MemoryObjectStore implements ObjectStore {
       totalCount = keys.length - start;
       for (let index = start; index < Math.min(keys.length, start + options.limit); index++) {
         const object = collection.objects.get(keys[index] ?? "");
-        if (object !== undefined) items.push(cloneStoredObject(object));
+        if (object !== undefined) items.push(clonePageObject(object));
       }
     }
     return { revision: requested.toString(), items, more: totalCount > options.limit, totalCount };
@@ -260,19 +277,11 @@ export class MemoryObjectStore implements ObjectStore {
       objects.push(object);
     };
     if (requested !== this.revision) {
-      for (const object of [...this.objectsAtRevision(resource, namespace, requested).values()].sort(compareListObjects)) append(object);
+      for (const object of this.objectsAtRevision(resource, namespace, requested)) append(object);
+    } else if (options.podNodeName === undefined) {
+      for (const object of this.orderedObjects(resource, namespace)) append(object);
     } else {
-      const collection = this.collection(resource);
-      if (collection !== undefined) {
-        if (options.podNodeName === undefined) {
-          for (const key of this.orderedKeys(collection, namespace)) {
-            const object = collection.objects.get(key);
-            if (object !== undefined) append(object);
-          }
-        } else {
-          for (const object of this.podNodeObjects(collection, namespace, options.podNodeName)) append(object);
-        }
-      }
+      for (const object of this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)) append(object);
     }
     // Stored versions are immutable. Retain references while copying only the requested page.
     const limit = options.limit;
@@ -322,8 +331,8 @@ export class MemoryObjectStore implements ObjectStore {
         kind: resource.kind,
       });
     }
-    const stored = cloneObject(object);
-    const change = this.nextChange("ADDED", stored);
+    const stored = cloneIncomingObject(object);
+    const change = this.nextChange(resource, "ADDED", stored);
     stored.metadata.resourceVersion = change.revision;
     this.setObject(resource, key, stored);
     this.publish(resource, change);
@@ -346,14 +355,12 @@ export class MemoryObjectStore implements ObjectStore {
     if (current === undefined) throw notFound(resource.kind, name, namespace);
     const expected = expectedResourceVersion ?? object.metadata.resourceVersion;
     if (expected !== undefined && expected !== current.metadata.resourceVersion) {
-      throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-        name,
-        kind: resource.kind,
-      });
+      throw objectModified(resource.kind, name);
     }
+    if (storedObjectsEqual(current, object)) return cloneStoredObject(current);
 
-    const stored = cloneObject(object);
-    const change = this.nextChange("MODIFIED", stored, current);
+    const stored = cloneIncomingObject(object);
+    const change = this.nextChange(resource, "MODIFIED", stored, current);
     stored.metadata.resourceVersion = change.revision;
     this.setObject(resource, key, stored);
     this.publish(resource, change);
@@ -371,13 +378,10 @@ export class MemoryObjectStore implements ObjectStore {
     const current = this.collection(resource)?.objects.get(key);
     if (current === undefined) throw notFound(resource.kind, name, namespace);
     if (expectedResourceVersion !== undefined && expectedResourceVersion !== current.metadata.resourceVersion) {
-      throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-        name,
-        kind: resource.kind,
-      });
+      throw objectModified(resource.kind, name);
     }
     const deleted = cloneStoredObject(current);
-    const change = this.nextChange("DELETED", deleted, current);
+    const change = this.nextChange(resource, "DELETED", deleted, current);
     deleted.metadata.resourceVersion = change.revision;
     this.deleteObject(resource, key);
     this.cancelEventExpiration(key);
@@ -388,6 +392,8 @@ export class MemoryObjectStore implements ObjectStore {
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
     if (operations.length === 0) return [];
     const keys = new Set<string>();
+    // Updates that change nothing keep their version and emit no event.
+    const unchanged = new Map<StoreTransactionOperation, KubernetesObject>();
     for (const operation of operations) {
       const name = operation.object.metadata.name;
       if (typeof name !== "string" || name.length === 0) {
@@ -412,24 +418,30 @@ export class MemoryObjectStore implements ObjectStore {
       } else {
         if (current === undefined) throw notFound(operation.resource.kind, name, namespace);
         if (operation.expectedResourceVersion !== current.metadata.resourceVersion) {
-          throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-            name,
-            kind: operation.resource.kind,
-          });
+          throw objectModified(operation.resource.kind, name);
         }
+        if (operation.type === "update" && storedObjectsEqual(current, operation.object)) unchanged.set(operation, current);
       }
     }
+    if (unchanged.size === operations.length) return [...unchanged.values()].map(cloneStoredObject);
 
     const transactionRevision = (this.revision + 1n).toString();
     this.revision += 1n;
     const results: KubernetesObject[] = [];
+    const changedResources = new Set<string>();
     for (const operation of operations) {
+      const kept = unchanged.get(operation);
+      if (kept !== undefined) {
+        results.push(cloneStoredObject(kept));
+        continue;
+      }
+      changedResources.add(resourceKey(operation.resource));
       const name = operation.object.metadata.name as string;
       const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
       const key = objectKey(operation.resource, namespace, name);
       if (operation.type === "create") {
-        const stored = cloneObject(operation.object);
-        const change = this.nextChange("ADDED", stored, undefined, transactionRevision);
+        const stored = cloneIncomingObject(operation.object);
+        const change = this.nextChange(operation.resource, "ADDED", stored, undefined, transactionRevision);
         stored.metadata.resourceVersion = change.revision;
         this.setObject(operation.resource, key, stored);
         this.publish(operation.resource, change, false);
@@ -441,8 +453,8 @@ export class MemoryObjectStore implements ObjectStore {
       const current = this.collection(operation.resource)?.objects.get(key);
       if (current === undefined) throw new Error("storage transaction precondition changed during synchronous commit");
       if (operation.type === "update") {
-        const stored = cloneObject(operation.object);
-        const change = this.nextChange("MODIFIED", stored, current, transactionRevision);
+        const stored = cloneIncomingObject(operation.object);
+        const change = this.nextChange(operation.resource, "MODIFIED", stored, current, transactionRevision);
         stored.metadata.resourceVersion = change.revision;
         this.setObject(operation.resource, key, stored);
         this.publish(operation.resource, change, false);
@@ -452,7 +464,7 @@ export class MemoryObjectStore implements ObjectStore {
       }
 
       const deleted = cloneStoredObject(current);
-      const change = this.nextChange("DELETED", deleted, current, transactionRevision);
+      const change = this.nextChange(operation.resource, "DELETED", deleted, current, transactionRevision);
       deleted.metadata.resourceVersion = change.revision;
       this.deleteObject(operation.resource, key);
       this.cancelEventExpiration(key);
@@ -460,7 +472,7 @@ export class MemoryObjectStore implements ObjectStore {
       results.push(cloneStoredObject(change.object));
     }
     if (this.completionWatchers.size > 0) {
-      for (const key of new Set(operations.map((operation) => resourceKey(operation.resource)))) this.publishCompleted(key, transactionRevision);
+      for (const key of changedResources) this.publishCompleted(key, transactionRevision);
     }
     return results;
   }
@@ -470,7 +482,7 @@ export class MemoryObjectStore implements ObjectStore {
     validatePodNodeSelector(options.resource, options.podNodeName);
     validateWatchProjection(options);
     const fields = options.metadataFields === undefined ? undefined : [...options.metadataFields];
-    const queue = createWatchQueue(fields === undefined && options.projectLiveChange === undefined);
+    const queue = createWatchQueue(fields === undefined && options.projectLiveChange === undefined && options.sharedEvents !== true);
     const watcher: StoreWatcher = {
       resourceKey: resourceKey(options.resource),
       namespace: options.namespace,
@@ -544,13 +556,9 @@ export class MemoryObjectStore implements ObjectStore {
         throw resourceExpired("requested resourceVersion is older than the retained watch history");
       }
       for (let index = this.history.firstAfter(requested); index < this.history.length; index++) {
-        const change = this.history.at(index);
-        if (change === undefined) continue;
-        if (
-          this.historyResources.get(change) === watcher.resourceKey &&
-          sameScope(change.object, options.namespace)
-        ) {
-          this.enqueueChange(watcher, change);
+        const entry = this.history.at(index);
+        if (entry?.collection === watcher.resourceKey && sameScope(entry.change.object, options.namespace)) {
+          this.enqueueChange(watcher, entry.change);
         }
       }
     }
@@ -564,6 +572,7 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   private nextChange(
+    resource: ResourceDefinition,
     type: StoreChange["type"],
     object: KubernetesObject,
     previous?: KubernetesObject,
@@ -578,14 +587,17 @@ export class MemoryObjectStore implements ObjectStore {
       object,
       previous,
     };
-    const removed = this.history.push(change);
-    if (removed !== undefined) this.compactedRevision = BigInt(removed.revision);
+    const removed = this.history.push(change, resourceKey(resource));
+    if (removed !== undefined) {
+      this.compactedRevision = BigInt(removed.revision);
+      // Release the versions a compacted snapshot kept alive.
+      for (const [key, rewind] of this.rewinds) if (rewind.revision < this.compactedRevision) this.rewinds.delete(key);
+    }
     return change;
   }
 
   private publish(resource: ResourceDefinition, change: StoreChange, complete = true): void {
     const key = resourceKey(resource);
-    this.historyResources.set(change, key);
     this.publishToWatchers(this.watchersByResource.get(key), change);
     if (this.podWatchersByNode.size > 0 && isCorePodResource(resource)) {
       const node = podNodeNameFor(change.object);
@@ -844,38 +856,96 @@ export class MemoryObjectStore implements ObjectStore {
     if (index >= 0) keys.splice(index, 1);
   }
 
-  private objectsAtRevision(
-    resource: ResourceDefinition, namespace: string | undefined, requested: bigint,
-  ): Map<string, KubernetesObject> {
-    const objects = new Map<string, KubernetesObject>();
-    for (const [key, object] of this.collection(resource)?.objects ?? []) {
-      if (sameScope(object, namespace)) objects.set(key, object);
-    }
-    for (const [key, object] of this.changesAfter(resource, namespace, requested)) {
-      if (object === undefined) objects.delete(key);
-      else objects.set(key, object);
+  private orderedObjects(resource: ResourceDefinition, namespace: string | undefined): KubernetesObject[] {
+    const collection = this.collection(resource);
+    const objects: KubernetesObject[] = [];
+    if (collection === undefined) return objects;
+    for (const key of this.orderedKeys(collection, namespace)) {
+      const object = collection.objects.get(key);
+      if (object !== undefined) objects.push(object);
     }
     return objects;
   }
 
-  private changesAfter(
-    resource: ResourceDefinition, namespace: string | undefined, requested: bigint,
-  ): Map<string, KubernetesObject | undefined> {
-    const changes = new Map<string, KubernetesObject | undefined>();
-    const collectionKey = resourceKey(resource);
-    const first = this.history.firstAfter(requested);
-    // Rewinding in reverse leaves each key at its version at the requested revision.
-    for (let index = this.history.length - 1; index >= first; index--) {
-      const change = this.history.at(index);
-      if (change === undefined) continue;
-      if (this.historyResources.get(change) !== collectionKey || !sameScope(change.object, namespace)) continue;
-      const name = change.object.metadata.name;
-      if (name === undefined) continue;
-      const key = objectKey(resource, resource.namespaced ? change.object.metadata.namespace : undefined, name);
-      if (change.type === "ADDED") changes.set(key, undefined);
-      else if (change.previous !== undefined) changes.set(key, change.previous);
+  private objectsAtRevision(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint, podNodeName?: string,
+  ): KubernetesObject[] {
+    const objects: KubernetesObject[] = [];
+    this.visitAtRevision(resource, namespace, requested, undefined, (object) => {
+      if (podNodeName === undefined || podNodeNameFor(object) === podNodeName) objects.push(object);
+      return true;
+    });
+    return objects;
+  }
+
+  // Merge the changed keys into the current index instead of sorting the whole collection.
+  // Returns the number of objects after the cursor.
+  private visitAtRevision(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint, after: StoreListPageOptions["after"],
+    visit: (object: KubernetesObject) => boolean,
+  ): number {
+    const collection = this.collection(resource);
+    const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace);
+    let index = collection === undefined ? 0 : this.pageStart(collection, keys, after);
+    const rewind = this.rewind(resource, namespace, requested);
+    let changed = 0;
+    if (after !== undefined) {
+      const cursor = encodedListKey(after.namespace, after.name);
+      let end = rewind.ordered.length;
+      while (changed < end) {
+        const middle = Math.floor((changed + end) / 2);
+        if (rewind.ordered[middle]!.order <= cursor) changed = middle + 1;
+        else end = middle;
+      }
     }
-    return changes;
+    let count = keys.length - index;
+    for (let position = changed; position < rewind.ordered.length; position++) {
+      const entry = rewind.ordered[position]!;
+      if (collection?.objects.has(entry.key)) count--;
+      if (entry.previous !== undefined) count++;
+    }
+    while (true) {
+      while (index < keys.length && rewind.keys.has(keys[index]!)) index++;
+      while (changed < rewind.ordered.length && rewind.ordered[changed]!.previous === undefined) changed++;
+      const current = index < keys.length ? collection?.objects.get(keys[index]!) : undefined;
+      const old = rewind.ordered[changed];
+      if (old?.previous !== undefined && (current === undefined ||
+        old.order < encodedListKey(current.metadata.namespace ?? "", current.metadata.name ?? ""))) {
+        if (!visit(old.previous)) return count;
+        changed++;
+      } else if (current !== undefined) {
+        if (!visit(current)) return count;
+        index++;
+      } else return count;
+    }
+  }
+
+  private rewind(resource: ResourceDefinition, namespace: string | undefined, requested: bigint): Rewind {
+    const collectionKey = resourceKey(resource);
+    const cacheKey = JSON.stringify([collectionKey, namespace ?? null, requested.toString()]);
+    const rewind = this.rewinds.get(cacheKey) ??
+      { revision: requested, processedRevision: requested, keys: new Map<string, RewoundKey>(), ordered: [] };
+    this.rewinds.delete(cacheKey);
+    this.rewinds.set(cacheKey, rewind);
+    if (this.rewinds.size > maxRewinds) this.rewinds.delete(this.rewinds.keys().next().value!);
+    if (rewind.processedRevision === this.revision) return rewind;
+    const added: RewoundKey[] = [];
+    for (let index = this.history.firstAfter(rewind.processedRevision); index < this.history.length; index++) {
+      const entry = this.history.at(index);
+      if (entry?.collection !== collectionKey || !sameScope(entry.change.object, namespace)) continue;
+      const { metadata } = entry.change.object;
+      const key = objectKey(resource, resource.namespaced ? metadata.namespace : undefined, metadata.name ?? "");
+      // The first change after the snapshot replaced the version that the snapshot contains.
+      if (rewind.keys.has(key)) continue;
+      const rewound = { key, order: encodedListKey(metadata.namespace ?? "", metadata.name ?? ""), previous: entry.change.previous };
+      rewind.keys.set(key, rewound);
+      added.push(rewound);
+    }
+    rewind.processedRevision = this.revision;
+    if (added.length > 0) {
+      rewind.ordered = rewind.ordered.concat(added).sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
+    }
+    return rewind;
   }
 
   private pageStart(collection: MemoryCollection, keys: string[], after: StoreListPageOptions["after"]): number {
@@ -895,40 +965,11 @@ export class MemoryObjectStore implements ObjectStore {
   private historicalPage(
     resource: ResourceDefinition, namespace: string | undefined, requested: bigint, options: StoreListPageOptions,
   ): StoreListPage {
-    const collection = this.collection(resource);
-    const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace);
-    let index = collection === undefined ? 0 : this.pageStart(collection, keys, options.after);
-    // Merge the changed keys into the current index instead of sorting the whole collection.
-    const changes = this.changesAfter(resource, namespace, requested);
-    const previous: KubernetesObject[] = [];
-    const afterCursor = (object: KubernetesObject): boolean => options.after === undefined || compareListKeys(
-      object.metadata.namespace ?? "", object.metadata.name ?? "", options.after.namespace, options.after.name,
-    ) > 0;
-    let totalCount = keys.length - index;
-    for (const [key, object] of changes) {
-      const current = collection?.objects.get(key);
-      if (current !== undefined && sameScope(current, namespace) && afterCursor(current)) totalCount--;
-      if (object !== undefined && sameScope(object, namespace) && afterCursor(object)) {
-        totalCount++;
-        previous.push(object);
-      }
-    }
-    previous.sort(compareListObjects);
     const items: KubernetesObject[] = [];
-    let previousIndex = 0;
-    while (items.length < options.limit) {
-      while (index < keys.length && changes.has(keys[index] ?? "")) index++;
-      const current = index < keys.length ? collection?.objects.get(keys[index] ?? "") : undefined;
-      const old = previous[previousIndex];
-      if (current === undefined && old === undefined) break;
-      if (old !== undefined && (current === undefined || compareListObjects(old, current) < 0)) {
-        items.push(cloneStoredObject(old));
-        previousIndex++;
-      } else if (current !== undefined) {
-        items.push(cloneStoredObject(current));
-        index++;
-      }
-    }
+    const totalCount = this.visitAtRevision(resource, namespace, requested, options.after, (object) => {
+      items.push(clonePageObject(object));
+      return items.length < options.limit;
+    });
     return { revision: requested.toString(), items, more: totalCount > options.limit, totalCount };
   }
 

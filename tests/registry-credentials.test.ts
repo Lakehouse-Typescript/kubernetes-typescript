@@ -42,3 +42,14 @@ test("image pull credentials follow registry keyring matching and Docker Hub fal
   assert.equal(registryKeyMatchesImage("docker.io/library/nginx:latest", "docker.io/library"), true);
   assert.equal(registryKeyMatchesImage("nginx:latest", "docker.io/library"), false);
 });
+
+test("registry keys with many wildcards match in linear time", () => {
+  const label = "a".repeat(63);
+  const start = performance.now();
+  assert.equal(registryKeyMatchesImage(`${label}.example.com/app`, `${"*a".repeat(20)}*b.example.com`), false);
+  assert.equal(registryKeyMatchesImage(`${label}.example.com/app`, `${"*a".repeat(20)}*.example.com`), true);
+  assert.ok(performance.now() - start < 1_000);
+  // The parts around a wildcard must not share characters.
+  assert.equal(registryKeyMatchesImage("ab.example.com/app", "ab*b.example.com"), false);
+  assert.equal(registryKeyMatchesImage("abab.example.com/app", "a*ba*b.example.com"), true);
+});

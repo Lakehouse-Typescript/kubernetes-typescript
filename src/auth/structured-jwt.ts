@@ -9,10 +9,12 @@ import {
 import { readFileSync, watchFile, unwatchFile, type Stats } from "node:fs";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { createSecureContext } from "node:tls";
-import { Environment, type ASTNode, type ParseResult } from "@marcbachmann/cel-js";
+import type { ASTNode, ParseResult } from "@marcbachmann/cel-js";
 import { parse as parseYaml } from "yaml";
 import type { TokenAuthenticationResult, UserInfo } from "./authentication.js";
 import { OidcEgressHttpsAgent, OidcEgressSelector } from "./egress-selector.js";
+import { kubernetesCELEnvironment } from "../server/kubernetes-cel-environment.js";
+import { parseKubernetesExpression } from "../server/kubernetes-cel-expression.js";
 
 type JsonRecord = Record<string, unknown>;
 type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512";
@@ -100,18 +102,7 @@ const maximumCelExpressionBytes = 8_192;
 const supportedAlgorithms = new Set<JwtAlgorithm>([
   "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512",
 ]);
-const celEnvironment = new Environment({
-  unlistedVariablesAreDyn: true,
-  homogeneousAggregateLiterals: false,
-  enableOptionalTypes: true,
-  limits: {
-    maxAstNodes: 4_096,
-    maxDepth: 128,
-    maxListElements: 1_000,
-    maxMapEntries: 1_000,
-    maxCallArguments: 32,
-  },
-});
+const celEnvironment = kubernetesCELEnvironment();
 const celExpressions = new Map<string, ParseResult>();
 
 function assertKnownFields(value: JsonRecord, allowedFields: string[], field: string): void {
@@ -171,7 +162,7 @@ function compileCelExpression(expression: string, field: string): ParseResult {
   let parsed = celExpressions.get(expression);
   if (parsed === undefined) {
     try {
-      parsed = celEnvironment.parse(expression);
+      parsed = parseKubernetesExpression(celEnvironment, expression);
       const result = parsed.check();
       if (!result.valid) throw result.error ?? new Error("expression failed type checking");
     } catch (error) {

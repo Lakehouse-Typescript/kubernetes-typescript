@@ -37,14 +37,14 @@ test("watch queues release their byte budget as events are read", async () => {
 test("memory history compacts oversized revisions and slow watches fail", async () => {
   assert.throws(() => new MemoryObjectStore(10, 0, -1), /history byte limit/);
   const store = new MemoryObjectStore(100, 0, 800);
-  const watch = await store.watch({ resource: configMaps, namespace: "default" });
+  const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false });
   try {
     const first = await store.create(configMaps, configMap("sample", "a".repeat(400)));
     const updated = await store.update(configMaps, configMap("sample", "b".repeat(400)), first.metadata.resourceVersion);
     await assert.rejects(store.listAtRevision(configMaps, "default", first.metadata.resourceVersion!),
       (error: unknown) => error instanceof ApiError && error.reason === "Gone");
     assert.equal((await store.get(configMaps, "default", "sample"))?.metadata.resourceVersion, updated.metadata.resourceVersion);
-    const replay = await store.watch({ resource: configMaps, namespace: "default", resourceVersion: updated.metadata.resourceVersion });
+    const replay = await store.watch({ resource: configMaps, namespace: "default", resourceVersion: updated.metadata.resourceVersion!, includeInitialState: false });
     replay.close();
     await store.create(configMaps, configMap("large", "x".repeat(8 * 1024 * 1024)));
     const iterator = watch.events[Symbol.asyncIterator]();
@@ -73,7 +73,9 @@ test("etcd shares resource watches and closes failed streams before retrying", {
     const replay = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false,
       resourceVersion: first.resourceVersion });
     watches.push(replay);
-    await gateway.waitForWatchCount(2);
+    const missed = await replay.events[Symbol.asyncIterator]().next();
+    assert.equal(missed.value?.type === "ADDED" && missed.value.object.metadata.name, "shared");
+    assert.equal(gateway.watchCount, 1);
     await store.create(configMaps, configMap("after-replay"));
     for (const watch of watches) {
       const event = await watch.events[Symbol.asyncIterator]().next();
@@ -83,7 +85,7 @@ test("etcd shares resource watches and closes failed streams before retrying", {
     replay.close();
     await waitFor(() => gateway.activeWatchCount === 1);
     gateway.sendWatchText("{");
-    await gateway.waitForWatchCount(3);
+    await gateway.waitForWatchCount(2);
     await waitFor(() => gateway.activeWatchCount === 1);
     first.close();
     assert.equal(gateway.activeWatchCount, 1);
@@ -99,7 +101,7 @@ test("etcd shares resource watches and closes failed streams before retrying", {
 test("etcd shares a resource stream across namespaces and isolates their events", { timeout: 10_000 }, async () => {
   const gateway = new FakeEtcdGateway();
   const store = new EtcdV3ObjectStore({ endpoints: [await gateway.listen()], compactionIntervalMs: 0 });
-  const watches = [];
+  const watches: Awaited<ReturnType<typeof store.watch>>[] = [];
   try {
     for (const namespace of ["first", "second", undefined]) {
       watches.push(await store.watch({ resource: configMaps, namespace, includeInitialState: false }));
@@ -208,7 +210,7 @@ test("API writes handle Unicode warnings, null Node specs and controller templat
     const collection = "/api/v1/namespaces/default/configmaps";
     const warning = await post(collection, { ...configMap("unicode"), 日本: 1 });
     assert.equal(warning.status, 201, await warning.clone().text());
-    assert.match(warning.headers.get("warning") ?? "", /unknown field \\u65e5\\u672c/);
+    assert.match(warning.headers.get("warning") ?? "", /unknown field \\"\\u65e5\\u672c\\"/);
     assert.equal(Object.hasOwn(await warning.json() as object, "日本"), false);
     const strict = await post(collection + "?fieldValidation=Strict", { ...configMap("strict"), 日本: 1 });
     assert.equal(strict.status, 400);

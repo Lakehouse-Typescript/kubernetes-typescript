@@ -32,7 +32,7 @@ test("Pod runtime initializes optional user namespaces", async () => {
   const calls: string[] = [];
   const configured = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     userNamespaces: { async initialize() { calls.push("initialize"); } },
-  }) as Runtime;
+  }) as unknown as Runtime;
   await configured.initializeUserNamespaces();
   assert.deepEqual(calls, ["initialize"]);
 
@@ -49,7 +49,7 @@ test("probe reconciliation uses the active Pod and reports failed work", async (
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     activePods: new Map([["uid", latest]]),
     async reconcile(current: KubernetesObject) { seen.push(current); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   runtime.requestReconciliation(requested);
   assert.deepEqual(seen, [latest]);
 
@@ -63,10 +63,10 @@ test("probe reconciliation uses the active Pod and reports failed work", async (
   const failing = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     activePods: new Map(),
     async reconcile() { throw new Error("reconcile failed"); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   failing.requestReconciliation(requested);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(errors[0]?.[0], "probe-triggered Pod reconciliation failed");
+  assert.equal(errors[0]?.[0], "Requested Pod reconciliation failed");
   assert.match(String(errors[0]?.[1]), /reconcile failed/);
 });
 
@@ -118,7 +118,7 @@ async function containerRuntime(stopSignals: boolean) {
       async containerStatus() { return { status: { state: "CONTAINER_RUNNING", image_id: "sha256:image" } }; },
       async ensureCompatible() { return { runtime_name: "containerd" }; },
     },
-  }) as Runtime;
+  }) as unknown as Runtime;
   return {
     instance,
     created,
@@ -180,7 +180,7 @@ test("resize admission rejects static-manager resizes for Guaranteed Pods", asyn
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     cpuManager: {},
     podHasResizeRequest: () => true,
-  }) as Runtime;
+  }) as unknown as Runtime;
   const guaranteed = pod();
   guaranteed.spec = { containers: [{ name: "app", resources: {
     requests: { cpu: "1", memory: "1Gi" }, limits: { cpu: "1", memory: "1Gi" },
@@ -199,7 +199,7 @@ test("stopped container status reconstruction chooses recent CRI state and falls
       if (id.startsWith("error")) throw new Error("CRI state unavailable");
       return { state: "terminated", exitCode: 0, status: { name: "app", containerID: id } };
     },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const object: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid: "uid" },
     spec: { containers: [
       { name: "app", image: "example/app" }, { name: "error-without-status" }, { name: "error-with-status" },
@@ -228,7 +228,7 @@ test("stopped container status reconstruction chooses recent CRI state and falls
 });
 
 test("volume health status retains supported reports and skips unknown data", () => {
-  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { csiVolumeHealthEnabled: true }) as Runtime;
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { csiVolumeHealthEnabled: true }) as unknown as Runtime;
   const oldTime = "2026-12-19T10:00:00Z";
   const conditions = [{ status: "Healthy", reason: "ok" }];
   const reports: Value = {
@@ -247,7 +247,7 @@ test("volume health status retains supported reports and skips unknown data", ()
   const result = runtime.podVolumeHealthStatus(reports, previous)!;
   assert.deepEqual(result.map((entry) => entry.name), ["updated", "supported", "unknown-driver"]);
   assert.ok(result.every((entry) => entry.lastTransitionTime === oldTime));
-  const disabled = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { csiVolumeHealthEnabled: false }) as Runtime;
+  const disabled = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { csiVolumeHealthEnabled: false }) as unknown as Runtime;
   assert.equal(disabled.podVolumeHealthStatus(reports, previous), undefined);
 });
 
@@ -260,7 +260,7 @@ test("node pressure eviction ranks memory use and process counts", async () => {
     async evictPod(current: KubernetesObject, message: string) {
       evicted.push(String(current.metadata.uid) + ":" + message);
     },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const makePod = (uid: string, request: string, priority = 0): KubernetesObject => ({
     apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "default", uid },
     spec: { nodeName: "worker", priority, containers: [{ name: "app", resources: { requests: { memory: request } } }] },
@@ -277,25 +277,75 @@ test("node pressure eviction ranks memory use and process counts", async () => {
   assert.equal(evicted.length, 1);
   assert.match(evicted[0]!, /^p1:The node was low on resource: memory/);
 
+  const podLevelRequest = makePod("pod-level-request", "0");
+  podLevelRequest.spec = { ...podLevelRequest.spec, containers: [{ name: "app" }], resources: { requests: { memory: "200" } } };
+  const containerRequest = makePod("container-request", "100");
+  await runtime.evictForNodePressure([podLevelRequest, containerRequest], "memory", new Map([
+    ["pod-level-request", { memoryBytes: 150n, imageFilesystemBytes: 0n }],
+    ["container-request", { memoryBytes: 120n, imageFilesystemBytes: 0n }],
+  ]));
+  assert.match(evicted[1]!, /^container-request:The node was low on resource: memory/);
+
   const byCount = [makePod("low", "100"), makePod("high", "100")];
   await runtime.evictForNodePressure(byCount, "pid", new Map(), new Map([["low", 2], ["high", 12]]));
-  assert.match(evicted[1]!, /^high:The node was low on resource: process ID capacity/);
-  await runtime.evictForNodePressure(byCount, "pid", new Map(), new Map([["low", 2]]));
   assert.match(evicted[2]!, /^high:The node was low on resource: process ID capacity/);
+  await runtime.evictForNodePressure(byCount, "pid", new Map(), new Map([["low", 2]]));
+  assert.match(evicted[3]!, /^high:The node was low on resource: process ID capacity/);
   await runtime.evictForNodePressure(byCount, "nodefs", new Map([
     ["low", { memoryBytes: 0n, imageFilesystemBytes: 0n, nodeFilesystemBytes: 200n }],
     ["high", { memoryBytes: 0n, imageFilesystemBytes: 0n, nodeFilesystemBytes: 500n }],
   ]));
-  assert.match(evicted[3]!, /^high:The node was low on resource: ephemeral-storage/);
+  assert.match(evicted[4]!, /^high:The node was low on resource: ephemeral-storage/);
   await runtime.evictForNodePressure(byCount, "imagefs", new Map([
     ["low", { memoryBytes: 0n, imageFilesystemBytes: 200n }],
     ["high", { memoryBytes: 0n, imageFilesystemBytes: 500n }],
   ]));
-  assert.match(evicted[4]!, /^high:The node was low on resource: ephemeral-storage/);
+  assert.match(evicted[5]!, /^high:The node was low on resource: ephemeral-storage/);
 
   const priorCalls = evicted.length;
   await runtime.evictForNodePressure(byCount, "memory", new Map(), new Map(), AbortSignal.abort());
   assert.equal(evicted.length, priorCalls);
+});
+
+test("node pressure accounts for init container peaks and Pod overhead", async () => {
+  const evicted: string[] = [];
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "worker",
+    evictionsInProgress: new Set<string>(),
+    evictedPods: new Set<string>(),
+    async evictPod(current: KubernetesObject) { evicted.push(String(current.metadata.uid)); },
+  }) as unknown as Runtime;
+  const initHeavy: KubernetesObject = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "init-heavy", uid: "init-heavy" },
+    spec: {
+      nodeName: "worker",
+      containers: [
+        { name: "app", resources: { requests: { memory: "100" } } },
+        { name: "no-resources" },
+      ],
+      initContainers: [
+        { name: "sidecar", restartPolicy: "Always", resources: { requests: { memory: "20" } } },
+        { name: "setup", resources: { requests: { memory: "200" } } },
+        { name: "no-resources" },
+      ],
+      overhead: { memory: "10" },
+    },
+  };
+  const applicationHeavy: KubernetesObject = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "application-heavy", uid: "application-heavy" },
+    spec: {
+      nodeName: "worker",
+      containers: [{ name: "app", resources: { requests: { memory: "150" } } }],
+      overhead: { memory: "10" },
+    },
+  };
+
+  await runtime.evictForNodePressure([initHeavy, applicationHeavy], "memory", new Map([
+    ["init-heavy", { memoryBytes: 200n, imageFilesystemBytes: 0n }],
+    ["application-heavy", { memoryBytes: 180n, imageFilesystemBytes: 0n }],
+  ]));
+
+  assert.deepEqual(evicted, ["application-heavy"]);
 });
 
 test("node pressure leaves critical, terminating, retired, and ineligible Pods untouched", async () => {
@@ -307,7 +357,7 @@ test("node pressure leaves critical, terminating, retired, and ineligible Pods u
     evictionsInProgress: inProgress,
     evictedPods: alreadyEvicted,
     async evictPod(current: KubernetesObject) { evicted.push(String(current.metadata.uid)); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const makePod = (uid: string, overrides: Partial<KubernetesObject> = {}): KubernetesObject => ({
     apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "default", uid },
     spec: { nodeName: "worker", priority: 0, containers: [{ name: "app" }] },
@@ -337,6 +387,15 @@ test("node pressure leaves critical, terminating, retired, and ineligible Pods u
   assert.deepEqual(evicted, []);
 });
 
+test("eviction ignores a Pod without a runtime identity", async () => {
+  const runtime = Object.create(PodRuntimeReconciler.prototype) as unknown as {
+    evictPod(current: KubernetesObject, message: string): Promise<void>;
+  };
+  const incomplete: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "missing-uid", namespace: "default" } };
+
+  await runtime.evictPod(incomplete, "node pressure");
+});
+
 test("node pressure orders missing samples, malformed priorities, and equal-request usage", async () => {
   const evicted: string[] = [];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
@@ -344,7 +403,7 @@ test("node pressure orders missing samples, malformed priorities, and equal-requ
     evictionsInProgress: new Set<string>(),
     evictedPods: new Set<string>(),
     async evictPod(current: KubernetesObject) { evicted.push(String(current.metadata.uid)); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const makePod = (uid: string, priority: unknown = 0, withStatus = true): KubernetesObject => ({
     apiVersion: "v1", kind: "Pod", metadata: { name: uid, namespace: "default", uid },
     spec: { nodeName: "worker", priority, containers: [{ name: "app", resources: { requests: { memory: "100" } } }] },
@@ -428,7 +487,7 @@ test("pod reconciliation reports unsupported volume features and resumes restart
     recordPodWarningEvent(_pod: KubernetesObject, reason: string) { warnings.push(reason); },
     podConditions() { return []; },
     async writeStatus(_pod: KubernetesObject, status: Value) { failedStatuses.push(status); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const unsupported = pod();
   unsupported.spec = { nodeName: "worker", containers: [{ name: "app", volumeMounts: [{
     name: "data", mountPath: "/data", bindMountOptions: ["ro"],
@@ -451,7 +510,7 @@ test("pod reconciliation reports unsupported volume features and resumes restart
       sandbox: { id: "sandbox", config: {} }, podIp: "10.0.0.2", preparedVolumes: {}, baseStatus: {},
     }; },
     async restartAllContainers(_current: KubernetesObject, sandboxId: string) { restarts.push(sandboxId); },
-  }) as Runtime;
+  }) as unknown as Runtime;
   const restarting = pod();
   restarting.spec = { nodeName: "worker", containers: [{ name: "app" }] };
   restarting.status = { conditions: [{ type: "AllContainersRestarting", status: "True" }] };

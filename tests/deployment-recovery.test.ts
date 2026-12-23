@@ -18,14 +18,15 @@ function fixture() {
   const selector = { matchLabels: { app: "web" } };
   const template = (image: string) => ({ metadata: { labels: { app: "web" } }, spec: { containers: [{ name: "web", image }] } });
   const owner: OwnerReference = { apiVersion: "apps/v1", kind: "Deployment", name: "web", uid: "deployment", controller: true };
-  const deployment = (spec: object = {}, status?: object): KubernetesObject => ({ apiVersion: "apps/v1", kind: "Deployment",
+  const deployment = (spec: object = {}, status?: Record<string, unknown>): KubernetesObject => ({ apiVersion: "apps/v1", kind: "Deployment",
     metadata: { name: "web", namespace: "ns", uid: "deployment", generation: 1 },
     spec: { replicas: 1, selector, template: template("new"), ...spec }, ...(status ? { status } : {}) });
   const set = (name: string, image: string, labels = { app: "web" }, references: OwnerReference[] = [owner]): KubernetesObject => ({
     apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name, namespace: "ns", uid: name, labels, ownerReferences: references },
     spec: { replicas: 1, selector, template: template(image) }, status: { replicas: 1, availableReplicas: 0 },
   });
-  return { store, deployments, replicaSets, pods, sync, selector, template, owner, deployment, set };
+  const reconcile = () => controller.reconcile({ deployments, replicaSets, pods }, "ns");
+  return { store, deployments, replicaSets, pods, sync, reconcile, errors, selector, template, owner, deployment, set };
 }
 
 test("Deployment records a hash collision and creates a distinct ReplicaSet", async () => {
@@ -82,6 +83,63 @@ test("Deployment ownership follows selector expressions for each label operator"
     for (const name of ["wrong-tier", "excluded", "disabled"]) {
       assert.equal((await f.store.get(f.replicaSets, "ns", name))?.metadata.ownerReferences, undefined, name);
     }
+  } finally { await f.store.close(); }
+});
+
+test("Deployment reconciliation reports malformed selectors and replica counts", async () => {
+  const f = fixture();
+  const validSelector = { matchLabels: { app: "web" } };
+  const entries: Array<{ name: string; spec: Record<string, unknown>; message: RegExp }> = [
+    { name: "incomplete", spec: {}, message: /incomplete spec/ },
+    { name: "non-object-labels", spec: { selector: { matchLabels: "invalid" } }, message: /matchLabels must be an object/ },
+    { name: "non-string-label", spec: { selector: { matchLabels: { app: 7 } } }, message: /matchLabels.app must be a string/ },
+    { name: "malformed-expressions", spec: { selector: { matchLabels: {}, matchExpressions: "invalid" } },
+      message: /matchExpressions must be an array/ },
+    { name: "empty-selector", spec: { selector: { matchLabels: {} } }, message: /selector must not be empty/ },
+    { name: "mismatched-selector", spec: { selector: { matchLabels: { app: "other" } } },
+      message: /selector does not match its pod template/ },
+    { name: "unknown-operator", spec: { selector: { matchLabels: {}, matchExpressions: [
+      { key: "app", operator: "GreaterThan", values: ["web"] },
+    ] } }, message: /unsupported Deployment selector operator GreaterThan/ },
+    { name: "missing-operator", spec: { selector: { matchLabels: {}, matchExpressions: [{ key: "app" }] } },
+      message: /unsupported Deployment selector operator/ },
+    { name: "negative-replicas", spec: { selector: validSelector, replicas: -1 },
+      message: /replicas must be a non-negative integer/ },
+    { name: "fractional-replicas", spec: { selector: validSelector, replicas: 1.5 },
+      message: /replicas must be a non-negative integer/ },
+  ];
+  try {
+    const base = f.deployment();
+    for (const entry of entries) {
+      await f.store.create(f.deployments, {
+        ...base,
+        metadata: { ...base.metadata, name: entry.name, uid: `${entry.name}-uid` },
+        spec: Object.keys(entry.spec).length === 0 ? entry.spec : { ...base.spec, ...entry.spec },
+      });
+    }
+    await f.reconcile();
+    assert.equal(f.errors.length, entries.length);
+    for (const entry of entries) {
+      assert.ok(f.errors.some((error) => error instanceof Error && entry.message.test(error.message)),
+        `${entry.name}: ${f.errors.map(String).join(" | ")}`);
+    }
+  } finally { await f.store.close(); }
+});
+
+test("Deployment fills default replicas and ignores invalid optional timing limits", async () => {
+  const f = fixture();
+  try {
+    await f.store.create(f.deployments, f.deployment({
+      replicas: undefined,
+      minReadySeconds: -1,
+      progressDeadlineSeconds: 1.5,
+      revisionHistoryLimit: -1,
+    }));
+    await f.sync();
+
+    const [replicaSet] = (await f.store.list(f.replicaSets, "ns")).items;
+    assert.equal(replicaSet?.spec?.replicas, 1);
+    assert.equal(f.errors.length, 0);
   } finally { await f.store.close(); }
 });
 

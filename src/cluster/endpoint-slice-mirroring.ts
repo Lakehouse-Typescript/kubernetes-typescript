@@ -10,6 +10,8 @@ import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { formatIpNetwork } from "./ip-cidr.js";
 import { ControllerEventRecorder } from "./controller-event-recorder.js";
+import { endpointKey } from "./endpoint-slice-plan.js";
+import { portKey, portsKey, repackSubsets } from "./endpoint-subsets.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 
 const serviceLabel = "kubernetes.io/service-name";
@@ -24,76 +26,8 @@ const ignoredAnnotations = new Set([
 const maxAddressesPerSubset = 1_000;
 type AddressType = "IPv4" | "IPv6";
 type Value = Record<string, unknown>;
-interface Address { value: Value; ready: boolean }
-interface PortGroup { port?: Value; addresses: Map<string, Address> }
-interface Subset { ports: Value[]; addresses: Address[] }
 interface DesiredSlice { addressType: AddressType; ports: Value[]; endpoints: Value[] }
 interface Efficiency { endpoints: number; slices: number; desiredSlices: number }
-
-function portKey(port: Value): string {
-  return JSON.stringify([port.name ?? "", port.protocol ?? "TCP", port.port ?? null, port.appProtocol ?? null]);
-}
-
-function portsKey(ports: Value[]): string {
-  return JSON.stringify(ports.map(portKey).sort());
-}
-
-function endpointKey(endpoint: Value): string {
-  const target = record(endpoint.targetRef);
-  const addresses = Array.isArray(endpoint.addresses) ? [...endpoint.addresses].sort() : [];
-  return JSON.stringify([addresses, endpoint.hostname ?? "", target?.namespace ?? "", target?.name ?? ""]);
-}
-
-function addressKey(address: Value): string {
-  return JSON.stringify([address.ip ?? "", record(address.targetRef)?.uid ?? ""]);
-}
-
-function endpointPort(port: Value): Value {
-  return {
-    name: typeof port.name === "string" ? port.name : "",
-    protocol: typeof port.protocol === "string" && port.protocol !== "" ? port.protocol : "TCP",
-    ...(typeof port.port === "number" ? { port: port.port } : {}),
-    ...(typeof port.appProtocol === "string" ? { appProtocol: port.appProtocol } : {}),
-  };
-}
-
-// Repack ports that offer the same set of addresses, preserving readiness.
-function repackSubsets(raw: unknown): Subset[] {
-  const ports = new Map<string, PortGroup>();
-  const addresses = new Map<string, Value>();
-  for (const subset of records(raw)) {
-    const subsetPorts = records(subset.ports).map(endpointPort);
-    const entries: Array<Value | undefined> = subsetPorts.length === 0 ? [undefined] : subsetPorts;
-    for (const port of entries) {
-      const key = port === undefined ? "" : portKey(port);
-      const group = ports.get(key) ?? { ...(port === undefined ? {} : { port }), addresses: new Map<string, Address>() };
-      ports.set(key, group);
-      for (const [field, ready] of [["addresses", true], ["notReadyAddresses", false]] as const) {
-        for (const address of records(subset[field])) {
-          const id = addressKey(address);
-          const value = addresses.get(id) ?? address;
-          addresses.set(id, value);
-          const previous = group.addresses.get(id);
-          if (previous === undefined || previous.ready) group.addresses.set(id, { value, ready });
-        }
-      }
-    }
-  }
-  const subsets = new Map<string, Subset>();
-  for (const group of ports.values()) {
-    if (group.addresses.size === 0) continue;
-    const ordered = [...group.addresses.entries()].sort(([a], [b]) => a.localeCompare(b));
-    const key = JSON.stringify(ordered.map(([id, address]) => [id, address.ready]));
-    const subset = subsets.get(key) ?? { ports: [], addresses: ordered.map(([, address]) => address) };
-    if (group.port !== undefined && typeof group.port.port === "number" && group.port.port > 0) subset.ports.push(group.port);
-    subsets.set(key, subset);
-  }
-  return [...subsets.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, subset]) => {
-    subset.ports.sort((a, b) => portKey(a).localeCompare(portKey(b)));
-    subset.addresses.sort((a, b) => Number(b.ready) - Number(a.ready) || addressKey(a.value).localeCompare(addressKey(b.value)));
-    return subset;
-  });
-}
 
 function canonicalIp(input: unknown): { type: AddressType; ip: string } | undefined {
   if (typeof input !== "string" || input.includes("%")) return undefined;

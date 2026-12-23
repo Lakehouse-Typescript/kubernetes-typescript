@@ -54,7 +54,7 @@ test("PodResources serves current and legacy resource views over gRPC", async ()
       const definition = protoLoader.loadSync(fileURLToPath(new URL("../upstream/v1.37/kubelet-podresources/" + version + "/api.proto", import.meta.url)),
         { keepCase: true, longs: String, enums: String, defaults: true, arrays: true, objects: true });
       const loaded = grpc.loadPackageDefinition(definition) as unknown as Record<string, { PodResourcesLister: grpc.ServiceClientConstructor }>;
-      clients.push(new loaded[version]!.PodResourcesLister("unix://" + join(directory, "kubelet.sock"), grpc.credentials.createInsecure()) as Client);
+      clients.push(new loaded[version]!.PodResourcesLister("unix://" + join(directory, "kubelet.sock"), grpc.credentials.createInsecure()) as unknown as Client);
     }
     const current = clients[0]!, legacy = clients[1]!;
     const listed = (await call(current, "list")).pod_resources as Message[];
@@ -101,7 +101,7 @@ test("PodResources supplies empty defaults for absent managers and malformed Pod
   const directory = await mkdtemp(join(tmpdir(), "pod-resources-defaults-"));
   const stop = new AbortController();
   const pods: KubernetesObject[] = [
-    { apiVersion: "v1", kind: "Pod", metadata: {}, spec: "invalid" },
+    { apiVersion: "v1", kind: "Pod", metadata: {}, spec: "invalid" } as unknown as KubernetesObject,
     { apiVersion: "v1", kind: "Pod", metadata: { name: "" }, spec: { containers: [{}] } },
   ];
   let failure: unknown;
@@ -117,7 +117,7 @@ test("PodResources supplies empty defaults for absent managers and malformed Pod
     const definition = protoLoader.loadSync(fileURLToPath(new URL("../upstream/v1.37/kubelet-podresources/v1/api.proto", import.meta.url)),
       { keepCase: true, longs: String, enums: String, defaults: true, arrays: true, objects: true });
     const loaded = grpc.loadPackageDefinition(definition) as unknown as Record<string, { PodResourcesLister: grpc.ServiceClientConstructor }>;
-    const client = new loaded.v1!.PodResourcesLister("unix://" + join(directory, "kubelet.sock"), grpc.credentials.createInsecure()) as Client;
+    const client = new loaded.v1!.PodResourcesLister("unix://" + join(directory, "kubelet.sock"), grpc.credentials.createInsecure()) as unknown as Client;
     clients.push(client);
 
     const listed = (await call(client, "list")).pod_resources as Message[];

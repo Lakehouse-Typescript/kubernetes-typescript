@@ -25,7 +25,7 @@ const sysctls: Array<[number, string[]]> = [
 
 function object(value: unknown): Record<string, unknown> { return isRecord(value) ? value : {}; }
 function entries(value: unknown): Record<string, unknown>[] { return Array.isArray(value) ? value.filter(isRecord) : []; }
-function versionNumber(version: string): number { return version === "latest" ? 37 : Math.min(37, Number(version.slice(3))); }
+function versionNumber(version: string, newest: number): number { return version === "latest" ? newest : Math.min(newest, Number(version.slice(3))); }
 function validVersion(version: string): boolean { return version === "latest" || /^v1\.(0|[1-9][0-9]*)$/.test(version); }
 function validLevel(level: string): level is PodSecurityLevel { return levels.includes(level as PodSecurityLevel); }
 
@@ -47,11 +47,24 @@ export function podSecurityPolicy(labels: Record<string, string> = {}, config: P
   return { policy, errors };
 }
 
+// Warns that the policy labels of an exempt namespace have no effect. Only modes set by a label are listed.
+export function exemptNamespaceWarning(name: string, labels: Record<string, string> = {}, config: PodSecurityConfiguration = {}): string | undefined {
+  const { policy } = podSecurityPolicy(labels, config);
+  const defaults = podSecurityPolicy({}, config).policy;
+  const same = (mode: Mode): boolean => policy[mode].level === defaults[mode].level &&
+    (policy[mode].level === "privileged" || policy[mode].version === defaults[mode].version);
+  if (modes.every((mode) => policy[mode].level === "privileged") || modes.every(same)) return undefined;
+  const ignored = modes.filter((mode) => policy[mode].level !== "privileged" &&
+    (labels[prefix + mode] !== undefined || labels[prefix + mode + "-version"] !== undefined))
+    .map((mode) => mode + "=" + policy[mode].level + ":" + policy[mode].version);
+  return `namespace ${JSON.stringify(name)} is exempt from Pod Security, and the policy (${ignored.join(", ")}) will be ignored`;
+}
+
 export interface PodSecurityViolation { reason: string; detail: string }
 
-export function evaluatePodSecurity(pod: KubernetesObject, level: PodSecurityLevel, version = "latest"): PodSecurityViolation[] {
+export function evaluatePodSecurity(pod: KubernetesObject, level: PodSecurityLevel, version = "latest", newestMinor = 37): PodSecurityViolation[] {
   if (level === "privileged") return [];
-  const minor = versionNumber(version);
+  const minor = versionNumber(version, newestMinor);
   const spec = object(pod.spec);
   const security = object(spec.securityContext);
   const containers = [...entries(spec.initContainers), ...entries(spec.containers), ...entries(spec.ephemeralContainers)];

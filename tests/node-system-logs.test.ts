@@ -119,8 +119,10 @@ test("system log and debugging handlers follow kubelet configuration", async () 
 
 test("system log listings sort entries and map filesystem failures to HTTP responses", async () => {
   const directory = await mkdtemp(join(tmpdir(), "node-system-log-errors-"));
+  await writeFile(join(directory, "not-a-file-at-open"), "x");
   const originalReaddir = fsPromises.readdir;
   const originalRealpath = fsPromises.realpath;
+  const originalOpen = fsPromises.open;
   const response = (headersSent = false) => {
     const value = {
       headersSent,
@@ -135,7 +137,7 @@ test("system log listings sort entries and map filesystem failures to HTTP respo
   };
   fsPromises.readdir = (async (path: import("node:fs").PathLike, ...args: unknown[]) => {
     if (String(path) === directory) {
-      return ["z-entry", "a-entry", "middle-entry"].map((name) => ({ name, isDirectory: () => false }));
+      return ["a-entry", "a-entry", "z-entry", "middle-entry"].map((name) => ({ name, isDirectory: () => false }));
     }
     return Reflect.apply(originalReaddir, fsPromises, [path, ...args]);
   }) as typeof fsPromises.readdir;
@@ -148,6 +150,12 @@ test("system log listings sort entries and map filesystem failures to HTTP respo
     }
     return Reflect.apply(originalRealpath, fsPromises, [path, ...args]);
   }) as typeof fsPromises.realpath;
+  fsPromises.open = (async (path: import("node:fs").PathLike | URL, ...args: unknown[]) => {
+    if (String(path) === join(directory, "not-a-file-at-open")) {
+      return { stat: async () => ({ isFile: () => false }), close: async () => {} } as never;
+    }
+    return Reflect.apply(originalOpen, fsPromises, [path, ...args]);
+  }) as typeof fsPromises.open;
   syncBuiltinESMExports();
   try {
     const listing = response();
@@ -155,6 +163,10 @@ test("system log listings sort entries and map filesystem failures to HTTP respo
     assert.equal(listing.statusCode, 200);
     assert.ok(listing.body.indexOf("a-entry") < listing.body.indexOf("middle-entry"));
     assert.ok(listing.body.indexOf("middle-entry") < listing.body.indexOf("z-entry"));
+    const changedFile = response();
+    await serveSystemLogs({ headers: {} } as IncomingMessage, changedFile,
+      new URL("http://node/logs/not-a-file-at-open"), directory);
+    assert.equal(changedFile.statusCode, 404);
 
     const denied = response();
     await serveSystemLogs({ headers: {} } as IncomingMessage, denied, new URL("http://node/logs/"), "denied-root");
@@ -168,6 +180,7 @@ test("system log listings sort entries and map filesystem failures to HTTP respo
   } finally {
     fsPromises.readdir = originalReaddir;
     fsPromises.realpath = originalRealpath;
+    fsPromises.open = originalOpen;
     syncBuiltinESMExports();
     await rm(directory, { recursive: true, force: true });
   }

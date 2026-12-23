@@ -4,6 +4,7 @@ import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { hasStreams } from "./child-streams.js";
 import type { KubernetesApiClient } from "./kubernetes-api-client.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { AuthConfig } from "../runtime/generated/runtime/v1/AuthConfig.js";
@@ -264,11 +265,13 @@ async function runPlugin(
       child.kill("SIGKILL");
       finish(new Error(`Credential provider ${provider.name} exceeded its execution timeout`));
     }, pluginTimeoutMs);
+    child.on("error", () => finish(new Error(`Credential provider ${provider.name} could not be started`)));
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) {
       abort();
       return;
     }
+    if (!hasStreams(child)) return;
     child.stdout.on("data", (chunk: Buffer) => {
       outputBytes += chunk.length;
       if (outputBytes > maximumPluginOutputBytes) {
@@ -279,7 +282,6 @@ async function runPlugin(
       output.push(Buffer.from(chunk));
     });
     child.stderr.resume();
-    child.on("error", () => finish(new Error(`Credential provider ${provider.name} could not be started`)));
     child.on("close", (code) => {
       if (settled) return;
       if (code !== 0) {

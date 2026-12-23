@@ -4,6 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { connect as tcpConnect, isIP } from "node:net";
 import * as http2 from "node:http2";
 import { CriV1Client } from "../runtime/cri-client.js";
+import { expandValue } from "./pod-volume-manager.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -78,25 +79,6 @@ function probeUrl(action: JsonRecord, podIp: string, container: JsonRecord): URL
   return target;
 }
 
-function timeoutRequest(request: ReturnType<typeof httpRequest>, timeoutMs: number, signal?: AbortSignal): () => void {
-  const timer = timeoutMs > 0 ? setTimeout(() => request.destroy(new Error("probe request timed out")), timeoutMs) : undefined;
-  if (timeoutMs > 0) request.setTimeout(timeoutMs, () => request.destroy(new Error("probe request timed out")));
-  if (signal === undefined) return () => {
-    if (timer !== undefined) clearTimeout(timer);
-    request.setTimeout(0);
-  };
-  const abort = (): void => {
-    request.destroy(new Error("probe request aborted"));
-  };
-  if (signal.aborted) abort();
-  else signal.addEventListener("abort", abort, { once: true });
-  return () => {
-    if (timer !== undefined) clearTimeout(timer);
-    request.setTimeout(0);
-    signal.removeEventListener("abort", abort);
-  };
-}
-
 function listenForAbort(signal: AbortSignal | undefined, abort: () => void): () => void {
   if (signal === undefined) return () => undefined;
   if (signal.aborted) abort();
@@ -111,6 +93,8 @@ interface HttpResult {
 }
 
 const maxHttpResponseBytes = 10 * 1024;
+const maxGrpcResponseBytes = 4 * 1024 * 1024;
+const grpcDeadlineExceeded = 4;
 
 function redirectTarget(initial: URL, current: URL, result: HttpResult, redirects: number): URL | Error | undefined {
   if (![301, 302, 303, 307, 308].includes(result.status ?? 0) || !result.location) return undefined;
@@ -128,17 +112,22 @@ function httpGetOnce(
 ): Promise<HttpResult> {
   return new Promise((resolvePromise) => {
     let settled = false;
-    let cleanup = (): void => undefined;
+    let removeAbortListener = (): void => undefined;
     let receivedHeaders: HttpResult = {};
+    // The result never waits for the request to report its own end: an upgraded or destroyed request may stay silent.
     const finish = (result: HttpResult): void => {
       if (settled) return;
       settled = true;
-      cleanup();
+      if (timer !== undefined) clearTimeout(timer);
+      removeAbortListener();
+      request.destroy();
       resolvePromise(result);
     };
     const request = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
       method: "GET",
       headers,
+      // A kept-alive socket would hide a server that no longer accepts connections.
+      agent: false,
       ...(url.protocol === "https:" ? { rejectUnauthorized: false } : {}),
     }, (response) => {
       const status = response.statusCode ?? 0;
@@ -147,16 +136,20 @@ function httpGetOnce(
       let received = 0;
       response.on("data", (chunk: Buffer) => {
         received += chunk.length;
-        if (received >= maxHttpResponseBytes) {
-          finish(result);
-          response.destroy();
-        }
+        if (received >= maxHttpResponseBytes) finish(result);
       });
       response.once("end", () => finish(result));
-      response.once("error", (error) => finish({ ...result, error }));
+      response.on("error", (error) => finish({ ...result, error }));
     });
-    request.once("error", (error) => finish({ ...receivedHeaders, error }));
-    cleanup = timeoutRequest(request, timeoutMs, signal);
+    const timer = timeoutMs > 0
+      ? setTimeout(() => finish({ ...receivedHeaders, error: new Error("HTTP request timed out") }), timeoutMs) : undefined;
+    request.once("upgrade", (response, socket) => {
+      socket.destroy();
+      finish({ status: response.statusCode ?? 101 });
+    });
+    request.on("error", (error) => finish({ ...receivedHeaders, error }));
+    request.once("close", () => finish({ ...receivedHeaders, error: new Error("HTTP connection closed early") }));
+    removeAbortListener = listenForAbort(signal, () => finish({ error: new Error("HTTP request aborted") }));
     request.end();
   });
 }
@@ -188,16 +181,26 @@ async function httpProbe(
   return result.error === undefined && result.status !== undefined && result.status >= 200 && result.status < 400;
 }
 
+const connectionHeaders = new Set(["connection", "host", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]);
+
+/** Opens one stream. Node rejects some headers synchronously, when the session is already connecting. */
+function openHttp2(
+  origin: string, headers: http2.OutgoingHttpHeaders, insecureTLS: boolean, fail: (error: Error) => void,
+): { session: http2.ClientHttp2Session; request: http2.ClientHttp2Stream } | undefined {
+  const session = http2.connect(origin, insecureTLS ? { rejectUnauthorized: false } : {});
+  session.on("error", fail);
+  try { return { session, request: session.request(headers) }; }
+  catch (error) {
+    session.destroy();
+    fail(error instanceof Error ? error : new Error(String(error)));
+    return undefined;
+  }
+}
+
 function http2GetOnce(
   url: URL, headers: Record<string, string | string[]>, timeoutMs: number, signal?: AbortSignal,
 ): Promise<HttpResult> {
   return new Promise((resolvePromise) => {
-    const session = http2.connect(url.origin, url.protocol === "https:" ? { rejectUnauthorized: false } : {});
-    const request = session.request({
-      ":method": "GET",
-      ":path": `${url.pathname}${url.search}`,
-      ...headers,
-    });
     let settled = false;
     let result: HttpResult = {};
     let removeAbortListener = (): void => undefined;
@@ -206,11 +209,20 @@ function http2GetOnce(
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       removeAbortListener();
-      request.close();
-      session.destroy();
+      opened?.request.close();
+      opened?.session.destroy();
       resolvePromise(outcome);
     };
     const timer = timeoutMs > 0 ? setTimeout(() => finish({ error: new Error("HTTP request timed out") }), timeoutMs) : undefined;
+    let opened: ReturnType<typeof openHttp2> | undefined = undefined;
+    opened = openHttp2(url.origin, {
+      ...Object.fromEntries(Object.entries(headers).filter(([name]) => !connectionHeaders.has(name))),
+      ":method": "GET",
+      ":path": `${url.pathname}${url.search}`,
+      ...(typeof headers.host === "string" && headers.host !== "" ? { ":authority": headers.host } : {}),
+    }, url.protocol === "https:", (error) => finish({ error }));
+    if (opened === undefined) return;
+    const { request } = opened;
     request.on("response", (responseHeaders) => {
       const location = responseHeaders.location;
       result = { status: Number(responseHeaders[":status"] ?? 0), ...(typeof location === "string" ? { location } : {}) };
@@ -222,7 +234,7 @@ function http2GetOnce(
     });
     request.on("end", () => finish(result));
     request.on("error", (error) => finish({ error }));
-    session.on("error", (error) => finish({ error }));
+    request.on("close", () => finish({ ...result, error: new Error("HTTP connection closed early") }));
     removeAbortListener = listenForAbort(signal, () => finish({ error: new Error("HTTP request aborted") }));
     request.end();
   });
@@ -339,14 +351,6 @@ function grpcProbe(
   signal?: AbortSignal,
 ): Promise<boolean> {
   return new Promise((resolvePromise) => {
-    const scheme = useTls ? "https" : "http";
-    const session = http2.connect(`${scheme}://${authority(host, port)}`, useTls ? { rejectUnauthorized: false } : {});
-    const request = session.request({
-      ":method": "POST",
-      ":path": "/grpc.health.v1.Health/Check",
-      "content-type": "application/grpc",
-      te: "trailers",
-    });
     const payload = encodeHealthRequest(service);
     const frame = Buffer.allocUnsafe(5 + payload.length);
     frame[0] = 0;
@@ -355,18 +359,28 @@ function grpcProbe(
 
     let settled = false;
     let grpcStatus: string | undefined;
-    let responseFrame = Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    let received = 0;
     let removeAbortListener = (): void => undefined;
+    let opened: ReturnType<typeof openHttp2> | undefined = undefined;
     const finish = (result: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       removeAbortListener();
-      request.close();
-      session.destroy();
+      opened?.request.close();
+      opened?.session.destroy();
       resolvePromise(result);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    opened = openHttp2(`${useTls ? "https" : "http"}://${authority(host, port)}`, {
+      ":method": "POST",
+      ":path": "/grpc.health.v1.Health/Check",
+      "content-type": "application/grpc",
+      te: "trailers",
+    }, useTls, () => finish(false));
+    if (opened === undefined) return;
+    const { request } = opened;
     request.on("response", (headers) => {
       const value = headers["grpc-status"];
       if (value !== undefined) grpcStatus = String(value);
@@ -376,35 +390,49 @@ function grpcProbe(
       if (value !== undefined) grpcStatus = String(value);
     });
     request.on("data", (chunk: Buffer) => {
-      responseFrame = Buffer.concat([responseFrame, chunk]);
+      received += chunk.length;
+      if (received > maxGrpcResponseBytes) finish(false);
+      else chunks.push(chunk);
     });
-    request.on("end", () => finish(grpcStatus === "0" && grpcServingStatus(responseFrame) === 1));
+    request.on("end", () => finish(grpcStatus === "0" && grpcServingStatus(Buffer.concat(chunks)) === 1));
     request.on("error", () => finish(false));
-    session.on("error", () => finish(false));
+    request.on("close", () => finish(false));
     removeAbortListener = listenForAbort(signal, () => finish(false));
     request.end(frame);
   });
 }
 
+/** Exec probes see the literal values of the container's environment only, as in the kubelet. */
+function staticVariables(container: JsonRecord): Map<string, string> {
+  return new Map(records(container.env).flatMap((entry) =>
+    typeof entry.name === "string" ? [[entry.name, stringValue(entry.value) ?? ""] as const] : []));
+}
+
 export class ProbeRunner {
   constructor(private readonly cri: CriV1Client, private readonly features: { grpcTLS?: boolean; h2c?: boolean } = {}) {}
 
-  async run(options: ProbeRunOptions): Promise<boolean> {
+  /** Undefined means the probe could not run, which says nothing about the container. */
+  async run(options: ProbeRunOptions): Promise<boolean | undefined> {
     if (options.signal?.aborted) return false;
     const timeoutMs = Math.max(1, options.timeoutSeconds) * 1_000;
     try {
       const exec = record(options.action.exec);
       if (exec !== undefined) {
         const command = Array.isArray(exec.command)
-          ? exec.command.filter((entry): entry is string => typeof entry === "string")
+          ? exec.command.filter((entry): entry is string => typeof entry === "string").map((entry) => expandValue(entry, staticVariables(options.container)))
           : [];
         if (command.length === 0) return false;
-        const result = await this.cri.execSync({
-          container_id: options.containerId,
-          cmd: command,
-          timeout: Math.max(1, options.timeoutSeconds),
-        }, { signal: options.signal });
-        return result.exit_code === 0;
+        try {
+          const result = await this.cri.execSync({
+            container_id: options.containerId,
+            cmd: command,
+            timeout: Math.max(1, options.timeoutSeconds),
+          }, { signal: options.signal });
+          return result.exit_code === 0;
+        } catch (error) {
+          // A command that ran too long failed. Any other error comes from the runtime, for example while it restarts.
+          return record(error)?.code === grpcDeadlineExceeded ? false : undefined;
+        }
       }
 
       const httpGet = record(options.action.httpGet);

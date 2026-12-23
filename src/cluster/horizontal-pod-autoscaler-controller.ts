@@ -1,6 +1,7 @@
 import { record } from "../api/json.js";
 import { ApiError } from "../api/errors.js";
 import { isDeepStrictEqual } from "node:util";
+import { milliQuantityString } from "../api/quantity-string.js";
 import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { DiscoveredApiResource, ScaleResourceClient } from "../api/scale-resources.js";
@@ -11,6 +12,11 @@ import { waitForAbort } from "../storage/watch-loop.js";
 import { AutoscalerSelectorIndex } from "./autoscaler-selector-index.js";
 import { ControllerEventRecorder } from "./controller-event-recorder.js";
 import { PodLabelIndex } from "./pod-label-index.js";
+import { forEachConcurrently } from "./slow-start-batch.js";
+
+// Matches --concurrent-horizontal-pod-autoscaler-syncs. A metrics API that does not answer then delays
+// only the autoscalers that use it.
+const concurrentSyncs = 5;
 
 type RecordValue = Record<string, unknown>;
 type MetricRecommendation = { desiredReplicas: number; time: number };
@@ -386,10 +392,6 @@ function parseMetricQuantity(value: unknown): bigint | undefined {
   return ceilDiv(ratio.numerator * 1_000n, ratio.denominator);
 }
 
-function metricQuantityText(value: bigint): string {
-  return value % 1_000n === 0n ? (value / 1_000n).toString() : value.toString() + "m";
-}
-
 function replicaCount(value: bigint): number {
   return value > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(value);
 }
@@ -514,13 +516,13 @@ export class HorizontalPodAutoscalerController {
         }
         for (const key of this.selectors.keys()) if (!activeKeys.has(key)) this.selectors.delete(key);
         await this.refreshSelectors(list.items);
-        const podSnapshots = new Map<string, PodSnapshot>();
+        const podSnapshots = new Map<string, Promise<PodSnapshot>>();
         const remaining = new Map<string, number>();
         for (const autoscaler of list.items) {
           const namespace = stringValue(autoscaler.metadata.namespace);
           if (namespace !== undefined) remaining.set(namespace, (remaining.get(namespace) ?? 0) + 1);
         }
-        for (const autoscaler of list.items) {
+        await forEachConcurrently(list.items, concurrentSyncs, async (autoscaler) => {
           if (signal.aborted) return;
           try {
             await this.reconcileOne(autoscalers, autoscaler, podSnapshots);
@@ -539,7 +541,7 @@ export class HorizontalPodAutoscalerController {
               }
             }
           }
-        }
+        });
       } catch (error) {
         this.onError(error);
       }
@@ -563,44 +565,60 @@ export class HorizontalPodAutoscalerController {
   private async refreshSelectors(autoscalers: KubernetesObject[]): Promise<void> {
     // Register selectors before processing the batch so overlapping HPAs cannot scale
     // the same Pods while the controller is starting.
-    for (const autoscaler of autoscalers) {
+    await forEachConcurrently(autoscalers, concurrentSyncs, async (autoscaler) => {
       const namespace = stringValue(autoscaler.metadata.namespace);
       const name = stringValue(autoscaler.metadata.name);
       const spec = record(autoscaler.spec) ?? {};
       const reference = record(spec.scaleTargetRef) ?? {};
       const targetName = stringValue(reference.name);
-      if (namespace === undefined || name === undefined || targetName === undefined) continue;
+      if (namespace === undefined || name === undefined || targetName === undefined) return;
       try {
         const target = await this.scaleTarget(reference);
-        if (target === undefined) continue;
+        if (target === undefined) return;
         const object = await this.readScaleTarget(target, namespace, targetName);
-        if (object === undefined) continue;
+        if (object === undefined) return;
         const desired = integerValue(pathValue(object, scaleSpecPath(target))) ?? 1;
         const min = spec.minReplicas === undefined ? 1 : integerValue(spec.minReplicas);
         const max = integerValue(spec.maxReplicas);
-        if (min === undefined || max === undefined || min < 0 || max < 1 || min > max) continue;
+        if (min === undefined || max === undefined || min < 0 || max < 1 || min > max) return;
         const metrics = Array.isArray(spec.metrics) ? spec.metrics.map(record) : [];
         const hasZeroMetric = metrics.some((metric) => metric?.type === "Object" || metric?.type === "External");
-        if (min === 0 && !hasZeroMetric) continue;
+        if (min === 0 && !hasZeroMetric) return;
         const conditions = record(autoscaler.status)?.conditions;
         const scaledToZero = this.scaleToZero && Array.isArray(conditions) &&
           conditions.some((entry) => record(entry)?.type === "ScaledToZero" && record(entry)?.status === "True");
-        if ((desired === 0 && !scaledToZero) || desired > max || (desired > 0 && desired < min)) continue;
+        if ((desired === 0 && !scaledToZero) || desired > max || (desired > 0 && desired < min)) return;
         const selectorText = scaleSelector(target, object);
-        if (selectorText === "") continue;
+        if (selectorText === "") return;
         this.selectors.set(autoscalerHistoryKey(autoscaler), {
           namespace, name, selector: parseLabelSelector(selectorText),
         });
       } catch {
         // Reconciliation reports the error for this HPA; retain its last known selector.
       }
+    });
+  }
+
+  private async podSnapshot(
+    resource: ResourceDefinition, namespace: string, snapshots: Map<string, Promise<PodSnapshot>> | undefined,
+  ): Promise<PodSnapshot> {
+    for (let shared = snapshots?.get(namespace); shared !== undefined; shared = snapshots?.get(namespace)) {
+      try {
+        return await shared;
+      } catch {
+        // The autoscaler that started this list reports its failure.
+        if (snapshots?.get(namespace) === shared) snapshots.delete(namespace);
+      }
     }
+    const loading = this.store.list(resource, namespace).then(({ items }) => ({ items, selections: 0 }));
+    snapshots?.set(namespace, loading);
+    return await loading;
   }
 
   private async reconcileOne(
     autoscalers: ResourceDefinition,
     autoscaler: KubernetesObject,
-    podSnapshots?: Map<string, PodSnapshot>,
+    podSnapshots?: Map<string, Promise<PodSnapshot>>,
   ): Promise<void> {
     const namespace = stringValue(autoscaler.metadata.namespace);
     const name = stringValue(autoscaler.metadata.name);
@@ -707,11 +725,7 @@ export class HorizontalPodAutoscalerController {
     this.selectors.set(historyKey, { namespace, name, selector });
     const podsResource = this.registry.getByPlural("pods");
     if (podsResource === undefined) throw new Error("Pod API is not registered");
-    let snapshot = podSnapshots?.get(namespace);
-    if (snapshot === undefined) {
-      snapshot = { items: (await this.store.list(podsResource, namespace)).items, selections: 0 };
-      podSnapshots?.set(namespace, snapshot);
-    }
+    const snapshot = await this.podSnapshot(podsResource, namespace, podSnapshots);
     snapshot.selections++;
     const positiveLabels = selector.filter((item) =>
       (item.operator === "equals" || item.operator === "in") && item.values.length === 1);
@@ -784,13 +798,16 @@ export class HorizontalPodAutoscalerController {
         await this.recordEvent(autoscaler, "Warning", "InvalidMetricSourceType", message);
       }
     }
+    // Clients pair statuses with spec.metrics by index, so a failed metric keeps an empty slot.
+    const currentMetrics = calculations.map((calculation) =>
+      "error" in calculation || calculation.result === undefined ? { type: "" } : calculation.result.currentMetric);
     const metricRecommendation = results.length === 0 ? -1 : Math.max(...results.map((result) => result.desiredReplicas));
     if (results.length === 0 || (errors.length > 0 && metricRecommendation < currentDesired)) {
       const firstError = errors[0];
       const message = firstError === undefined ? "no usable metrics are available for this autoscaler"
         : "invalid metrics (" + errors.length + " invalid out of " + metrics.length + "), first error is: " + firstError.message;
       throw new MetricUnavailableError(
-        message, metricFailureReason(firstError?.type), currentDesired, results.map((result) => result.currentMetric),
+        message, metricFailureReason(firstError?.type), currentDesired, currentMetrics,
       );
     }
     const recommendation = metricRecommendation;
@@ -842,7 +859,6 @@ export class HorizontalPodAutoscalerController {
       "ScalingLimited", limited ? "True" : "False", limitedReason, limitedMessage,
       generation, now,
     ));
-    const currentMetrics = results.map((result) => result.currentMetric);
     if (desiredReplicas !== currentDesired) {
       const reason = recommendation > currentDesired ? metricDescription(winningMetric) + " above target"
         : recommendation < currentDesired ? "All metrics below target"
@@ -1055,7 +1071,7 @@ export class HorizontalPodAutoscalerController {
       ? currentReplicas
       : replicaCount(calculated);
     const current: RecordValue = {
-      averageValue: metricQuantityText(averageUsage),
+      averageValue: milliQuantityString(averageUsage, resourceName === "memory" ? "BinarySI" : "DecimalSI"),
       ...(averageUtilization === undefined ? {} : { averageUtilization: Number(averageUtilization) }),
     };
     const statusSource: RecordValue = type === "ContainerResource"
@@ -1196,7 +1212,7 @@ export class HorizontalPodAutoscalerController {
         type: "Pods",
         pods: {
           metric: metricIdentifier(metric, name),
-          current: { averageValue: metricQuantityText(initial) },
+          current: { averageValue: milliQuantityString(initial) },
         },
       },
     };
@@ -1248,8 +1264,8 @@ export class HorizontalPodAutoscalerController {
       ? this.valueMetricRecommendation(currentReplicas, usage, targetValue, pods, tolerances)
       : this.averageMetricRecommendation(statusReplicas, usage, targetValue, tolerances);
     const current = targetType === "Value"
-      ? { value: metricQuantityText(usage) }
-      : { averageValue: metricQuantityText(ceilDiv(usage, BigInt(Math.max(1, statusReplicas)))) };
+      ? { value: milliQuantityString(usage) }
+      : { averageValue: milliQuantityString(ceilDiv(usage, BigInt(Math.max(1, statusReplicas)))) };
     return {
       desiredReplicas,
       currentMetric: {
@@ -1297,8 +1313,8 @@ export class HorizontalPodAutoscalerController {
       ? this.valueMetricRecommendation(currentReplicas, total, targetValue, pods, tolerances)
       : this.averageMetricRecommendation(statusReplicas, total, targetValue, tolerances);
     const current = targetType === "Value"
-      ? { value: metricQuantityText(total) }
-      : { averageValue: metricQuantityText(ceilDiv(total, BigInt(Math.max(1, statusReplicas)))) };
+      ? { value: milliQuantityString(total) }
+      : { averageValue: milliQuantityString(ceilDiv(total, BigInt(Math.max(1, statusReplicas)))) };
     return {
       desiredReplicas,
       currentMetric: {
@@ -1324,10 +1340,6 @@ export class HorizontalPodAutoscalerController {
     conditions = replaceCondition(conditions, condition(
       oldConditions.find((entry) => record(entry)?.type === "ScalingActive"),
       "ScalingActive", "False", "ScalingDisabled", "scaling is paused while the target desired replica count is zero", generation, now,
-    ));
-    conditions = replaceCondition(conditions, condition(
-      oldConditions.find((entry) => record(entry)?.type === "ScalingLimited"),
-      "ScalingLimited", "False", "DesiredWithinRange", "the target desired replica count is zero", generation, now,
     ));
     if (!this.scaleToZero) conditions = conditions.filter((entry) => record(entry)?.type !== "ScaledToZero");
     const nextStatus: RecordValue = {

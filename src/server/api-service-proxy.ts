@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { request as requestHttps } from "node:https";
+import { apiGroupPriority } from "../api/api-group-priorities.js";
 import { createOpenApiV3Payload, type OpenApiV3Payload } from "../api/openapi-v3.js";
 import { convertOpenApiV2ToV3, filterOpenApiV2ForApiService, mergeOpenApiV2Documents } from "../api/openapi-v2-aggregation.js";
 import type { ResourceRegistry } from "../api/resources.js";
@@ -1023,7 +1024,7 @@ export class ApiServiceProxy implements NamespaceResourceClient, ScaleResourceCl
       versions: Map<string, { groupVersion: string; version: string; priority: number }>;
     }>();
     for (const name of this.registry.groupNames()) {
-      const group = { name, priority: 0, versions: new Map<string, { groupVersion: string; version: string; priority: number }>() };
+      const group = { name, priority: apiGroupPriority(name), versions: new Map<string, { groupVersion: string; version: string; priority: number }>() };
       for (const version of this.registry.versionsForGroup(name)) {
         group.versions.set(version, { groupVersion: name + "/" + version, version, priority: 0 });
       }

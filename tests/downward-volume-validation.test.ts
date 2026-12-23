@@ -42,12 +42,12 @@ test("Downward API resource divisors follow Kubernetes quantity formats", () => 
   for (const divisor of ["0", "1", "1m", "1000m", "1.0", "1000u"]) {
     assert.doesNotThrow(() => normalize("requests.cpu", divisor), String(divisor));
   }
-  for (const divisor of ["1", "1k", "1Mi", "1024Mi", "1.0e0"]) {
+  for (const divisor of ["1", "1k", "1Mi", "1024Mi", "1.0e0", "."]) {
     assert.doesNotThrow(() => normalize("limits.memory", divisor), String(divisor));
   }
   for (const [resource, divisor] of [["requests.cpu", "500m"], ["limits.cpu", "1Gi"], ["limits.memory", "1024"],
     ["limits.memory", "1e3"], ["limits.memory", "01"], ["limits.memory", "-1"], ["limits.memory", ".5"],
-    ["limits.memory", "."], ["requests.hugepages-2Mi", "2Mi"]]) {
+    ["requests.hugepages-2Mi", "2Mi"]]) {
     assert.throws(() => normalize(resource!, divisor!), invalid("spec.volumes[0].downwardAPI.items[0].resourceFieldRef.divisor"));
   }
   const unsupported: StatusCause[] = [];

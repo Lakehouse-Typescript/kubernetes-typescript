@@ -113,7 +113,8 @@ test("node lifecycle observes a Lease renewed while another Node is updated", as
   const store = new MemoryObjectStore();
   let now = 100_000;
   const controller = new NodeLifecycleController(store, registry, { now: () => now, monitorGraceMs: 50 });
-  for (const name of ["a", "b"]) {
+  // Sixteen Nodes are updated at a time, so "b" follows the batch that contains "a".
+  for (const name of ["a", ...Array.from({ length: 15 }, (_, index) => `a${index}`), "b"]) {
     await store.create(nodes, node(name, "True", "a"));
     await store.create(leases, { apiVersion: "coordination.k8s.io/v1", kind: "Lease",
       metadata: { name, namespace: "kube-node-lease" }, spec: { renewTime: "2026-01-01T00:00:00Z" } });
@@ -397,7 +398,7 @@ test("taint eviction lets validating callbacks read current objects once", async
   } finally { await store.close(); }
 });
 
-test("taint eviction bounds concurrent callbacks and drains them before reporting errors", async () => {
+test("taint eviction bounds concurrent callbacks and finishes the others before reporting errors", async () => {
   const store = new MemoryObjectStore();
   await store.create(nodes, { ...node("n", "True", "a"), spec: { taints: [{ key: "maintenance", effect: "NoExecute" }] } });
   for (const name of ["a", "b", "c", "d"]) await store.create(pods, pod(name, "n"));
@@ -408,8 +409,9 @@ test("taint eviction bounds concurrent callbacks and drains them before reportin
   const secondGate = new Promise<void>((resolve) => { finishSecond = resolve; });
   const ready = new Promise<void>((resolve) => { bothStarted = resolve; });
   const failed = new Promise<void>((resolve) => { signalFailure = resolve; });
-  const failure = new Error("eviction failed");
+  const failure = new Error("eviction failed"), reported: unknown[] = [];
   const controller = new TaintEvictionController(store, registry, { evictionConcurrency: 2, evictReadsCurrentObjects: true,
+    now: () => 1_000, onError: (error) => reported.push(error),
     evict: async (currentPod) => {
       active++; peak = Math.max(peak, active); started++;
       if (started === 2) bothStarted?.();
@@ -419,7 +421,7 @@ test("taint eviction bounds concurrent callbacks and drains them before reportin
       } finally { active--; }
     },
   });
-  const result = controller.reconcile().then(() => { settled = true; return undefined; }, (error: unknown) => { settled = true; return error; });
+  const result = controller.reconcile().finally(() => { settled = true; });
   try {
     await ready;
     assert.equal(started, 2);
@@ -429,9 +431,10 @@ test("taint eviction bounds concurrent callbacks and drains them before reportin
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(settled, false);
     finishSecond?.();
-    assert.equal(await result, failure);
+    assert.equal(await result, 1_250);
+    assert.deepEqual(reported, [failure]);
     assert.equal(active, 0);
-    assert.equal(started, 2);
+    assert.equal(started, 4);
     assert.throws(() => new TaintEvictionController(store, registry, { evict: async () => {}, evictionConcurrency: 0 }), RangeError);
   } finally { release?.(); finishSecond?.(); await result; await store.close(); }
 });

@@ -48,3 +48,35 @@ test("stable Deployments retain templates and detect changes beyond the revision
     assert.deepEqual(errors, []);
   } finally { await store.close(); }
 });
+
+test("a Pod event refreshes only its owning Deployment", async () => {
+  const registry = new ResourceRegistry();
+  const resources = { deployments: registry.getByPlural("deployments", "apps", "v1")!,
+    replicaSets: registry.getByPlural("replicasets", "apps", "v1")!, pods: registry.getByPlural("pods")! };
+  const reads: string[] = [];
+  class CountingStore extends MemoryObjectStore {
+    override get(...args: Parameters<MemoryObjectStore["get"]>) {
+      if (args[0].kind === "Deployment") reads.push(args[2]);
+      return super.get(...args);
+    }
+  }
+  const store = new CountingStore(0);
+  const controller = new DeploymentController(store, registry, { onError: (error) => { throw error; } }) as unknown as {
+    reconcile(input: typeof resources, namespace: string, targets: Set<string>): Promise<void>;
+  };
+  try {
+    for (const name of ["first", "second"]) {
+      const labels = { app: name };
+      await store.create(resources.deployments, { apiVersion: "apps/v1", kind: "Deployment",
+        metadata: { namespace: "ns", name, uid: name }, spec: { paused: true, replicas: 0,
+          selector: { matchLabels: labels }, template: { metadata: { labels }, spec: { containers: [] } } } });
+      await store.create(resources.replicaSets, { apiVersion: "apps/v1", kind: "ReplicaSet",
+        metadata: { namespace: "ns", name, uid: name + "-set", labels,
+          ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name, uid: name, controller: true }] },
+        spec: { replicas: 0, selector: { matchLabels: labels }, template: { metadata: { labels }, spec: { containers: [] } } } });
+    }
+    reads.length = 0;
+    await controller.reconcile(resources, "ns", new Set(["second-set"]));
+    assert.deepEqual(reads, ["second"]);
+  } finally { await store.close(); }
+});

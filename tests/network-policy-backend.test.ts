@@ -95,7 +95,7 @@ test("Linux NetworkPolicy backend reports missing host tools only when policies 
 test("NetworkPolicy egress resolves named ports against every eligible Pod", () => {
   const target = { ...pod, status: { podIP: "10.0.0.1" }, spec: { ...pod.spec, containers: [{ name: "web", ports: [{ name: "http", containerPort: 8080 }] }] } };
   const peer = { ...pod, metadata: { ...pod.metadata, name: "client", uid: "client", labels: { app: "client" } },
-    status: { podIP: "10.0.0.2" }, spec: { nodeName: "worker", containers: [{ name: "client", ports: [
+    status: { podIP: "10.0.0.2", podIPs: [{ ip: "fd00::2" }] }, spec: { nodeName: "worker", containers: [{ name: "client", ports: [
       { name: "http", containerPort: 9090, protocol: "TCP" }, { name: "http", containerPort: 10000, protocol: "UDP" },
       { name: "http", containerPort: 70_000 },
     ] }] } };
@@ -108,4 +108,37 @@ test("NetworkPolicy egress resolves named ports against every eligible Pod", () 
   assert.ok([...result.chains.values()].flat().some((rule) => rule.includes("-d 10.0.0.2 -p tcp --dport 9090")));
   assert.ok(![...result.chains.values()].flat().some((rule) => rule.includes("10000")));
   assert.ok(![...result.chains.values()].flat().some((rule) => rule.includes("host")));
+});
+
+test("NetworkPolicy backend tolerates inaccessible tools when no chains need enforcement", { skip: process.platform !== "linux" }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "network-policy-inaccessible-tool-"));
+  const denied = join(directory, "not-executable");
+  try {
+    await writeFile(denied, "exit 0\n", { mode: 0o600 });
+    const backend = new LinuxIptablesNetworkPolicyBackend({ iptablesSaveBinary: denied, ip6tablesSaveBinary: denied });
+    await backend.sync([], new Map(), [], [], "worker");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("NetworkPolicy backend reports a failed restore command", { skip: process.platform !== "linux" }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "network-policy-restore-failure-"));
+  const save = join(directory, "iptables-save"), restore = join(directory, "iptables-restore");
+  try {
+    await executable(save, "printf '%s\\n' '*filter' 'COMMIT'");
+    await executable(restore, "exit 7");
+    const backend = new LinuxIptablesNetworkPolicyBackend({
+      iptablesSaveBinary: save,
+      iptablesRestoreBinary: restore,
+      ip6tablesSaveBinary: save,
+      ip6tablesRestoreBinary: restore,
+    });
+    await assert.rejects(backend.sync([policy], new Map([["default", namespace]]), [pod], [], "worker"), /exited with 7/);
+
+    await executable(restore, "kill -TERM $$");
+    await assert.rejects(backend.sync([policy], new Map([["default", namespace]]), [pod], [], "worker"), /exited with SIGTERM/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

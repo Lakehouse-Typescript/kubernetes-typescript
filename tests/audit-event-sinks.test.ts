@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AuditEventSinks } from "../src/audit/audit-event-sinks.js";

@@ -72,7 +72,7 @@ test("node entrypoint validates configuration and starts with valid options", { 
     ["KUBERNETES_NODE_DNS_FORWARD_POLICY", "round_robin"],
     ["KUBERNETES_NETWORK_POLICY_MODE", "iptables"],
     ["KUBERNETES_NODE_SECCOMP_DEFAULT", "false"],
-  ]) {
+  ] as const) {
     const result = await run(nodeMain, { ...base, [key]: value });
     assert.equal(result.code, 0, result.output);
   }
@@ -175,6 +175,16 @@ test("service proxy entrypoint selects Windows mode and rejects unsupported plat
     });
     assert.equal(windows.code, 0, windows.output);
     assert.equal(started, 1);
+    const fallbackNetwork = await run(proxyMain, {
+      KUBERNETES_API_TOKEN: "windows-test-token",
+      KUBE_NETWORK: "legacy-vnet",
+    });
+    assert.equal(fallbackNetwork.code, 0, fallbackNetwork.output);
+    assert.equal(started, 2);
+    const defaultNetwork = await run(proxyMain, { KUBERNETES_API_TOKEN: "windows-test-token" });
+    assert.equal(defaultNetwork.code, 1, defaultNetwork.output);
+    assert.match(defaultNetwork.output, /Windows HCN network name must be set/);
+    assert.equal(started, 2);
     const windowsNodePorts = await run(proxyMain, {
       KUBERNETES_API_TOKEN: "windows-test-token",
       KUBERNETES_SERVICE_PROXY_MODE: "kernelspace",

@@ -42,6 +42,48 @@ export function orderedListKeyIndex(keys: readonly string[], objects: ReadonlyMa
   return start;
 }
 
+function sameStoredValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) if (!sameStoredValue(left[index], right[index])) return false;
+    return true;
+  }
+  return sameStoredFields(left as Record<string, unknown>, right as Record<string, unknown>);
+}
+
+function sameStoredFields(left: Record<string, unknown>, right: Record<string, unknown>, ignored?: string): boolean {
+  for (const value of [left, right]) {
+    const prototype = Object.getPrototypeOf(value) as unknown;
+    // Values such as dates have no fields to compare. Treat them as changed.
+    if (prototype !== Object.prototype && prototype !== null) return false;
+  }
+  let fields = 0;
+  for (const key of Object.keys(left)) {
+    if (key === ignored || left[key] === undefined) continue;
+    fields++;
+    if (!Object.hasOwn(right, key) || !sameStoredValue(left[key], right[key])) return false;
+  }
+  for (const key of Object.keys(right)) if (key !== ignored && right[key] !== undefined) fields--;
+  return fields === 0;
+}
+
+// Compare the JSON two versions would be stored as. Field order and the
+// resourceVersion, which storage assigns, do not make a version different.
+export function storedObjectsEqual(left: KubernetesObject, right: KubernetesObject): boolean {
+  if (left === right) return true;
+  const { metadata: leftMetadata, ...leftFields } = left;
+  const { metadata: rightMetadata, ...rightFields } = right;
+  try {
+    return sameStoredFields(leftMetadata, rightMetadata, "resourceVersion") && sameStoredFields(leftFields, rightFields);
+  } catch (error) {
+    // A cyclic value is never equal to stored JSON.
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}
+
 export type ChangeType = "ADDED" | "MODIFIED" | "DELETED";
 
 export interface StoreChange {
@@ -166,6 +208,9 @@ export interface WatchOptions {
   projectLiveChange?: (change: StoreChange, podNodeName?: string) => Pick<StoreChange, "object" | "previous"> | undefined;
   // Set when the projection returns independently owned objects.
   projectedObjectsOwned?: boolean;
+  // Deliver live changes without copying them. Watches of one resource then receive the same
+  // object for a change, so its encoding can be reused. The consumer must not modify them.
+  sharedEvents?: boolean;
   // Limit Pod snapshots and changes to this node. Changes include both versions
   // when a Pod moves into or out of the selected node.
   podNodeName?: string;
@@ -262,11 +307,19 @@ export interface WatchSubscription {
 
 export type StoreTransactionOperation =
   | { type: "create"; resource: ResourceDefinition; object: KubernetesObject }
-  | { type: "update"; resource: ResourceDefinition; object: KubernetesObject; expectedResourceVersion: string }
+  | {
+    type: "update"; resource: ResourceDefinition; object: KubernetesObject; expectedResourceVersion: string;
+    // The stored version this update replaces, as read from this store. See StoreUpdateOptions.
+    previous?: KubernetesObject;
+  }
   | { type: "delete"; resource: ResourceDefinition; object: KubernetesObject; expectedResourceVersion: string };
 
 export interface StoreUpdateOptions {
   subresource?: string;
+  // The stored version this update replaces, as read from this store. An update that changes
+  // nothing is then recognized without an extra read. The store confirms the stored value
+  // before it skips a write, so an outdated hint only costs a round trip.
+  previous?: KubernetesObject;
 }
 
 export interface StoreGetOptions {
@@ -295,6 +348,8 @@ export interface ObjectStore {
   count?(resource: ResourceDefinition): Promise<number>;
   estimatedAverageObjectSize?(resource: ResourceDefinition): Promise<number>;
   create(resource: ResourceDefinition, object: KubernetesObject): Promise<KubernetesObject>;
+  // An update that changes nothing returns the stored version without a new revision or watch event.
+  // It still writes when the stored value uses an outdated encryption key.
   update(resource: ResourceDefinition, object: KubernetesObject, expectedResourceVersion?: string, options?: StoreUpdateOptions): Promise<KubernetesObject>;
   delete(resource: ResourceDefinition, namespace: string | undefined, name: string, expectedResourceVersion?: string): Promise<KubernetesObject>;
   transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]>;

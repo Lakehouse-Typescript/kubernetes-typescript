@@ -97,9 +97,9 @@ test("bearer token authentication follows configured provider order", async () =
   assert.equal(closed, 1);
 
   const direct = new RequestAuthenticator({ bootstrapToken: "direct-token" });
-  assert.equal((await direct.authenticate({ headers: { authorization: "Bearer direct-token" } } as IncomingMessage)).username,
+  assert.equal((await direct.authenticate({ headers: { authorization: "Bearer direct-token" } } as unknown as IncomingMessage)).username,
     "kubernetes-admin");
-  await assert.rejects(direct.authenticate({ headers: { authorization: "Bearer invalid" } } as IncomingMessage),
+  await assert.rejects(direct.authenticate({ headers: { authorization: "Bearer invalid" } } as unknown as IncomingMessage),
     /bearer token is not recognized/);
 });
 
@@ -111,7 +111,7 @@ test("anonymous authentication obeys configured paths and rejects malformed URLs
     close() {},
   } });
   const authenticatePath = (authenticator: RequestAuthenticator, url: string | undefined) =>
-    authenticator.authenticate({ headers: {}, url } as IncomingMessage);
+    authenticator.authenticate({ headers: {}, url } as unknown as IncomingMessage);
 
   assert.equal((await authenticatePath(make(true, []), "/anything")).username, "system:anonymous");
   assert.equal((await authenticatePath(make(true, ["/readyz"]), "/readyz")).username, "system:anonymous");
@@ -174,7 +174,7 @@ test("request-header authentication extracts duplicate headers and removes authe
 
     const tlsSocket = new TLSSocket(new Socket());
     try {
-      assert.equal(authenticator.authenticate({ socket: tlsSocket } as IncomingMessage, identity!), undefined);
+      assert.equal(authenticator.authenticate({ socket: tlsSocket } as unknown as IncomingMessage, identity!), undefined);
     } finally {
       tlsSocket.destroy();
     }
@@ -183,7 +183,7 @@ test("request-header authentication extracts duplicate headers and removes authe
     Object.defineProperty(tlsWithCertificate, "authorized", { value: true });
     Object.defineProperty(tlsWithCertificate, "getPeerCertificate", { value: () => ({ raw: undefined }) });
     try {
-      assert.equal(authenticator.authenticate({ socket: tlsWithCertificate } as IncomingMessage, identity!), undefined);
+      assert.equal(authenticator.authenticate({ socket: tlsWithCertificate } as unknown as IncomingMessage, identity!), undefined);
     } finally {
       tlsWithCertificate.destroy();
     }
@@ -195,17 +195,17 @@ test("request-header authentication extracts duplicate headers and removes authe
       raw: rawCertificate, subject: { CN: "proxy", O: ["engineering"] }, issuerCertificate: { raw: rawCertificate },
     }) });
     try {
-      assert.deepEqual(authenticator.authenticate({ socket: trustedSocket } as IncomingMessage, identity!), {
+      assert.deepEqual(authenticator.authenticate({ socket: trustedSocket } as unknown as IncomingMessage, identity!), {
         username: "alice", uid: "uid-1", groups: ["team", "system:authenticated"],
         extra: { "team/name": ["one", "two"], "%e0%a4%a": ["raw"] },
       });
-      assert.deepEqual(authenticator.authenticate({ socket: trustedSocket } as IncomingMessage, fallback!), {
+      assert.deepEqual(authenticator.authenticate({ socket: trustedSocket } as unknown as IncomingMessage, fallback!), {
         username: "fallback", groups: ["group", "system:authenticated"], extra: {},
       });
       const clientCertificateAuthenticator = new RequestAuthenticator({ clientCaFile: caFile });
       assert.deepEqual(await clientCertificateAuthenticator.authenticate({
         headers: {}, socket: trustedSocket,
-      } as IncomingMessage), { username: "proxy", groups: ["engineering", "system:authenticated"] });
+      } as unknown as IncomingMessage), { username: "proxy", groups: ["engineering", "system:authenticated"] });
     } finally {
       trustedSocket.destroy();
     }
@@ -219,7 +219,7 @@ test("request-header authentication extracts duplicate headers and removes authe
       const clientCertificateAuthenticator = new RequestAuthenticator({ clientCaFile: caFile });
       await assert.rejects(clientCertificateAuthenticator.authenticate({
         headers: {}, socket: missingClientCommonName,
-      } as IncomingMessage), /must identify a common name/);
+      } as unknown as IncomingMessage), /must identify a common name/);
     } finally {
       missingClientCommonName.destroy();
     }
@@ -230,7 +230,7 @@ test("request-header authentication extracts duplicate headers and removes authe
       raw: rawCertificate, subject: { CN: "unlisted" }, issuerCertificate: { raw: rawCertificate },
     }) });
     try {
-      assert.equal(authenticator.authenticate({ socket: unlistedProxy } as IncomingMessage, identity!), undefined);
+      assert.equal(authenticator.authenticate({ socket: unlistedProxy } as unknown as IncomingMessage, identity!), undefined);
     } finally {
       unlistedProxy.destroy();
     }
@@ -241,7 +241,7 @@ test("request-header authentication extracts duplicate headers and removes authe
       raw: rawCertificate, subject: {}, issuerCertificate: { raw: rawCertificate },
     }) });
     try {
-      assert.equal(authenticator.authenticate({ socket: missingCommonName } as IncomingMessage, identity!), undefined);
+      assert.equal(authenticator.authenticate({ socket: missingCommonName } as unknown as IncomingMessage, identity!), undefined);
     } finally {
       missingCommonName.destroy();
     }
@@ -258,7 +258,7 @@ test("request-header authentication extracts duplicate headers and removes authe
       raw: rawCertificate, subject: { CN: ["proxy"] }, issuerCertificate: { raw: rawCertificate },
     }) });
     try {
-      assert.equal(untrustedBundleAuthenticator.authenticate({ socket: rejectedTrustedPeer } as IncomingMessage, identity!), undefined);
+      assert.equal(untrustedBundleAuthenticator.authenticate({ socket: rejectedTrustedPeer } as unknown as IncomingMessage, identity!), undefined);
     } finally {
       rejectedTrustedPeer.destroy();
     }
@@ -315,7 +315,7 @@ test("untrusted client certificates are rejected before anonymous fallback", asy
   const socket = new TLSSocket(new Socket());
   Object.defineProperty(socket, "getPeerCertificate", { value: () => ({ raw: Buffer.from("certificate"), subject: { CN: "client" } }) });
   try {
-    await assert.rejects(authenticator.authenticate({ headers: {}, socket } as IncomingMessage), /client certificate is not trusted/);
+    await assert.rejects(authenticator.authenticate({ headers: {}, socket } as unknown as IncomingMessage), /client certificate is not trusted/);
   } finally {
     socket.destroy();
   }
@@ -326,7 +326,7 @@ test("untrusted client certificates are rejected before anonymous fallback", asy
     value: () => ({ raw: Buffer.from("certificate"), subject: { CN: "client" } }),
   });
   try {
-    assert.equal((await authenticator.authenticate({ headers: {}, socket: trusted } as IncomingMessage)).username, "system:anonymous");
+    assert.equal((await authenticator.authenticate({ headers: {}, socket: trusted } as unknown as IncomingMessage)).username, "system:anonymous");
   } finally {
     trusted.destroy();
   }

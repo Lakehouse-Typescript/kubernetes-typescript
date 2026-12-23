@@ -106,6 +106,15 @@ const packageDefinition = protoLoader.loadSync(protoPath, {
 });
 const criPackage = grpc.loadPackageDefinition(packageDefinition) as unknown as CriRuntimePackage;
 
+// gRPC's own 4 MiB is too small for a full node, and its 2 minute backoff outlasts a runtime restart. 16 MiB is what containerd's
+// CRI server accepts and sends, and what its copy of the Kubernetes CRI client receives.
+const channelOptions: grpc.ClientOptions = {
+  "grpc.max_receive_message_length": 16 * 1024 * 1024,
+  "grpc.max_send_message_length": 16 * 1024 * 1024,
+  "grpc.initial_reconnect_backoff_ms": 100,
+  "grpc.max_reconnect_backoff_ms": 3_000,
+};
+
 function normalizeEndpoint(endpoint: string): string {
   const value = endpoint.trim();
   if (value.length === 0) throw new Error("CRI endpoint must not be empty");
@@ -176,10 +185,12 @@ export class CriV1Client {
     this.runtime = new criPackage.runtime.v1.RuntimeService(
       this.runtimeEndpoint,
       options.runtimeCredentials ?? grpc.credentials.createInsecure(),
+      channelOptions,
     ) as unknown as RuntimeServiceClient;
     this.image = new criPackage.runtime.v1.ImageService(
       this.imageEndpoint,
       options.imageCredentials ?? options.runtimeCredentials ?? grpc.credentials.createInsecure(),
+      channelOptions,
     ) as unknown as ImageServiceClient;
   }
 

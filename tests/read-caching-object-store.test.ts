@@ -570,7 +570,7 @@ test("cached transactions apply creates, updates, and deletes to the same snapsh
     const results = await store.transact([
       { type: "update", resource, object: { ...existing, data: { value: "new" } },
         expectedResourceVersion: existing.metadata.resourceVersion! },
-      { type: "delete", resource, object: { metadata: { name: "removed", namespace: "default" } },
+      { type: "delete", resource, object: { apiVersion: resource.apiVersion, kind: resource.kind, metadata: { name: "removed", namespace: "default" } },
         expectedResourceVersion: "2" },
       { type: "create", resource, object: {
         apiVersion: resource.apiVersion, kind: resource.kind,

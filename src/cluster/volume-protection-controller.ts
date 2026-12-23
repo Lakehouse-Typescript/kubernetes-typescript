@@ -6,8 +6,13 @@ import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
-import type { ObjectStore, StoreChange } from "../storage/object-store.js";
-import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import type { ObjectStore, StoreChange, StoreListProjection } from "../storage/object-store.js";
+import { runWatchLoop } from "../storage/watch-loop.js";
+import { KeyedReconcileQueue } from "./keyed-reconcile-queue.js";
+
+const podFields: StoreListProjection = {
+  metadataFields: ["name", "namespace", "uid", "deletionTimestamp", "deletionGracePeriodSeconds"], specFields: ["nodeName", "volumes"],
+};
 
 function podClaimNames(pod: KubernetesObject): string[] {
   const volumes = pod.spec?.volumes;
@@ -50,35 +55,16 @@ export class VolumeProtectionController {
     const claims = this.registry.getByPlural("persistentvolumeclaims", "", "v1");
     const pods = this.registry.getByPlural("pods", "", "v1");
     if (volumes === undefined || claims === undefined || pods === undefined) return;
-    const pending = new Set<string>();
-    let processing: Promise<void> | undefined;
     const onError = (error: unknown): void => console.error("volume protection reconciliation failed", error);
-    const processPending = (): void => {
-      if (processing !== undefined || signal.aborted) return;
-      processing = (async () => {
-        while (pending.size > 0 && !signal.aborted) {
-          const key = pending.values().next().value as string;
-          pending.delete(key);
-          const [namespaced, ns, name] = JSON.parse(key) as [boolean, string, string];
-          try {
-            await this.reconcile(namespaced ? claims : volumes, ns || undefined, name, pods);
-          } catch (error) {
-            onError(error);
-            pending.add(key);
-            await waitForAbort(signal, 250);
-          }
-        }
-      })().finally(() => {
-        processing = undefined;
-        if (pending.size > 0 && !signal.aborted) processPending();
-      });
-    };
+    const queue = new KeyedReconcileQueue(signal, 4, async (key) => {
+      const [namespaced, namespace, name] = JSON.parse(key) as [boolean, string, string];
+      await this.reconcile(namespaced ? claims : volumes, namespace || undefined, name, pods);
+    }, onError);
     const enqueue = (resource: ResourceDefinition, object: KubernetesObject): void => {
       if (typeof object.metadata.name !== "string") return;
       const namespace = resource.namespaced ? object.metadata.namespace : "";
       if (namespace === undefined) return;
-      pending.add(JSON.stringify([resource.namespaced, namespace, object.metadata.name]));
-      processPending();
+      queue.request(JSON.stringify([resource.namespaced, namespace, object.metadata.name]));
     };
     const podChange = (change: StoreChange): void => {
       const usage = (pod: KubernetesObject | undefined): unknown => pod === undefined ? undefined : [
@@ -110,7 +96,7 @@ export class VolumeProtectionController {
         onChange: podChange, onReconnect: rescanClaims, onError,
       }),
     ]);
-    await processing;
+    await queue.settled();
   }
 
   private async reconcile(
@@ -130,7 +116,7 @@ export class VolumeProtectionController {
     }
     if (!hasFinalizer) return;
     if (resource.namespaced) {
-      const livePods = await this.store.list(pods, namespace);
+      const livePods = await this.store.list(pods, namespace, podFields);
       if (livePods.items.some((pod) => podUsesClaimForProtection(pod, current))) return;
     } else if (current.status?.phase === "Bound") return;
     const updated = structuredClone(current);

@@ -10,6 +10,9 @@ import type { KubernetesObject } from "../src/api/types.js";
 import { DRANodePluginManager } from "../src/node/dra-node-plugins.js";
 import { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 
+type UnaryCall = grpc.ServerUnaryCall<Record<string, unknown>, unknown>;
+type UnaryCallback = grpc.sendUnaryData<unknown>;
+
 function serviceDefinition(path: string, name: string): grpc.ServiceDefinition {
   return protoLoader.loadSync(fileURLToPath(new URL(path, import.meta.url)), { keepCase: true })[name] as grpc.ServiceDefinition;
 }
@@ -39,12 +42,12 @@ test("DRA registration prepares shared claims, restores state and unprepares the
   let prepares = 0, unprepares = 0;
   const registrations: boolean[] = [];
   server.addService(registration, {
-    getInfo: (_call, callback) => callback(null, { type: "DRAPlugin", name: "gpu.example.com", endpoint,
+    getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { type: "DRAPlugin", name: "gpu.example.com", endpoint,
       supported_versions: ["v1.DRAPlugin"] }),
-    notifyRegistrationStatus: (call, callback) => { registrations.push(call.request.plugin_registered as boolean); callback(null, {}); },
+    notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => { registrations.push(call.request.plugin_registered as boolean); callback(null, {}); },
   });
   server.addService(dra, {
-    nodePrepareResources: (call, callback) => {
+    nodePrepareResources: (call: UnaryCall, callback: UnaryCallback) => {
       const request = call.request as { claims: Array<{ uid: string; name: string; namespace: string }> };
       assert.deepEqual(request.claims, [{ uid: "claim-uid", name: "claim", namespace: "team" }]);
       prepares++;
@@ -52,7 +55,7 @@ test("DRA registration prepares shared claims, restores state and unprepares the
         { request_names: ["fast"], pool_name: "pool", device_name: "gpu-1", cdi_device_ids: ["gpu.example.com/device=1"], share_id: "share" },
       ] } } });
     },
-    nodeUnprepareResources: (call, callback) => {
+    nodeUnprepareResources: (call: UnaryCall, callback: UnaryCallback) => {
       assert.equal((call.request as { claims: Array<{ uid: string }> }).claims[0]?.uid, "claim-uid");
       unprepares++;
       callback(null, { claims: { "claim-uid": {} } });
@@ -271,8 +274,8 @@ test("DRA registration reports a plugin that fails to identify itself", async (c
   const server = new grpc.Server();
   const notifications: boolean[] = [];
   server.addService(registration, {
-    getInfo: (_call, callback) => callback(new Error("registration handshake failed")),
-    notifyRegistrationStatus: (call, callback) => {
+    getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(new Error("registration handshake failed")),
+    notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => {
       notifications.push(call.request.plugin_registered as boolean);
       callback(null, {});
     },
@@ -301,8 +304,8 @@ test("DRA ignores registration sockets that advertise another plugin kind", asyn
   const server = new grpc.Server();
   let notifications = 0;
   server.addService(registration, {
-    getInfo: (_call, callback) => callback(null, { type: "OtherPlugin", name: "other.example.com", endpoint }),
-    notifyRegistrationStatus: (_call, callback) => { notifications++; callback(null, {}); },
+    getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { type: "OtherPlugin", name: "other.example.com", endpoint }),
+    notifyRegistrationStatus: (_call: UnaryCall, callback: UnaryCallback) => { notifications++; callback(null, {}); },
   });
   const manager = new DRANodePluginManager({} as KubernetesApiClient, registrationDirectory, join(directory, "state.json"));
   const ignoredSockets = (manager as unknown as { ignoredSockets: Map<string, string> }).ignoredSockets;

@@ -139,8 +139,7 @@ export class ServiceSelectorIndex {
   }
 
   private evict(namespace: string): void {
-    const index = this.namespaces.get(namespace);
-    if (index === undefined) return;
+    const index = this.namespaces.get(namespace)!;
     this.postings -= index.size;
     this.namespaces.delete(namespace);
   }

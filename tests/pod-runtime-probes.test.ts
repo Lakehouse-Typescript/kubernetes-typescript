@@ -1,99 +1,191 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as settle } from "node:timers/promises";
 import type { KubernetesObject } from "../src/api/types.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 
-const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid: "uid" },
-  spec: { nodeName: "node", containers: [{ name: "web" }] } };
+type Status = Record<string, unknown> & { ready?: boolean; started?: boolean; state?: { waiting?: { reason: string }; running?: object } };
+type Outcome = { state: string; status: Status; restartRequested?: boolean };
+type Probe = { type: string; signal: AbortSignal };
+type Internals = {
+  applyProbes(pod: KubernetesObject, container: object, outcome: object, previous: object | undefined, ip: string,
+    init: boolean, signal?: AbortSignal): Promise<Outcome>;
+  clearPodProbeStates(uid: string): void;
+  probeDue(signal?: AbortSignal): Promise<void>;
+};
+
+/** A Pod with one container, whose reconciliation only applies the probes and records the status. */
+function fixture(probes: Record<string, object>, answer: (probe: Probe) => boolean | undefined | Promise<boolean | undefined>) {
+  let now = Date.parse("2026-01-01T00:00:00Z");
+  const calls: string[] = [], stops: unknown[][] = [], outcomes: Outcome[] = [];
+  const container = { name: "web", image: "example/web", ...Object.fromEntries(Object.entries(probes)
+    .map(([type, probe]) => [`${type}Probe`, { type, periodSeconds: 1, ...probe }])) };
+  const running = { state: "running", runtimeId: "runtime-id", status: { name: "web", containerID: "containerd://runtime-id",
+    restartCount: 2, state: { running: { startedAt: new Date(now).toISOString() } } } };
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default", uid: "uid" },
+    spec: { nodeName: "node", containers: [container] } };
+  const status = (): Status => (pod.status?.containerStatuses as Status[] | undefined)?.[0] ?? {};
+  const probeStates = new Map<string, object>(), reconciliations = new Map<string, Promise<void>>();
+  let stop = async (): Promise<void> => {};
+  const reconcile = async (_pod?: KubernetesObject, signal?: AbortSignal): Promise<void> => {
+    const outcome = await runtime.applyProbes(pod, container, running, status(), "10.0.0.1", false, signal);
+    outcomes.push(outcome);
+    pod.status = { containerStatuses: [outcome.status] };
+  };
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    probeStates, reconciliations, retryStates: new Map(), activePods: new Map([["uid", pod]]),
+    imagePullCoordinator: { duePods: () => new Set() },
+    cri: { async listContainers() { return { containers: [{ id: "runtime-id", state: "CONTAINER_RUNNING" }] }; } },
+    probeRunner: { async run({ action, signal }: { action: { type: string }; signal: AbortSignal }) {
+      calls.push(action.type);
+      return answer({ type: action.type, signal });
+    } },
+    async stopContainerWithPreStop(...args: unknown[]) { stops.push(args); await stop(); },
+    reconcile,
+  }) as unknown as Internals;
+  const tick = async (milliseconds = 1_000): Promise<void> => {
+    now += milliseconds;
+    await runtime.probeDue();
+    for (let turn = 0; turn < 5; turn += 1) await settle();
+  };
+  // The Pod's watch event reconciles it for the first time.
+  const start = async (): Promise<void> => { await reconcile(); for (let turn = 0; turn < 5; turn += 1) await settle(); };
+  return { runtime, pod, calls, stops, outcomes, probeStates, reconciliations, status, reconcile, start, tick,
+    clock: () => now, failStop: (error?: Error) => { stop = async () => { if (error !== undefined) throw error; }; } };
+}
 
 test("startup, readiness and liveness probes respect their thresholds and periods", async (context) => {
-  let now = Date.parse("2026-01-01T00:00:00Z");
-  context.mock.method(Date, "now", () => now);
-  const answers: Record<string, boolean[]> = { startup: [false, true], readiness: [false, true, true], liveness: [true, false, false] };
-  const calls: string[] = [], stops: unknown[][] = [];
-  const probeStates = new Map();
-  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
-    probeStates, retryStates: new Map(),
-    probeRunner: { async run({ action }: { action: { marker: string } }) {
-      calls.push(action.marker);
-      return answers[action.marker]!.shift();
-    } },
-    async stopContainerWithPreStop(...args: unknown[]) { stops.push(args); },
-  }) as unknown as {
-    applyProbes(pod: KubernetesObject, container: object, outcome: object, previous: object | undefined, ip: string, init: boolean):
-      Promise<{ state: string; status: { started: boolean; ready: boolean; state: object }; restartRequested?: boolean }>;
-    hasDueProbe(pod: KubernetesObject, now: number): boolean;
-  };
-  const container = { name: "web", startupProbe: { marker: "startup", periodSeconds: 1, failureThreshold: 2 },
-    readinessProbe: { marker: "readiness", periodSeconds: 1, successThreshold: 2 },
-    livenessProbe: { marker: "liveness", periodSeconds: 1, failureThreshold: 2, terminationGracePeriodSeconds: 7 } };
-  const outcome = { state: "running", runtimeId: "runtime-id", status: { containerID: "containerd://runtime-id", restartCount: 2,
-    state: { running: { startedAt: new Date(now).toISOString() } } } };
-  const current = structuredClone(pod);
-  current.spec = { ...current.spec, containers: [container] };
-  const setStatus = (status: object): void => { current.status = { containerStatuses: [{ name: "web", containerID: "containerd://runtime-id", ...status }] }; };
-  setStatus({ started: false, state: outcome.status.state });
-  assert.equal(runtime.hasDueProbe(current, now), true);
-  let result = await runtime.applyProbes(current, container, outcome, undefined, "10.0.0.1", false);
-  assert.equal(result.status.started, false);
-  assert.deepEqual(calls, ["startup"]);
-  setStatus(result.status);
-  assert.equal(runtime.hasDueProbe(current, now), false);
-  now += 1000;
-  assert.equal(runtime.hasDueProbe(current, now), true);
-  result = await runtime.applyProbes(current, container, outcome, result.status, "10.0.0.1", false);
-  assert.equal(result.status.started, true);
-  assert.equal(result.status.ready, false);
-  now += 1000;
-  result = await runtime.applyProbes(current, container, outcome, result.status, "10.0.0.1", false);
-  assert.equal(result.status.ready, false);
-  now += 1000;
-  result = await runtime.applyProbes(current, container, outcome, result.status, "10.0.0.1", false);
-  assert.equal(result.state, "waiting");
-  assert.equal(result.restartRequested, true);
-  assert.equal((result.status.state as { waiting: { reason: string } }).waiting.reason, "LivenessProbeFailed");
-  assert.equal(stops.length, 1);
-  assert.equal(stops[0]?.[4], 7);
-  assert.equal(probeStates.size, 0);
-  assert.deepEqual(calls, ["startup", "startup", "readiness", "liveness", "readiness", "liveness", "readiness", "liveness"]);
+  const answers: Record<string, boolean[]> = { startup: [false, true], readiness: [false, true, true, true], liveness: [true, true, false, false] };
+  const f = fixture({ startup: { failureThreshold: 2 }, readiness: { successThreshold: 2 },
+    liveness: { failureThreshold: 2, terminationGracePeriodSeconds: 7 } }, ({ type }) => answers[type]!.shift());
+  context.mock.method(Date, "now", f.clock);
+  await f.start();
+  assert.deepEqual(f.calls, ["startup"]);
+  assert.equal(f.status().started, false);
+  await f.tick(500);
+  assert.deepEqual(f.calls, ["startup"], "the period has not passed");
+  await f.tick(500);
+  // The success starts the container, and only then the other two probes begin.
+  assert.equal(f.status().started, true);
+  assert.equal(f.status().ready, false);
+  assert.deepEqual(f.calls, ["startup", "startup", "readiness", "liveness"]);
+  await f.tick();
+  assert.equal(f.status().ready, false, "one success of two");
+  const reconciled = f.outcomes.length;
+  await f.tick();
+  assert.equal(f.status().ready, true);
+  assert.equal(f.outcomes.length, reconciled + 1);
+  assert.equal(f.stops.length, 0, "one failure of two");
+  await f.tick();
+  assert.equal(f.outcomes.at(-1)?.restartRequested, true);
+  assert.equal(f.status().state?.waiting?.reason, "LivenessProbeFailed");
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.stops[0]?.[4], 7);
+  assert.equal(f.probeStates.size, 0);
+  assert.equal(f.calls.filter((type) => type === "startup").length, 2);
 });
 
-test("an aborted probe leaves the running container unchanged", async () => {
+test("a hanging readiness probe does not delay the liveness probe", async (context) => {
+  const hanging: AbortSignal[] = [];
+  const f = fixture({ readiness: { timeoutSeconds: 60 }, liveness: { failureThreshold: 3 } }, ({ type, signal }) => {
+    if (type === "liveness") return false;
+    hanging.push(signal);
+    return new Promise(() => {});
+  });
+  context.mock.method(Date, "now", f.clock);
+  await f.start();
+  await f.tick();
+  assert.equal(f.stops.length, 0);
+  await f.tick();
+  assert.deepEqual(f.calls, ["readiness", "liveness", "liveness", "liveness"]);
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.status().state?.waiting?.reason, "LivenessProbeFailed");
+  assert.deepEqual(hanging.map((signal) => signal.aborted), [true], "the probe of the stopped container ends");
+});
+
+test("probes go on while the Pod is being reconciled, and steady results do not reconcile it", async (context) => {
+  const f = fixture({ readiness: {}, liveness: {} }, () => true);
+  context.mock.method(Date, "now", f.clock);
+  await f.start();
+  assert.equal(f.status().ready, true);
+  const reconciled = f.outcomes.length;
+  f.reconciliations.set("default/web/uid", new Promise(() => {}));
+  for (let period = 0; period < 5; period += 1) await f.tick();
+  assert.equal(f.calls.length, 12);
+  assert.equal(f.outcomes.length, reconciled);
+  f.pod.metadata.deletionTimestamp = new Date(f.clock()).toISOString();
+  await f.tick();
+  assert.equal(f.calls.length, 12, "a Pod that is being deleted is left alone");
+});
+
+test("a container that could not be stopped keeps its failed probe", async (context) => {
+  const f = fixture({ liveness: { failureThreshold: 1 } }, () => false);
+  context.mock.method(Date, "now", f.clock);
+  const errors = context.mock.method(console, "error", () => {});
+  f.failStop(new Error("runtime unavailable"));
+  await f.start();
+  assert.equal(f.stops.length, 1);
+  await f.tick();
+  assert.equal(f.stops.length, 2);
+  assert.ok(errors.mock.callCount() > 0);
+  f.failStop();
+  await f.tick();
+  assert.deepEqual(f.calls, ["liveness"], "it is on hold until a new container runs");
+  assert.equal(f.status().state?.waiting?.reason, "LivenessProbeFailed");
+});
+
+test("an aborted probe leaves the running container unchanged", async (context) => {
   const controller = new AbortController();
-  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
-    probeStates: new Map(), probeRunner: { async run() { controller.abort(); return false; } },
-  }) as unknown as { applyProbes(pod: KubernetesObject, container: object, outcome: object, previous: undefined,
-    ip: string, init: boolean, signal: AbortSignal): Promise<object> };
-  const outcome = { state: "running", runtimeId: "id", status: { state: { running: {} } } };
-  assert.equal(await runtime.applyProbes(pod, { name: "web", startupProbe: { failureThreshold: 1 } }, outcome,
-    undefined, "10.0.0.1", false, controller.signal), outcome);
+  const f = fixture({ startup: { failureThreshold: 1 } }, () => { controller.abort(); return false; });
+  context.mock.method(Date, "now", f.clock);
+  await f.reconcile(undefined, controller.signal);
+  await settle();
+  assert.equal(f.outcomes.length, 1);
+  assert.equal(f.status().started, false);
+  assert.deepEqual(f.stops, []);
 });
 
-test("a failed startup probe stops the container and clears its probe state", async () => {
-  const stopped: string[] = [];
-  const probeStates = new Map();
-  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
-    probeStates,
-    probeRunner: { async run() { return false; } },
-    async stopContainerWithPreStop(_pod: KubernetesObject, _container: object, containerId: string) { stopped.push(containerId); },
-  }) as unknown as {
-    applyProbes(pod: KubernetesObject, container: object, outcome: object, previous: undefined, ip: string, init: boolean):
-      Promise<{ state: string; status: { state: { waiting?: { reason?: string } } }; restartRequested?: boolean }>;
-    clearPodProbeStates(uid: string): void;
-  };
-  const statefulPod = structuredClone(pod);
-  const outcome = { state: "running", runtimeId: "runtime-id", status: { containerID: "containerd://runtime-id", restartCount: 1,
-    state: { running: { startedAt: "not-a-date" } } } };
-  const failed = await runtime.applyProbes(statefulPod, { name: "web", image: "example/web", startupProbe: {
-    failureThreshold: 1,
-  } }, outcome, undefined, "10.0.0.1", false);
-  assert.equal(failed.state, "waiting");
-  assert.equal(failed.status.state.waiting?.reason, "StartupProbeFailed");
-  assert.equal(failed.restartRequested, true);
-  assert.deepEqual(stopped, ["runtime-id"]);
+test("probe state belongs to one container of one Pod", async (context) => {
+  const f = fixture({ startup: { failureThreshold: 1 } }, () => false);
+  context.mock.method(Date, "now", f.clock);
+  await f.start();
+  assert.equal(f.status().state?.waiting?.reason, "StartupProbeFailed");
+  assert.equal(f.outcomes.at(-1)?.restartRequested, true);
+  assert.equal(f.stops[0]?.[2], "runtime-id");
+  const stop = new AbortController(), other = new AbortController();
+  f.probeStates.set("uid/web/startup", { stop });
+  f.probeStates.set("other/web/startup", { stop: other });
+  f.runtime.clearPodProbeStates("uid");
+  assert.deepEqual([...f.probeStates.keys()], ["other/web/startup"]);
+  assert.deepEqual([stop.signal.aborted, other.signal.aborted], [true, false]);
+});
 
-  probeStates.set("uid/web/startup", { containerId: "old" });
-  probeStates.set("other/web/startup", { containerId: "other" });
-  runtime.clearPodProbeStates("uid");
-  assert.deepEqual([...probeStates.keys()], ["other/web/startup"]);
+test("a container that stopped by itself is noticed without probes", async (context) => {
+  const pod = (name: string, state: object): KubernetesObject => ({ apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "ns", uid: name },
+    spec: { containers: [{ name: "app" }] }, status: { phase: "Running", containerStatuses: [{ name: "app", containerID: `cri://${name}`, state }] } });
+  const pods = [pod("up", { running: {} }), pod("gone", { running: {} }), pod("exited", { running: {} }), pod("waiting", { waiting: {} }), pod("busy", { running: {} })];
+  const reconciled: string[] = [];
+  let failure: Error | undefined, lists = 0;
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    activePods: new Map(pods.map((item) => [item.metadata.uid, item])), probeStates: new Map(), retryStates: new Map(),
+    reconciliations: new Map([["ns/busy/busy", new Promise(() => {})]]), imagePullCoordinator: { duePods: () => new Set() },
+    cri: { async listContainers() {
+      lists += 1;
+      if (failure !== undefined) throw failure;
+      return { containers: [{ id: "up", state: "CONTAINER_RUNNING" }, { id: "exited", state: "CONTAINER_EXITED" }] };
+    } },
+    async reconcile(item: KubernetesObject) { reconciled.push(String(item.metadata.name)); },
+  }) as unknown as PodRuntimeReconciler;
+  const errors = context.mock.method(console, "error", () => {});
+  const tick = async (): Promise<void> => { await runtime.probeDue(); await settle(); };
+  await tick();
+  assert.deepEqual(reconciled.sort(), ["exited", "gone"]);
+  failure = new Error("runtime is restarting");
+  for (let turn = 0; turn < 3; turn += 1) await tick();
+  assert.equal(errors.mock.callCount(), 1);
+  assert.equal(reconciled.length, 2);
+  failure = undefined;
+  await tick();
+  assert.equal(reconciled.length, 4);
+  assert.equal(lists, 5);
 });

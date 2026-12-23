@@ -35,6 +35,28 @@ test("memory limits are checked for running containers and sidecars", () => {
   assert.equal(decreasingMemoryLimits(pod("128Mi"), pod("256Mi"), undefined, 512n).pod, 512n);
 });
 
+test("memory resize planning tolerates malformed specs and inactive containers", () => {
+  const previous = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "app", namespace: "default" },
+    spec: 7, status: null,
+  } as unknown as KubernetesObject;
+  const desired: KubernetesObject = {
+    apiVersion: "v1", kind: "Pod", metadata: { name: "app", namespace: "default" },
+    spec: { containers: [
+      { resources: { limits: { memory: "128Mi" } } },
+      { name: "stopped", resources: { limits: { memory: "128Mi" } } },
+    ] },
+  };
+  assert.deepEqual([...decreasingMemoryLimits(previous, desired, undefined, undefined).containers], []);
+  assert.deepEqual([...decreasingMemoryLimits(previous, { ...desired, spec: null } as unknown as KubernetesObject,
+    undefined, undefined).containers], []);
+
+  const old = pod("256Mi");
+  old.status = { containerStatuses: [{ name: "app", state: { terminated: {} } }] };
+  const next = pod("128Mi");
+  assert.deepEqual([...decreasingMemoryLimits(old, next, undefined, undefined).containers], []);
+});
+
 test("resize waits for usage before updating sandbox resources", async () => {
   const old = pod("256Mi"), desired = pod("128Mi");
   const updates: string[] = [];
@@ -57,13 +79,13 @@ test("resize waits for usage before updating sandbox resources", async () => {
     preparePodResize(pod: KubernetesObject, status: Record<string, unknown>, base: Record<string, unknown>, sandbox: string):
       Promise<{ admitted: boolean; reason?: string; message?: string }>;
   };
-  const pending = await instance.preparePodResize(desired, structuredClone(old.status), {}, "sandbox");
+  const pending = await instance.preparePodResize(desired, structuredClone(old.status!), {}, "sandbox");
   assert.equal(pending.admitted, false);
   assert.equal(pending.reason, "Deferred");
   assert.match(pending.message ?? "", /pod memory limit/);
   assert.deepEqual(updates, ["status"]);
   usage = 1n;
-  const admitted = await instance.preparePodResize(desired, structuredClone(old.status), {}, "sandbox");
+  const admitted = await instance.preparePodResize(desired, structuredClone(old.status!), {}, "sandbox");
   assert.equal(admitted.admitted, true);
   assert.deepEqual(updates, ["status", "status", "sandbox"]);
 });

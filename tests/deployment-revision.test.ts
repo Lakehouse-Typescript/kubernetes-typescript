@@ -69,7 +69,7 @@ test("rollover removes unavailable replicas before healthy older replicas", { ti
       await request("/replicasets", "POST", { apiVersion: "apps/v1", kind: "ReplicaSet",
         metadata: { name, labels: { app: "web" }, ownerReferences: [owner] },
         spec: { replicas, selector: { matchLabels: { app: "web" } }, template: template(image) } });
-      await request(`/replicasets/${name}/status`, "PATCH", { status: { replicas, availableReplicas: available } });
+      await request(`/replicasets/${name}/status`, "PATCH", { status: { replicas, readyReplicas: available, availableReplicas: available } });
       await new Promise<void>((resolve) => setTimeout(resolve, 5));
     }
     controller = new DeploymentController(server.controllerStore, server.registry).run(stop.signal);

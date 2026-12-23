@@ -6,6 +6,7 @@ import type { AuthorizationAttributes, RbacAuthorizer } from "../auth/rbac-autho
 import type { UserInfo } from "../auth/authentication.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import type { Environment } from "@marcbachmann/cel-js";
+import { CelCostBudget, celCostBudget, CelCostError, celMatchConditionCostBudget, shareCelBudget } from "../server/kubernetes-cel-cost.js";
 import { policyExpressionEvaluator } from "./policy-variables.js";
 import { policyMatchConditions } from "./policy-match-conditions.js";
 import { connectObjectSelectorMatches, connectWireObject, podConnectKind, proxyConnectKind } from "../api/connect-options.js";
@@ -621,7 +622,8 @@ export class ValidatingAdmissionPolicyAdmission {
 
       for (const paramsValue of params) {
         const context = this.celContext(request, namespaceObject, paramsValue, policySpec.paramKind !== undefined);
-        const matchContext: Record<string, unknown> = { ...context, namespaceObject: null };
+        const matchContext = shareCelBudget<Record<string, unknown>>({ ...context, namespaceObject: null }, new CelCostBudget(celMatchConditionCostBudget));
+        shareCelBudget(context, new CelCostBudget(celCostBudget));
         delete matchContext.variables;
         try {
           if (!(await policyMatchConditions(policySpec.matchConditions, (expression) =>
@@ -647,6 +649,7 @@ export class ValidatingAdmissionPolicyAdmission {
             if (failurePolicy === "Ignore") continue;
             const message = "validation expression evaluation failed: " + (error instanceof Error ? error.message : String(error));
             this.recordFailure(message, policyName, binding.metadata.name, index, actions, denials, validationFailures, request.admissionWarnings);
+            if (error instanceof CelCostError && error.budgetExhausted) break;
             continue;
           }
           if (result === true) continue;
@@ -655,6 +658,7 @@ export class ValidatingAdmissionPolicyAdmission {
         }
 
         const auditAnnotations = Array.isArray(policySpec.auditAnnotations) ? policySpec.auditAnnotations : [];
+        shareCelBudget(context, new CelCostBudget(celCostBudget));
         for (const rawAnnotation of auditAnnotations) {
           const annotation = record(rawAnnotation);
           if (annotation === undefined || typeof annotation.key !== "string" || typeof annotation.valueExpression !== "string") continue;
@@ -823,14 +827,15 @@ export class ValidatingAdmissionPolicyAdmission {
     reason?: unknown,
   ): void {
     const bindingName = typeof binding === "string" ? binding : "unknown";
-    const rendered = "ValidatingAdmissionPolicy '" + policy + "' with binding '" + bindingName + "': " + message;
+    const source = "ValidatingAdmissionPolicy '" + policy + "' with binding '" + bindingName + "'";
     if (actions.includes("Deny")) {
       const apiReason = reason === "Unauthorized" || reason === "Forbidden" || reason === "Invalid" || reason === "RequestEntityTooLarge"
         ? reason
         : "Invalid";
-      denials.push(new ApiError(apiReason, rendered));
+      const denial = source + " denied request: " + message;
+      denials.push(new ApiError(apiReason, denial, { causes: [{ message: denial }] }));
     }
-    if (actions.includes("Warn")) warnings.push(rendered.slice(0, 120));
+    if (actions.includes("Warn")) warnings.push(("Validation failed for " + source + ": " + message).slice(0, 120));
     if (actions.includes("Audit")) {
       validationFailures.push({
         message,

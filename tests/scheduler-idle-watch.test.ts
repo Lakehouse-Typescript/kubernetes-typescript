@@ -37,20 +37,23 @@ test("idle scheduler skips Pod lists and restores pending work after a watch rec
   }
   const store = new ObservedStore(), stop = new AbortController(), errors: unknown[] = [];
   const scheduler = new DefaultScheduler(store, registry, { onError: (error) => errors.push(error) });
-  const internal = scheduler as unknown as { pendingPodKeys?: Set<string>; reconcile(): Promise<void> };
+  const internal = scheduler as unknown as {
+    live?: { snapshot?: unknown; waiting: Map<string, KubernetesObject> }; reconcile(): Promise<void>;
+  };
   await store.create(pods, pod("assigned", { nodeName: "node" }));
   await store.create(pods, pod("gated", { schedulingGates: [{ name: "example" }] }));
   await store.create(pods, pod("other", { schedulerName: "other-scheduler" }));
   const running = scheduler.run(stop.signal);
   try {
-    await until(() => internal.pendingPodKeys?.size === 0 && store.podWatches.length === 1, "Pod watch did not initialize");
+    await until(() => internal.live?.snapshot !== undefined && store.podWatches.length === 1, "Pod watch did not initialize");
+    assert.equal(internal.live?.waiting.size, 0);
     const before = store.podLists;
     for (let index = 0; index < 3; index++) await internal.reconcile();
     assert.equal(store.podLists, before);
 
     store.podWatches[0]!.close();
     await store.create(pods, pod("pending", { containers: [{ name: "web", image: "example" }] }));
-    await until(() => store.podWatches.length >= 2 && internal.pendingPodKeys?.has("pending") === true,
+    await until(() => store.podWatches.length >= 2 && internal.live?.waiting.has("default/pending") === true,
       "reconnected Pod watch did not recover pending work");
     await until(() => store.podLists > before, "pending work did not trigger a Pod list");
     assert.deepEqual(errors, []);

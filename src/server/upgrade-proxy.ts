@@ -192,6 +192,8 @@ export function proxyUpgradeRequest(
   if (typeof upgrade !== "string" || upgrade.trim() === "") {
     return Promise.reject(new Error("connection upgrade protocol is required"));
   }
+  // A closed socket emits no further events, so the tunnel would never end.
+  if (clientSocket.destroyed) return Promise.reject(new Error("streaming client closed before the upstream handshake"));
 
   clientSocket.pause();
   const upstream = connect(target, options.ca, options.servername, options.skipTLSVerification);

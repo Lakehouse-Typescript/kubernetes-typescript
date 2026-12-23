@@ -1,13 +1,15 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ObjectReconciler } from "./reconcile-each.js";
 import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
-import { ApiError, isNamespaceTerminating } from "../api/errors.js";
+import { ApiError } from "../api/errors.js";
+import { sameBuiltinValue } from "../api/go-semantic-equality.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { controllerPodTemplateHash } from "./workload-hash.js";
-import { controllerReference, ControllerObjectIndex } from "./controller-object-index.js";
+import { controllerReference, ControllerObjectIndex, isOwnerKind } from "./controller-object-index.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -148,7 +150,7 @@ function contextFor(object: KubernetesObject): DeploymentContext {
 
 function ownedByDeployment(object: KubernetesObject, context: DeploymentContext): boolean {
   const reference = controllerReference(object);
-  return reference?.kind === "Deployment" && reference.name === context.name && reference.uid === context.uid;
+  return isOwnerKind(reference, "apps", "Deployment") && reference.name === context.name && reference.uid === context.uid;
 }
 
 function ownerReference(context: DeploymentContext): OwnerReference {
@@ -203,7 +205,8 @@ function templateWithoutHash(template: RecordValue): RecordValue {
 function samePodTemplate(replicaSet: KubernetesObject, comparisonTemplate: RecordValue): boolean {
   const spec = record(replicaSet.spec);
   const candidate = record(spec?.template);
-  return candidate !== undefined && isDeepStrictEqual(templateWithoutHash(candidate), comparisonTemplate);
+  return candidate !== undefined &&
+    sameBuiltinValue("io.k8s.api.core.v1.PodTemplateSpec", templateWithoutHash(candidate), comparisonTemplate);
 }
 
 function revisionOf(object: KubernetesObject): bigint {
@@ -340,7 +343,7 @@ function activePod(pod: KubernetesObject): boolean {
 
 function ownerReplicaSetUid(pod: KubernetesObject): string | undefined {
   const reference = controllerReference(pod);
-  return reference?.kind === "ReplicaSet" && typeof reference.uid === "string" ? reference.uid : undefined;
+  return isOwnerKind(reference, "apps", "ReplicaSet") && typeof reference.uid === "string" ? reference.uid : undefined;
 }
 
 function indexActivePods(pods: KubernetesObject[]): ReadonlyMap<string, number> {
@@ -360,6 +363,7 @@ export interface DeploymentControllerOptions {
 
 export class DeploymentController {
   private readonly onError: (error: unknown) => void;
+  private readonly objects: ObjectReconciler;
   private readonly resyncIntervalMs: number;
 
   constructor(
@@ -368,6 +372,7 @@ export class DeploymentController {
     options: DeploymentControllerOptions = {},
   ) {
     this.onError = options.onError ?? ((error) => console.error("deployment controller reconciliation failed", error));
+    this.objects = new ObjectReconciler((error) => this.onError(error));
     this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
   }
 
@@ -377,7 +382,8 @@ export class DeploymentController {
     const pods = this.registry.getByPlural("pods", "", "v1");
     if (deployments === undefined || replicaSets === undefined || pods === undefined) return;
     const resources: DeploymentResources = { deployments, replicaSets, pods };
-    const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(resources, namespace), this.onError);
+    const queue = new NamespacedReconcileQueue(signal, (namespace, changed) => this.reconcile(resources, namespace, changed), this.onError);
+    this.objects.queue = queue;
     const resync = setInterval(() => {
       void queue.request();
     }, this.resyncIntervalMs);
@@ -393,35 +399,37 @@ export class DeploymentController {
   private async watchResource(resource: ResourceDefinition, queue: NamespacedReconcileQueue, signal: AbortSignal): Promise<void> {
     await runWatchLoop(this.store, { resource, includeInitialState: true }, signal, {
       onInitial: (changes) => queue.requestInitial(changes),
-      onChange: (change) => queue.requestChange(change),
+      onChange: (change) => this.objects.requestChange(change, resource.kind !== "Deployment"),
       onReconnect: () => { void queue.request(); },
       onError: this.onError,
     });
   }
 
-  private async reconcile(resources: DeploymentResources, namespace?: string): Promise<void> {
+  private async reconcile(resources: DeploymentResources, namespace?: string, changed?: ReadonlySet<string>): Promise<void> {
     const [deploymentList, replicaSetList, podList] = await Promise.all([
       this.store.list(resources.deployments, namespace),
       this.store.list(resources.replicaSets, namespace),
       this.store.list(resources.pods, namespace, { metadataFields: ["ownerReferences", "deletionTimestamp"], statusFields: ["phase"] }),
     ]);
+    // Pod changes carry a ReplicaSet UID. Resolve it from this pass's owner index.
+    const affected = changed && new Set(changed);
+    if (affected && changed) {
+      for (const set of replicaSetList.items) {
+        const owner = controllerReference(set)?.uid;
+        if (owner && set.metadata.uid && changed.has(set.metadata.uid)) affected.add(owner);
+      }
+    }
     const deployments = deploymentList.items
-      .filter((object) => typeof object.metadata.uid === "string")
+      .filter((object) => typeof object.metadata.uid === "string" && (!affected || affected.has(object.metadata.uid)))
       .sort((left, right) =>
         (objectNamespace(left) ?? "").localeCompare(objectNamespace(right) ?? "") ||
         (objectName(left) ?? "").localeCompare(objectName(right) ?? ""));
     if (deployments.length === 0) return;
     const replicaSets = new ControllerObjectIndex(replicaSetList.items);
     const podStates = indexActivePods(podList.items);
-    for (const listed of deployments) {
-      try {
-        await this.reconcileDeployment(listed, replicaSets, podStates, resources);
-      } catch (error) {
-        if (isNamespaceTerminating(error)) continue;
-        if (error instanceof ApiError && error.reason === "Conflict") throw error;
-        this.onError(error);
-      }
-    }
+    await this.objects.each(deployments, (deployment) => deployment,
+      (listed) => this.reconcileDeployment(listed, replicaSets, podStates, resources),
+      !changed || replicaSetList.items.some((set) => !controllerReference(set)) ? 1 : 5);
   }
 
   private async reconcileDeployment(
@@ -662,12 +670,10 @@ export class DeploymentController {
     podStates: ReadonlyMap<string, number>,
     resource: ResourceDefinition,
   ): Promise<void> {
-    for (const replicaSet of oldReplicaSets) {
-      if (replicasOf(replicaSet) > 0) {
-        await this.scaleReplicaSet(replicaSet, 0, context, resource);
-        return;
-      }
-    }
+    // Like upstream scaleDownOldReplicaSetsForRecreate, every old ReplicaSet scales down in the same sync.
+    const active = oldReplicaSets.filter((replicaSet) => replicasOf(replicaSet) > 0);
+    for (const replicaSet of active) await this.scaleReplicaSet(replicaSet, 0, context, resource);
+    if (active.length > 0) return;
     const oldPodsRunning = oldReplicaSets.some((replicaSet) =>
       typeof replicaSet.metadata.uid === "string" && podStates.has(replicaSet.metadata.uid));
     if (oldPodsRunning) return;
@@ -789,40 +795,50 @@ export class DeploymentController {
         .map((condition) => structuredClone(condition))
       : [];
     const previousProgress = deploymentCondition(conditions, "Progressing");
+    // Upstream progress messages name the new ReplicaSet, or the Deployment before one exists.
+    const progressSubject = typeof newReplicaSet?.metadata.name === "string"
+      ? `ReplicaSet ${JSON.stringify(newReplicaSet.metadata.name)}` : `Deployment ${JSON.stringify(context.name)}`;
     const previousObservedGeneration = typeof previousStatus.observedGeneration === "number"
       ? previousStatus.observedGeneration
       : 0;
     const generationChanged = previousObservedGeneration < context.generation;
     const progressMade = generationChanged ||
       updatedReplicas > statusCount(context.object, "updatedReplicas") ||
+      readyReplicas > statusCount(context.object, "readyReplicas") ||
       availableReplicas > statusCount(context.object, "availableReplicas") ||
       Math.max(0, replicas - updatedReplicas) <
         Math.max(0, statusCount(context.object, "replicas") - statusCount(context.object, "updatedReplicas"));
     const complete = updatedReplicas === context.replicas &&
       replicas === context.replicas &&
       availableReplicas >= context.replicas;
+    // Upstream syncRolloutStatus skips a finished rollout while all replicas are updated, and
+    // DeploymentTimedOut never times out the NewReplicaSetAvailable reason.
+    const rolloutFinished = previousProgress?.reason === "NewReplicaSetAvailable";
     if (context.paused) {
       if (previousProgress?.reason !== "ProgressDeadlineExceeded") {
         setCondition(conditions, "Progressing", "Unknown", "DeploymentPaused", "Deployment is paused", now);
       }
     } else if (complete) {
-      setCondition(conditions, "Progressing", "True", "NewReplicaSetAvailable", "Deployment has minimum availability.", now);
-    } else {
+      setCondition(conditions, "Progressing", "True", "NewReplicaSetAvailable", `${progressSubject} has successfully progressed.`, now);
+    } else if (!rolloutFinished || replicas !== updatedReplicas) {
       if (
         progressMade ||
         previousProgress === undefined ||
         (previousProgress.status !== "True" && previousProgress.reason !== "ProgressDeadlineExceeded")
       ) {
-        setCondition(conditions, "Progressing", "True", "ReplicaSetUpdated", "Deployment is progressing.", now, progressMade);
-      } else if (previousProgress.status === "True" && context.progressDeadlineSeconds > 0) {
+        setCondition(conditions, "Progressing", "True", "ReplicaSetUpdated", `${progressSubject} is progressing.`, now, progressMade);
+      } else if (previousProgress.status === "True" && !rolloutFinished && context.progressDeadlineSeconds > 0) {
         const lastProgress = conditionTime(previousProgress);
-        if (lastProgress !== undefined && Date.now() - lastProgress >= context.progressDeadlineSeconds * 1_000) {
+        const remaining = lastProgress === undefined ? undefined : lastProgress + context.progressDeadlineSeconds * 1_000 - Date.now();
+        if (remaining !== undefined && remaining > 0) {
+          this.objects.queue?.requestAfter(context.namespace, remaining);
+        } else if (remaining !== undefined) {
           setCondition(
             conditions,
             "Progressing",
             "False",
             "ProgressDeadlineExceeded",
-            "Deployment has timed out progressing.",
+            `${progressSubject} has timed out progressing.`,
             now,
           );
         }
@@ -843,7 +859,7 @@ export class DeploymentController {
       updatedReplicas,
       readyReplicas,
       availableReplicas,
-      unavailableReplicas: Math.max(0, context.replicas - availableReplicas),
+      unavailableReplicas: Math.max(0, replicaSets.reduce((sum, replicaSet) => sum + replicasOf(replicaSet), 0) - availableReplicas),
       conditions,
     };
     if (collisionCount !== undefined) status.collisionCount = collisionCount;

@@ -176,7 +176,7 @@ test("CSI-backed volumes reject incomplete migrated and persistent volume source
   };
   const context = { pod: { metadata: { name: "app", namespace: "ns", uid: "pod-uid" } } };
   const bound = {
-    claim: { metadata: { name: "claim", namespace: "ns" }, spec: {} },
+    claim: { metadata: { name: "claim", namespace: "ns" }, spec: {} as Record<string, unknown> },
     claimName: "claim",
     volume: { metadata: { name: "pv" }, spec: { csi: {} as unknown } as Record<string, unknown> },
     volumeName: "pv",

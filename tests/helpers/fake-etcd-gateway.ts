@@ -291,7 +291,12 @@ export class FakeEtcdGateway {
         }
       }
     }
-    this.writeJson(response, 200, { header: { revision: this.revision.toString() }, succeeded: true });
+    const responses = success.map((operation) => {
+      if (operation.request_range === undefined) return operation.request_put === undefined ? { response_delete_range: {} } : { response_put: {} };
+      const stored = this.values.get(decode(object(operation.request_range).key));
+      return { response_range: stored === undefined ? {} : { kvs: [this.toKeyValue(stored)], count: "1" } };
+    });
+    this.writeJson(response, 200, { header: { revision: this.revision.toString() }, succeeded: true, responses });
   }
 
   private openWatch(body: JsonObject, response: ServerResponse): void {
@@ -307,16 +312,35 @@ export class FakeEtcdGateway {
     response.writeHead(200, { "content-type": "application/json" });
     response.write(JSON.stringify({ result: { created: true, header: { revision: this.revision.toString() } } }) + "\n");
     response.once("close", () => this.watchers.delete(watcher));
+    if (watcher.startRevision > 0n) this.replay(watcher);
+  }
+
+  // Like etcd, send the retained events from the start revision before any live ones.
+  private replay(watcher: Watcher): void {
+    const events: Array<{ revision: bigint; event: JsonObject }> = [];
+    for (const [key, versions] of this.versions) {
+      if (key < watcher.key || key >= watcher.rangeEnd) continue;
+      versions.forEach(({ revision, value }, index) => {
+        if (revision >= watcher.startRevision) events.push({ revision, event: this.watchEvent(key, value, versions[index - 1]?.value, revision) });
+      });
+    }
+    events.sort((left, right) => left.revision < right.revision ? -1 : left.revision > right.revision ? 1 : 0);
+    if (events.length === 0) return;
+    watcher.response.write(JSON.stringify({ result: { header: { revision: this.revision.toString() }, events: events.map(({ event }) => event) } }) + "\n");
   }
 
   private publish(key: string, current: StoredValue | undefined, previous: StoredValue | undefined, revision: bigint): void {
-    const event = current === undefined
-      ? { type: "DELETE", kv: { key: encode(key), mod_revision: revision.toString() }, ...(previous === undefined ? {} : { prev_kv: this.toKeyValue(previous) }) }
-      : { type: "PUT", kv: this.toKeyValue(current), ...(previous === undefined ? {} : { prev_kv: this.toKeyValue(previous) }) };
+    const event = this.watchEvent(key, current, previous, revision);
     for (const watcher of this.watchers) {
       if (revision < watcher.startRevision || key < watcher.key || key >= watcher.rangeEnd) continue;
       watcher.response.write(JSON.stringify({ result: { header: { revision: revision.toString() }, events: [event] } }) + "\n");
     }
+  }
+
+  private watchEvent(key: string, current: StoredValue | undefined, previous: StoredValue | undefined, revision: bigint): JsonObject {
+    return current === undefined
+      ? { type: "DELETE", kv: { key: encode(key), mod_revision: revision.toString() }, ...(previous === undefined ? {} : { prev_kv: this.toKeyValue(previous) }) }
+      : { type: "PUT", kv: this.toKeyValue(current), ...(previous === undefined ? {} : { prev_kv: this.toKeyValue(previous) }) };
   }
 
   private recordVersion(key: string, revision: bigint, value?: StoredValue): void {

@@ -33,3 +33,20 @@ export function validateLabelSelector(value: unknown, field: string, causes: Sta
     });
   }
 }
+
+export function labelSelectorMatches(selector: unknown, labels: Readonly<Record<string, unknown>>): boolean {
+  if (!isRecord(selector)) return false;
+  return Object.entries(isRecord(selector.matchLabels) ? selector.matchLabels : {}).every(([key, value]) => labels[key] === value) &&
+    (Array.isArray(selector.matchExpressions) ? selector.matchExpressions : []).every((expression: unknown) => {
+      if (!isRecord(expression) || typeof expression.key !== "string") return false;
+      const actual = labels[expression.key];
+      const values: unknown[] = Array.isArray(expression.values) ? expression.values : [];
+      switch (expression.operator) {
+        case "In": return actual !== undefined && values.includes(actual);
+        case "NotIn": return actual === undefined || !values.includes(actual);
+        case "Exists": return actual !== undefined;
+        case "DoesNotExist": return actual === undefined;
+        default: return false;
+      }
+    });
+}

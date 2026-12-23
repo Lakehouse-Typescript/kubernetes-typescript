@@ -3,12 +3,13 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { KubernetesObject } from "../src/api/types.js";
 import { buildIpvsPlan, LinuxIpvsServiceProxyBackend } from "../src/node/ipvs-service-proxy.js";
 import { IpvsNetlink, IpvsNetlinkError, ipvsServiceKey } from "../src/node/ipvs-netlink.js";
 import { parseIpCidr } from "../src/node/service-proxy.js";
 
 test("IPVS leaves services assigned to another proxy unprogrammed", () => {
-  const service = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
+  const service: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
     spec: { clusterIP: "10.96.0.10", ports: [{ name: "http", port: 80 }] } };
   const slice = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
     metadata: { name: "web-1", namespace: "default", labels: { "kubernetes.io/service-name": "web" } },
@@ -20,7 +21,7 @@ test("IPVS leaves services assigned to another proxy unprogrammed", () => {
 });
 
 test("IPVS plans dual-stack load balancers, local endpoints and restricted node ports", () => {
-  const service = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
+  const service: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
     spec: { type: "LoadBalancer", clusterIPs: ["10.96.0.10", "fd00::10"],
       externalTrafficPolicy: "Local", sessionAffinity: "ClientIP", sessionAffinityConfig: { clientIP: { timeoutSeconds: 60 } },
       loadBalancerSourceRanges: ["192.0.2.0/24"], ports: [{ name: "http", port: 80, nodePort: 30080 }] },
@@ -50,11 +51,11 @@ test("IPVS plans dual-stack load balancers, local endpoints and restricted node 
   const filter = [...plan.plans[0]!.filter.values()].flat();
   assert.ok(filter.some((rule) => rule.includes("-s 192.0.2.0/24") && rule.endsWith("-j RETURN")));
   assert.ok(filter.some((rule) => rule.includes("-d 192.0.2.99/32") && rule.endsWith("-j DROP")));
-  assert.throws(() => buildIpvsPlan([service, service], [], "worker", undefined, [], [], "rr"), /Multiple Services/);
+  assert.deepEqual(plan.conflicts, []);
 });
 
 test("IPVS distinguishes unavailable endpoints from remote-only local traffic", () => {
-  const service = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
+  const service: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
     spec: { type: "NodePort", clusterIP: "10.96.0.10", externalTrafficPolicy: "Local",
       internalTrafficPolicy: "Local", ports: [{ name: "http", port: 80, nodePort: 30080 }] } };
   const slice = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",

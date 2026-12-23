@@ -107,6 +107,31 @@ function pssParameters(parameters: DERValue | undefined): { digest: string; leng
   return result;
 }
 
+/** Decodes the ASN.1 string types that certificate names use. */
+function nameString(value: DERValue): string {
+  if (value.tag === 0x0c) return value.content.toString("utf8");
+  if (value.tag !== 0x1e && value.tag !== 0x1c) return value.content.toString("latin1");
+  // BMPString holds two bytes per character and UniversalString holds four, both big-endian.
+  const width = value.tag === 0x1e ? 2 : 4;
+  let result = "";
+  for (let offset = 0; offset + width <= value.content.length; offset += width) {
+    const codePoint = value.content.readUIntBE(offset, width);
+    result += codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : "\ufffd";
+  }
+  return result;
+}
+
+/** Returns the subject organizations, which Kubernetes treats as the group names of a client certificate. */
+export function certificateRequestOrganizations(input: Buffer): string[] {
+  const info = children(readDER(input, 0))[0];
+  const subject = info === undefined ? undefined : children(info)[1];
+  if (subject === undefined) throw new Error("invalid PKCS#10 request");
+  return children(subject).flatMap(children).flatMap((attribute) => {
+    const [type, value] = children(attribute);
+    return type?.content.toString("hex") === "55040a" && value !== undefined ? [nameString(value)] : [];
+  });
+}
+
 export function verifyCertificateSigningRequest(input: Buffer): void {
   const root = readDER(input, 0);
   if (root.tag !== 0x30 || root.end !== input.length) throw new Error("invalid PKCS#10 request");

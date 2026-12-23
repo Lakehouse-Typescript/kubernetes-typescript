@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer as createHttpServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +34,7 @@ test("APIService discovery and requests use ready endpoints and stream through T
   const store = new MemoryObjectStore(), registry = new ResourceRegistry();
   let apiServer: KubeApiServer | undefined;
   let discovery: "valid" | "invalid" | "mismatch" | "unavailable" = "valid";
-  let remoteUser: string | undefined;
+  let remoteUser: string | string[] | undefined;
   let forwardedRequest: { method: string | undefined; headers: Record<string, string | string[] | undefined>; body: string } | undefined;
   try {
     const keyPath = join(directory, "key.pem"), certPath = join(directory, "cert.pem");
@@ -107,6 +108,8 @@ test("APIService discovery and requests use ready endpoints and stream through T
     assert.equal(forwardedRequest?.headers["x-remote-uid"], "user-42");
     assert.equal(forwardedRequest?.headers["x-remote-extra-example.com%2fproject"], "metrics");
     assert.equal(forwardedRequest?.body, body.toString("utf8"));
+    const withoutCa = await proxy.requestBody({ ...target, ca: undefined, rejectUnauthorized: false }, "/request-body");
+    assert.equal(withoutCa.statusCode, 304);
     await assert.rejects(proxy.requestBody(target, "/large", 8), /exceeded/);
     await assert.rejects(proxy.requestBody(target, "/slow", 256, 10), /timed out after 10 ms/);
     await assert.rejects(proxy.requestBody(target, "/interrupt"), Error);

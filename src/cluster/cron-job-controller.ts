@@ -1,6 +1,7 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
-import { ControllerObjectIndex } from "./controller-object-index.js";
+import { ObjectReconciler } from "./reconcile-each.js";
+import { ControllerObjectIndex, isOwnerKind } from "./controller-object-index.js";
 import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseCronSchedule, nextCronOccurrence, previousCronOccurrence, validateTimeZone, type CronSchedule } from "../api/cron-schedule.js";
@@ -27,11 +28,16 @@ interface CronJobContext {
   jobSpec: RecordValue;
 }
 
-interface ScheduleCacheEntry {
-  signature: string;
+interface DueSchedule {
   scheduledTime?: number;
-  checkedMinute: number;
+  // The first run in the future, which differs from scheduledTime when a run is due or was missed.
+  nextTime?: number;
   blocked: boolean;
+}
+
+interface ScheduleCacheEntry extends DueSchedule {
+  signature: string;
+  checkedMinute: number;
 }
 
 interface CronJobPassCache {
@@ -70,7 +76,7 @@ function controllerReference(object: KubernetesObject): OwnerReference | undefin
 
 function ownedByCronJob(job: KubernetesObject, context: CronJobContext): boolean {
   const owner = controllerReference(job);
-  return owner?.kind === "CronJob" && owner.name === context.name && owner.uid === context.uid;
+  return isOwnerKind(owner, "batch", "CronJob") && owner.name === context.name && owner.uid === context.uid;
 }
 
 function cronJobReference(context: CronJobContext): OwnerReference {
@@ -106,10 +112,14 @@ function finishedTime(job: KubernetesObject): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function jobCreatedTime(job: KubernetesObject): number {
-  const value = stringValue(job.metadata.creationTimestamp);
-  const parsed = value === undefined ? Number.NaN : Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+// Upstream byJobStartTime: earlier status.startTime first, Jobs without one last, ties by name.
+function compareJobStartTime(left: KubernetesObject, right: KubernetesObject): number {
+  const startTime = (job: KubernetesObject): number => {
+    const parsed = Date.parse(stringValue(record(job.status)?.startTime) ?? "");
+    return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+  };
+  return startTime(left) - startTime(right) ||
+    Buffer.compare(Buffer.from(String(left.metadata.name)), Buffer.from(String(right.metadata.name)));
 }
 
 function cronJobContext(object: KubernetesObject, cache: CronJobPassCache): CronJobContext {
@@ -187,10 +197,10 @@ function formatRfc3339InTimeZone(timestamp: number, timeZone: string): string {
     second: "2-digit",
     timeZoneName: "longOffset",
   }).formatToParts(timestamp).map((part) => [part.type, part.value]));
-  const offset = parts.get("timeZoneName") ?? "GMT";
-  const offsetMatch = /^GMT([+-])(\d{2}):(\d{2})$/.exec(offset);
-  const zone = offsetMatch === null ? "+00:00" :
-    (offsetMatch[1] ?? "+") + (offsetMatch[2] ?? "00") + ":" + (offsetMatch[3] ?? "00");
+  // Go's RFC3339 layout writes Z for a zero offset and drops the seconds of historical offsets.
+  const offsetMatch = /^GMT([+-])(\d{2}):(\d{2})(?::\d{2})?$/.exec(parts.get("timeZoneName") ?? "GMT");
+  const zone = offsetMatch === null || offsetMatch[2]! + offsetMatch[3]! === "0000" ? "Z" :
+    offsetMatch[1]! + offsetMatch[2]! + ":" + offsetMatch[3]!;
   return `${parts.get("year")}-${parts.get("month")}-${parts.get("day")}T${parts.get("hour")}:${parts.get("minute")}:${parts.get("second")}${zone}`;
 }
 
@@ -201,6 +211,7 @@ export interface CronJobControllerOptions {
 
 export class CronJobController {
   private readonly onError: (error: unknown) => void;
+  private readonly objects: ObjectReconciler;
   private readonly resyncIntervalMs: number;
   private readonly scheduleCache = new Map<string, ScheduleCacheEntry>();
 
@@ -210,7 +221,8 @@ export class CronJobController {
     options: CronJobControllerOptions = {},
   ) {
     this.onError = options.onError ?? ((error) => console.error("CronJob reconciliation failed", error));
-    this.resyncIntervalMs = options.resyncIntervalMs ?? 5_000;
+    this.objects = new ObjectReconciler((error) => this.onError(error));
+    this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
   }
 
   async run(signal: AbortSignal): Promise<void> {
@@ -218,6 +230,7 @@ export class CronJobController {
     const jobs = this.registry.getByPlural("jobs", "batch", "v1");
     if (cronJobs === undefined || jobs === undefined) return;
     const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(cronJobs, jobs, namespace), this.onError);
+    this.objects.queue = queue;
     const resync = setInterval(() => void queue.request(), this.resyncIntervalMs);
     try {
       const watchers = [cronJobs, jobs].map((resource) => this.watchResource(resource, queue, signal));
@@ -242,15 +255,14 @@ export class CronJobController {
       this.store.list(cronJobResource, namespace), this.store.list(jobResource, namespace),
     ]);
     const cronJobs = cronJobSnapshot.items.filter((cronJob) => typeof cronJob.metadata.uid === "string");
-    const cache: CronJobPassCache = { schedules: new Map(), timeZones: new Set() };
-    const jobs = cronJobs.length >= 4 ? new ControllerObjectIndex(jobSnapshot.items, { ownerKind: "CronJob", includeOrphans: false }) : undefined;
-    for (const listed of cronJobs) {
-      try {
-        await this.reconcileCronJob(listed, jobSnapshot.items, cronJobResource, jobResource, cache, jobs);
-      } catch (error) {
-        this.onError(error);
-      }
+    if (namespace === undefined && this.scheduleCache.size > 0) {
+      const live = new Set(cronJobs.map((cronJob) => (objectNamespace(cronJob) ?? "") + "/" + String(cronJob.metadata.uid)));
+      for (const key of this.scheduleCache.keys()) if (!live.has(key)) this.scheduleCache.delete(key);
     }
+    const cache: CronJobPassCache = { schedules: new Map(), timeZones: new Set() };
+    const jobs = cronJobs.length >= 4 ? new ControllerObjectIndex(jobSnapshot.items, { owner: { apiGroup: "batch", kind: "CronJob" }, includeOrphans: false }) : undefined;
+    await this.objects.each(cronJobs, (cronJob) => cronJob,
+      (listed) => this.reconcileCronJob(listed, jobSnapshot.items, cronJobResource, jobResource, cache, jobs));
   }
 
   private async reconcileCronJob(
@@ -285,7 +297,9 @@ export class CronJobController {
     await this.updateStatus(current, active, lastSuccessfulTime, undefined, cronJobResource);
 
     if (context.suspend) return;
-    const due = this.scheduledTime(context, Date.now());
+    const now = Date.now();
+    const due = this.scheduledTime(context, now);
+    if (due?.nextTime !== undefined) this.objects.queue?.requestAfter(namespace, due.nextTime - now);
     if (due === undefined || due.blocked || due.scheduledTime === undefined || due.scheduledTime > Date.now()) return;
     const scheduledTime = due.scheduledTime;
     if (context.startingDeadlineSeconds !== undefined &&
@@ -309,7 +323,7 @@ export class CronJobController {
     this.scheduleCache.delete(cacheKey);
   }
 
-  private scheduledTime(context: CronJobContext, now: number): { scheduledTime?: number; blocked: boolean } | undefined {
+  private scheduledTime(context: CronJobContext, now: number): DueSchedule | undefined {
     const status = record(context.object.status) ?? {};
     const lastScheduleTime = stringValue(status.lastScheduleTime);
     const creationTime = stringValue(context.object.metadata.creationTimestamp);
@@ -331,8 +345,7 @@ export class CronJobController {
     const minute = Math.floor(now / 60_000);
     if (cached?.signature === signature) {
       if (cached.blocked) return { blocked: true };
-      if (cached.scheduledTime !== undefined && cached.scheduledTime > now) return { scheduledTime: cached.scheduledTime, blocked: false };
-      if (cached.scheduledTime !== undefined && cached.checkedMinute === minute) return { scheduledTime: cached.scheduledTime, blocked: false };
+      if (cached.scheduledTime !== undefined && (cached.scheduledTime > now || cached.checkedMinute === minute)) return cached;
     }
 
     let cursor = after;
@@ -346,12 +359,13 @@ export class CronJobController {
     while (next <= now) {
       missed += 1;
       if (missed > 100) {
-        const mostRecent = previousCronOccurrence(context.parsedSchedule, now, context.timeZone) ?? latest;
+        const mostRecent = previousCronOccurrence(context.parsedSchedule, now, context.timeZone, after) ?? latest;
         if (mostRecent === undefined || mostRecent <= after) {
           this.scheduleCache.set(cacheKey, { signature, checkedMinute: minute, blocked: true });
           return { blocked: true };
         }
         latest = mostRecent;
+        next = nextCronOccurrence(context.parsedSchedule, now, context.timeZone);
         break;
       }
       latest = next;
@@ -359,12 +373,11 @@ export class CronJobController {
       next = nextCronOccurrence(context.parsedSchedule, cursor, context.timeZone);
       if (next === undefined) break;
     }
-    if (latest !== undefined) {
-      this.scheduleCache.set(cacheKey, { signature, scheduledTime: latest, checkedMinute: minute, blocked: false });
-      return { scheduledTime: latest, blocked: false };
-    }
-    if (next !== undefined) this.scheduleCache.set(cacheKey, { signature, scheduledTime: next, checkedMinute: minute, blocked: false });
-    return next === undefined ? undefined : { scheduledTime: next, blocked: false };
+    const scheduledTime = latest ?? next;
+    if (scheduledTime === undefined) return undefined;
+    const entry = { signature, scheduledTime, nextTime: next, checkedMinute: minute, blocked: false };
+    this.scheduleCache.set(cacheKey, entry);
+    return entry;
   }
 
   private async createJob(
@@ -372,14 +385,15 @@ export class CronJobController {
     scheduledTime: number,
     resource: ResourceDefinition,
   ): Promise<KubernetesObject | undefined> {
-    const scheduledAt = formatRfc3339InTimeZone(scheduledTime, context.timeZone);
+    // Upstream formats the annotation in spec.timeZone, which time.LoadLocation reads as UTC when unset.
+    const scheduledAt = formatRfc3339InTimeZone(scheduledTime, stringValue(record(context.object.spec)?.timeZone) ?? "UTC");
     const timestamp = Math.floor(scheduledTime / 60_000).toString();
     const suffix = "-" + timestamp;
     const name = context.name + suffix;
     const existing = await this.store.get(resource, context.namespace, name);
     if (existing !== undefined) {
       const owner = controllerReference(existing);
-      return owner?.kind === "CronJob" && owner.uid === context.uid ? existing : undefined;
+      return isOwnerKind(owner, "batch", "CronJob") && owner.uid === context.uid ? existing : undefined;
     }
 
     const templateMetadata = record(context.jobTemplate.metadata) ?? {};
@@ -411,9 +425,8 @@ export class CronJobController {
       ["Complete", context.successfulJobsHistoryLimit],
       ["Failed", context.failedJobsHistoryLimit],
     ] as const) {
-      const completed = retained.filter((job) => terminalJobCondition(job) === terminal)
-        .sort((left, right) => finishedTime(right) - finishedTime(left) || jobCreatedTime(right) - jobCreatedTime(left));
-      for (const job of completed.slice(limit)) {
+      const completed = retained.filter((job) => terminalJobCondition(job) === terminal).sort(compareJobStartTime);
+      for (const job of completed.slice(0, Math.max(0, completed.length - limit))) {
         await this.deleteObject(job, resource);
         retained = retained.filter((item) => item.metadata.uid !== job.metadata.uid);
       }

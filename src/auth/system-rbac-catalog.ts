@@ -49,7 +49,7 @@ export function systemRbacEntries(version: EmulationVersion, genericWorkload: bo
   if (genericWorkload && compositePodGroup) {
     for (const role of entries.clusterRoles) {
       const additions = catalog.compositePodGroup[role.metadata.name];
-      if (additions !== undefined) role.rules = [...(role.rules ?? []), ...structuredClone(additions)];
+      if (additions !== undefined) role.rules = [...role.rules!, ...structuredClone(additions)];
     }
   }
   return entries;

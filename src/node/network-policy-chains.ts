@@ -11,7 +11,6 @@ interface ChainGroup {
 }
 
 function sameRules(left: string[], right: string[]): boolean {
-  if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index++) if (left[index] !== right[index]) return false;
   return true;
 }

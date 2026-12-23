@@ -144,7 +144,7 @@ export class KubernetesApiClient {
     path: string,
     query: Record<string, string>,
     signal: AbortSignal,
-    options: { restartOnExpired?: boolean; replayLastRevision?: boolean } = {},
+    options: { restartOnExpired?: boolean; replayLastRevision?: boolean; onRetry?: (error: unknown) => void } = {},
   ): AsyncGenerator<KubernetesWatchEvent> {
     let resourceVersion: string | undefined = query.resourceVersion;
     if (options.replayLastRevision && !resourceVersion) throw new Error("Replaying watch revisions requires a starting resource version");
@@ -231,6 +231,7 @@ export class KubernetesApiClient {
           resourceVersion = undefined;
           retryDelayMs = 250;
         } else if (!isRetryable(error)) throw error;
+        else options.onRetry?.(error);
         await waitForRetry(retryDelayMs, signal);
         retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
         continue;

@@ -20,16 +20,64 @@ test("cron rejects malformed fields and embedded time zones", () => {
   for (const value of [
     "", "* * * *", "TZ=UTC 0 0 * * *", "CRON_TZ=UTC 0 0 * * *", "0,,1 * * * *",
     "*/0 * * * *", "*/2/3 * * * *", "60 * * * *", "5-2 * * * *", "* * * FOO *", "* * * * 8",
-  ]) assert.throws(() => parseCronSchedule(value), undefined, value);
+  ]) assert.throws(() => parseCronSchedule(value), () => true, value);
   for (const value of ["UTC", "Europe/Berlin", "America/New_York"]) assert.equal(validateTimeZone(value), true, value);
   for (const value of ["", "/UTC", "UTC/", "Europe//Berlin", "../UTC", "-UTC", "Not/AZone", "UTC invalid"]) {
     assert.equal(validateTimeZone(value), false, value);
   }
 });
 
+test("@every schedules follow Go durations and robfig/cron constant delays", () => {
+  const every = (value: string) => parseCronSchedule("@every " + value).everyMilliseconds;
+  // Results checked against robfig/cron v3 ParseStandard: at least one second, rounded down to whole seconds.
+  for (const [value, milliseconds] of [["1h30m", 5_400_000], ["1.5h", 5_400_000], ["90s", 90_000], ["1500ms", 1_000], ["999ms", 1_000],
+    ["0", 1_000], ["-1h", 1_000], ["+2m", 120_000], ["1.9s", 1_000], [".5m", 30_000], ["5.m", 300_000], ["1\u00b5s", 1_000],
+    ["2562047h47m16.854775807s", 9_223_372_036_000], ["9223372036854775808ns9223372036854775808ns", 1_000]] as const) {
+    assert.equal(every(value), milliseconds, value);
+  }
+  for (const value of ["", "1", "1d", "1h ", "1 h", ".s", "-", "1e3s", "2562048h", "9223372036854775808ns", "99999999999999999999s"]) {
+    assert.throws(() => parseCronSchedule("@every " + value), /^Error: failed to parse duration @every .*: time: /, value);
+  }
+  assert.throws(() => parseCronSchedule("@every 1d"), (error: unknown) => error instanceof Error &&
+    error.cause instanceof Error && error.cause.message.includes("unknown unit"));
+  assert.throws(() => parseCronSchedule("@every"), /five cron fields/);
+  const schedule = parseCronSchedule("@every 7m");
+  const start = Date.parse("2026-12-22T10:00:00.750Z");
+  assert.equal(nextCronOccurrence(schedule, start, "Europe/Berlin"), Date.parse("2026-12-22T10:07:00.000Z"));
+  assert.equal(previousCronOccurrence(schedule, Date.parse("2026-12-22T10:20:00Z"), "UTC"), undefined);
+  assert.equal(previousCronOccurrence(schedule, Date.parse("2026-12-22T10:06:59Z"), "UTC", start), undefined);
+  assert.equal(previousCronOccurrence(schedule, Date.parse("2026-12-22T10:20:59Z"), "UTC", start), Date.parse("2026-12-22T10:14:00Z"));
+});
+
 test("cron steps extend single values and weekday ranges can cross Sunday", () => {
   assert.deepEqual([...parseCronSchedule("5/10 * * * *").minute], [5, 15, 25, 35, 45, 55]);
   assert.deepEqual([...parseCronSchedule("0 0 * * 6-1").dayOfWeek], [6, 0, 1]);
+  // Implicit weekday ranges end at Saturday, so the Sunday alias never adds a day.
+  assert.deepEqual([...parseCronSchedule("0 0 * * 1/3").dayOfWeek], [1, 4]);
+  assert.deepEqual([...parseCronSchedule("0 0 * * */1").dayOfWeek], [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual([...parseCronSchedule("0 0 * * 7/2").dayOfWeek], [0]);
+});
+
+test("cron day matching follows robfig/cron wildcard rules", () => {
+  // Expected times come from robfig/cron v3 ParseStandard, which Kubernetes uses.
+  const runs = (value: string, after: string, count = 3): string[] => {
+    const schedule = parseCronSchedule(value);
+    const times: string[] = [];
+    let cursor = Date.parse(after);
+    for (let index = 0; index < count; index++) {
+      cursor = nextCronOccurrence(schedule, cursor, "UTC")!;
+      times.push(new Date(cursor).toISOString());
+    }
+    return times;
+  };
+  assert.deepEqual(runs("56 0 28 5 1/3", "2026-03-11T03:08:08Z"),
+    ["2026-05-04T00:56:00.000Z", "2026-05-07T00:56:00.000Z", "2026-05-11T00:56:00.000Z"]);
+  assert.deepEqual(runs("0 3 5/7 * */1", "2026-07-17T09:42:55Z"),
+    ["2026-07-19T03:00:00.000Z", "2026-07-26T03:00:00.000Z", "2026-08-05T03:00:00.000Z"]);
+  assert.deepEqual(runs("11 0 16,? * 3-4", "2026-11-01T01:20:36Z"),
+    ["2026-11-04T00:11:00.000Z", "2026-11-05T00:11:00.000Z", "2026-11-11T00:11:00.000Z"]);
+  assert.equal(parseCronSchedule("0 0 */2 * *").dayOfMonthWildcard, false);
+  assert.equal(parseCronSchedule("0 0 1,*/1 * *").dayOfMonthWildcard, true);
 });
 
 test("cron occurrences follow calendar days and the local time zone", () => {

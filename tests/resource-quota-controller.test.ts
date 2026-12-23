@@ -425,3 +425,54 @@ test("batch writes reserve quota against the final namespace contents", async ()
     assert.ok(await store.get(pods, "b", "unlimited"));
   } finally { await store.close(); }
 });
+
+test("quota-free writes overlap and a queued quota fences later writes", async () => {
+  const registry = new ResourceRegistry();
+  const pods = registry.getByPlural("pods")!;
+  const quotas = registry.getByPlural("resourcequotas")!;
+  const store = new MemoryObjectStore();
+  const controller = new ResourceQuotaController(store, registry);
+  const events: string[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => { release = resolve; });
+  const write = (id: string) => controller.withWriteLock(pods, "default", async () => {
+    events.push(id);
+    await barrier;
+    events.push(id + " done");
+  });
+  const first = write("a");
+  const second = write("b");
+  const quota = controller.withWriteLock(quotas, "default", async () => {
+    events.push("quota");
+    await store.create(quotas, {
+      apiVersion: quotas.apiVersion, kind: quotas.kind,
+      metadata: { name: "limit", namespace: "default" }, spec: { hard: { pods: "2" } },
+    });
+  });
+  const third = write("c");
+  const fourth = write("d");
+  await yieldToEventLoop();
+  assert.deepEqual(events, ["a", "b"]);
+  release();
+  await Promise.all([first, second, quota, third, fourth]);
+  assert.deepEqual(events, ["a", "b", "a done", "b done", "quota", "c", "c done", "d", "d done"]);
+});
+
+test("a rejected write leaves sibling writes and the next namespace lock usable", async () => {
+  const registry = new ResourceRegistry();
+  const pods = registry.getByPlural("pods")!;
+  const controller = new ResourceQuotaController(new MemoryObjectStore(), registry);
+  const failed = controller.withWriteLock(pods, "default", async () => { throw new Error("denied"); });
+  const sibling = controller.withWriteLock(pods, "default", async () => {
+    await yieldToEventLoop();
+    return "stored";
+  });
+  const results: string[] = [];
+  const next = controller.withNamespaceLock("default", async () => { results.push("exclusive"); });
+  await Promise.all([
+    assert.rejects(failed, /denied/),
+    sibling.then((value) => results.push(value)),
+    next,
+  ]);
+  assert.deepEqual(results, ["stored", "exclusive"]);
+});

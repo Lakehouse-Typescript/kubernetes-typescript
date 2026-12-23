@@ -12,7 +12,11 @@ import type { KubernetesObject } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
 
-function invalidFields(plural: string, value: KubernetesObject, group = ""): string[] {
+function fixture(value: unknown): KubernetesObject {
+  return value as KubernetesObject;
+}
+
+function invalidFields(plural: string, value: unknown, group = ""): string[] {
   const resource = registry.getByPlural(plural, group, "v1");
   assert.ok(resource, `resource ${group}/${plural} is registered`);
   try {
@@ -54,7 +58,7 @@ test("Pod validation handles mixed image mounts and empty ephemeral metadata val
       ],
     },
   });
-  assert.ok(fields.includes("spec.containers[0]"));
+  assert.ok(fields.includes("spec.containers[0].name"));
 });
 
 test("Indexed Job validation covers oversized integer and success-policy rule shapes", () => {
@@ -116,17 +120,17 @@ test("ResourceQuota validation covers malformed limits, scope conflicts, and sto
   assert.ok(fields.includes("spec.hard[bad resource]"));
   assert.ok(fields.includes("spec.hard[example.com/gpu]"));
   assert.ok(fields.includes("spec.scopes"));
-  assert.ok(fields.includes("spec.scopeSelector.matchExpressions[0]"));
+  assert.ok(fields.includes("spec.scopeSelector.matchExpressions[0].scopeName"));
 
   const terminatingConflict = invalidFields("resourcequotas", {
     metadata: { name: "terminating-conflict" },
     spec: { hard: { pods: "1" }, scopes: ["Terminating", "NotTerminating"] },
   });
   assert.ok(terminatingConflict.includes("spec.scopes"));
-  assert.throws(() => validateResourceQuotaStatus({
+  assert.throws(() => validateResourceQuotaStatus(fixture({
     metadata: { name: "malformed-status" },
     status: { hard: "invalid", used: 3 },
-  }), ApiError);
+  })), ApiError);
 });
 
 test("persistent volume, Pod volume, and DRA validators cover nested malformed shapes", () => {
@@ -135,9 +139,9 @@ test("persistent volume, Pod volume, and DRA validators cover nested malformed s
 
   const serviceResource = registry.getByPlural("services");
   assert.ok(serviceResource?.validate);
-  assert.throws(() => serviceResource.validate?.({
+  assert.throws(() => serviceResource.validate?.(fixture({
     metadata: { name: "invalid-spec" }, spec: "invalid",
-  }), (error: unknown) => error instanceof ApiError &&
+  })), (error: unknown) => error instanceof ApiError &&
     error.details.causes?.some((cause) => cause.field === "spec") === true);
 
   const limitRangeFields = invalidFields("limitranges", {
@@ -151,7 +155,7 @@ test("persistent volume, Pod volume, and DRA validators cover nested malformed s
       { type: "Container" },
     ] },
   });
-  assert.ok(limitRangeFields.includes("spec.limits[0]"));
+  assert.ok(limitRangeFields.includes("spec.limits[0].type"));
   assert.ok(limitRangeFields.includes("spec.limits[1].type"));
   assert.ok(limitRangeFields.some((field) => field.includes("maxLimitRequestRatio")));
 
@@ -186,7 +190,7 @@ test("persistent volume, Pod volume, and DRA validators cover nested malformed s
     },
   });
   assert.ok(podFields.includes("spec.volumes[1].nfs.server"));
-  assert.ok(podFields.includes("spec.tolerations[0]"));
+  assert.ok(podFields.includes("spec.tolerations[0].operator"));
   assert.ok(podFields.includes("spec.tolerations[1].tolerationSeconds"));
 
   const claimFields = invalidFields("resourceclaims", {
@@ -282,16 +286,16 @@ test("OpenAPI v2 forwards newer resources and converts preserved array schemas",
 test("generated-name fallbacks and workload validators handle raw strategy values", () => {
   const pod = registry.getByPlural("pods");
   assert.ok(pod);
-  assert.throws(() => validateGenerateNameForCreate({
+  assert.throws(() => validateGenerateNameForCreate(fixture({
     metadata: { generateName: "invalid name-" },
-  }, { ...pod, generateNameValidation: undefined }), ApiError);
+  }), { ...pod, generateNameValidation: undefined }), ApiError);
 
   const trustBundle = registry.list("certificates.k8s.io").find((resource) => resource.kind === "ClusterTrustBundle");
   assert.ok(trustBundle);
-  assert.throws(() => validateGenerateNameForCreate({
+  assert.throws(() => validateGenerateNameForCreate(fixture({
     metadata: { generateName: "wrong-prefix-" },
     spec: { signerName: "example.com/signer" },
-  }, trustBundle), /signer prefix/);
+  }), trustBundle), /signer prefix/);
 
   const deployment = registry.getByPlural("deployments", "apps", "v1");
   const daemonSet = registry.getByPlural("daemonsets", "apps", "v1");
@@ -336,4 +340,33 @@ test("generated-name fallbacks and workload validators handle raw strategy value
     metadata: { name: "unsupported-stateful-strategy" },
     spec: { selector, template, updateStrategy: { type: "invalid" } },
   }, recreateStatefulSet, "ns", { validateSchema: false }), /must be RollingUpdate, OnDelete, or Recreate/);
+});
+
+test("Pod probe validation rejects unsupported HTTP protocol combinations", () => {
+  const podTemplates = registry.getByPlural("podtemplates");
+  assert.ok(podTemplates);
+  for (const [protocol, scheme] of [["HTTP3", "HTTP"], ["HTTP2", "HTTPS"]]) {
+    assert.throws(() => normalizeObject({
+      apiVersion: "v1",
+      kind: "PodTemplate",
+      metadata: { name: "invalid-probe" },
+      template: { spec: { containers: [{ name: "app", image: "example/app", livenessProbe: {
+        httpGet: { port: 8080, protocol, scheme },
+      } }] } },
+    }, { ...podTemplates, h2cContainerProbe: true }, "ns", { validateSchema: false }), (error: unknown) => error instanceof ApiError &&
+      error.details.causes?.some((cause) => cause.field?.endsWith("livenessProbe.httpGet.protocol")) === true);
+  }
+});
+
+test("Node feature declarations require valid alphabetical feature names", () => {
+  const nodes = registry.getByPlural("nodes");
+  assert.ok(nodes);
+  assert.throws(() => normalizeObject({
+    apiVersion: "v1",
+    kind: "Node",
+    metadata: { name: "invalid-features" },
+    status: { declaredFeatures: ["ZuluFeature", "AlphaFeature", "AlphaFeature", 42] },
+  }, nodes, undefined, { validateSchema: false }), (error: unknown) => error instanceof ApiError &&
+    error.details.causes?.length === 3 &&
+    error.details.causes.some((cause) => cause.reason === "FieldValueDuplicate") === true);
 });

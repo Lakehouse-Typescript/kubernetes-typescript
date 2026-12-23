@@ -12,7 +12,7 @@ test("event expiry shares a timer and follows updates, removals and deadlines", 
     timers.push(timer);
     return timer;
   }) as unknown as typeof globalThis.setTimeout;
-  globalThis.clearTimeout = ((timer: (typeof timers)[number]) => { timer.cleared = true; }) as typeof globalThis.clearTimeout;
+  globalThis.clearTimeout = ((timer: (typeof timers)[number]) => { timer.cleared = true; }) as unknown as typeof globalThis.clearTimeout;
   Date.now = () => now;
   const resource = new ResourceRegistry().getByPlural("events", "", "v1")!;
   const store = new MemoryObjectStore(0, 1), bulk = new MemoryObjectStore(0, 1), long = new MemoryObjectStore(0, 3_000_000);
@@ -20,7 +20,7 @@ test("event expiry shares a timer and follows updates, removals and deadlines", 
     apiVersion: "v1", kind: "Event", metadata: { name, namespace: "ns" },
   });
   try {
-    const watch = await store.watch({ resource });
+    const watch = await store.watch({ resource, includeInitialState: false });
     const a = await create(store, "a");
     now = 1_100;
     await create(store, "b");

@@ -190,6 +190,8 @@ export class NodeStatsServer {
       server.once("error", reject);
       server.listen(this.port, this.host, () => {
         server.removeListener("error", reject);
+        // Accepting fails while the process has no free descriptors.
+        server.on("error", (error) => console.error("node stats server failed to accept a connection", error));
         resolve();
       });
     }).catch((error: unknown) => {
@@ -227,6 +229,8 @@ export class NodeStatsServer {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
+    // Node removes its own error listener before this event. A reset must not end the process.
+    socket.on("error", () => socket.destroy());
     this.activeUpgradeSockets.add(socket);
     socket.once("close", () => this.activeUpgradeSockets.delete(socket));
     if (!this.authorized(request, true)) {

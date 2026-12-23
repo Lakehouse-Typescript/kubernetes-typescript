@@ -35,6 +35,11 @@ type PreparedClaim = {
   unpreparing: boolean;
 };
 
+type RegistrationCall = grpc.ServerUnaryCall<{ plugin_registered?: boolean }, object>;
+type RegistrationReply = grpc.sendUnaryData<object>;
+
+const partialPod = (value: object) => value as KubernetesObject;
+
 type ManagerInternals = {
   preparedClaims: Map<string, PreparedClaim>;
   plugins: Map<string, Map<string, { call: (method: string, request: object, signal?: AbortSignal) => Promise<object> }>>;
@@ -61,8 +66,8 @@ async function registrationServer(
   const server = new grpc.Server();
   const statuses: boolean[] = [];
   server.addService(registration, {
-    getInfo: (_call, callback) => callback(null, info),
-    notifyRegistrationStatus: (call, callback) => {
+    getInfo: (_call: RegistrationCall, callback: RegistrationReply) => callback(null, info),
+    notifyRegistrationStatus: (call: RegistrationCall, callback: RegistrationReply) => {
       const registered = call.request.plugin_registered === true;
       statuses.push(registered);
       if (registered && failSuccessfulNotification) callback(new Error("registration was declined"));
@@ -118,25 +123,25 @@ test("DRA claim references handle unresolved, malformed, default namespace, and 
   const instance = manager("/tmp/dra-reference-edges");
   context.after(() => instance.close());
 
-  assert.deepEqual(instance.containerDevices({ metadata: { namespace: "team" } }, {}), []);
-  assert.deepEqual(instance.containerDevices({
+  assert.deepEqual(instance.containerDevices(partialPod({ metadata: { namespace: "team" } }), {}), []);
+  assert.deepEqual(instance.containerDevices(partialPod({
     metadata: { uid: "pod-1" },
     spec: { resourceClaims: [{}] },
-  }, {}), []);
-  assert.throws(() => instance.containerDevices({
+  }), {}), []);
+  assert.throws(() => instance.containerDevices(partialPod({
     metadata: { uid: "pod-1" },
     spec: { resourceClaims: [{ resourceClaimName: "claim" }] },
-  }, {}), /missing its name/);
-  assert.throws(() => instance.containerDevices({
+  }), {}), /missing its name/);
+  assert.throws(() => instance.containerDevices(partialPod({
     metadata: { uid: "pod-1" },
     spec: { resourceClaims: [{ name: "gpu" }] },
-  }, {}), /has not been resolved/);
+  }), {}), /has not been resolved/);
 
-  assert.deepEqual(instance.containerDevices({
+  assert.deepEqual(instance.containerDevices(partialPod({
     metadata: { uid: "pod-1" },
     spec: { resourceClaims: [{ name: "gpu" }] },
     status: { resourceClaimStatuses: [{ name: "gpu", resourceClaimName: 42 }] },
-  }, {}), []);
+  }), {}), []);
 });
 
 test("DRA dynamic resources and resource status filter claim and device shapes", (context) => {
@@ -160,18 +165,18 @@ test("DRA dynamic resources and resource status filter claim and device shapes",
   ]));
   internal.preparedClaims.set("team/foreign", preparedClaim("foreign", ["another-pod"]));
 
-  assert.deepEqual(instance.dynamicResources({ metadata: { uid: "pod-1" } }, {}), []);
-  assert.deepEqual(instance.dynamicResources({ metadata: { uid: "pod-1", namespace: "team" } }, {
+  assert.deepEqual(instance.dynamicResources(partialPod({ metadata: { uid: "pod-1" } }), {}), []);
+  assert.deepEqual(instance.dynamicResources(partialPod({ metadata: { uid: "pod-1", namespace: "team" } }), {
     resources: { claims: [{ name: 1 }, { name: "unknown" }] },
   }), []);
-  assert.deepEqual(instance.dynamicResources({
+  assert.deepEqual(instance.dynamicResources(partialPod({
     metadata: { uid: "pod-1", namespace: "team" },
     spec: { resourceClaims: [{ name: "gpu" }] },
-  }, { resources: { claims: [{ name: "gpu" }] } }), []);
-  assert.deepEqual(instance.dynamicResources({
+  }), { resources: { claims: [{ name: "gpu" }] } }), []);
+  assert.deepEqual(instance.dynamicResources(partialPod({
     metadata: { uid: "pod-1", namespace: "team" },
     spec: { resourceClaims: [{ name: "gpu", resourceClaimName: "foreign" }] },
-  }, { resources: { claims: [{ name: "gpu" }] } }), []);
+  }), { resources: { claims: [{ name: "gpu" }] } }), []);
 
   const pod = podWithClaims();
   const container = { name: "worker", resources: { claims: [{ name: "gpu", request: "fast/subrequest" }] } };
@@ -349,8 +354,8 @@ test("DRA replaces an earlier plugin registration for the same endpoint", async 
   const secondSocket = `unix://${join(registrationDirectory, "second-plugin.sock")}`;
   const secondStatuses: boolean[] = [];
   secondServer.addService(registration, {
-    getInfo: (_call, callback) => callback(null, info),
-    notifyRegistrationStatus: (call, callback) => {
+    getInfo: (_call: RegistrationCall, callback: RegistrationReply) => callback(null, info),
+    notifyRegistrationStatus: (call: RegistrationCall, callback: RegistrationReply) => {
       secondStatuses.push(call.request.plugin_registered === true);
       callback(null, {});
     },

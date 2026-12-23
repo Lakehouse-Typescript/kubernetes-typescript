@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { normalizeObject, ResourceRegistry } from "../src/api/resources.js";
-import type { KubernetesObject } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
 
-function fieldsFor(plural: string, object: KubernetesObject, apiGroup?: string, selectedRegistry = registry): string[] {
+function fieldsFor(plural: string, object: object, apiGroup?: string, selectedRegistry = registry): string[] {
   const resource = selectedRegistry.getByPlural(plural, apiGroup, "v1");
   assert.ok(resource, `resource ${plural} exists`);
   try {
@@ -124,7 +123,7 @@ test("Pod volume validation checks legacy sources and ephemeral claim templates"
     "spec.volumes[6].ephemeral.volumeClaimTemplate.metadata.name",
     "spec.volumes[6].ephemeral.volumeClaimTemplate.metadata.labels",
     "spec.volumes[6].ephemeral.volumeClaimTemplate.spec.accessModes",
-    "spec.volumes[6].ephemeral.volumeClaimTemplate.spec.resources.requests.storage",
+    "spec.volumes[6].ephemeral.volumeClaimTemplate.spec.resources[storage]",
     "spec.volumes[6].ephemeral.volumeClaimTemplate.spec.volumeMode",
   ]) assert.ok(fields.includes(field), `${field}; got ${fields.join(", ")}`);
 });
@@ -154,12 +153,12 @@ test("Pod validation reports malformed scheduling, restart, and image-volume sha
     },
   });
   for (const field of [
-    "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0]",
+    "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey",
     "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[1].labelSelector",
     "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[1].namespaceSelector",
     "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[1].namespaces",
     "spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[1].matchLabelKeys",
-    "spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0]",
+    "spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight",
     "spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[1].weight",
     "spec.topologySpreadConstraints",
   ]) assert.ok(schedulingFields.includes(field), `${field}; got ${schedulingFields.join(", ")}`);
@@ -185,10 +184,10 @@ test("Pod validation reports malformed scheduling, restart, and image-volume sha
     },
   });
   for (const field of [
-    "spec.containers[0]",
+    "spec.containers[0].name",
     "spec.containers[1].name",
     "spec.containers[2].image",
-    "spec.ephemeralContainers[0]",
+    "spec.ephemeralContainers[0].name",
     "spec.ephemeralContainers[1].targetContainerName",
     "spec.ephemeralContainers[1].volumeMounts[0].subPath",
   ]) assert.ok(containerFields.includes(field), `${field}; got ${containerFields.join(", ")}`);
@@ -226,7 +225,7 @@ test("Pod validation enforces unique container names and request limits", () => 
     "spec.containers[1].name",
     "spec.initContainers[0].name",
     "spec.ephemeralContainers[0].name",
-    "spec.containers[0].resources.requests.cpu",
+    "spec.containers[0].resources.requests",
   ]) assert.ok(fields.includes(field), `${field}; got ${fields.join(", ")}`);
 
   const podResource = registry.getByPlural("pods");
@@ -244,10 +243,10 @@ test("Pod validation enforces unique container names and request limits", () => 
       { name: "bad-limit-without-request", image: "example/metrics", resources: { limits: { memory: "invalid" } } },
     ] },
   });
-  assert.ok(malformedQuantityFields.includes("spec.containers[0].resources.requests.cpu"));
-  assert.ok(malformedQuantityFields.includes("spec.containers[1].resources.limits.cpu"));
-  assert.ok(malformedQuantityFields.includes("spec.containers[2].resources.requests.memory"));
-  assert.ok(malformedQuantityFields.includes("spec.containers[3].resources.limits.memory"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[0].resources.requests[cpu]"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[1].resources.limits[cpu]"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[2].resources.requests[memory]"));
+  assert.ok(malformedQuantityFields.includes("spec.containers[3].resources.limits[memory]"));
 });
 
 test("StatefulSet validation covers malformed strategy, ordinals and selector shapes", () => {

@@ -65,7 +65,7 @@ test("CRD validation reports invalid names, versions and schema fields together"
   value.spec!.preserveUnknownFields = true;
   value.spec!.names = { plural: "widgets", kind: "Widget", shortNames: ["BAD", 1], categories: [1] };
   value.spec!.versions = [
-    { name: "v1", served: false, storage: true, deprecationWarning: "unused", schema: { openAPIV3Schema: {
+    { name: "v1", served: true, storage: true, deprecationWarning: "unused", schema: { openAPIV3Schema: {
       type: "object", $ref: "#/definitions/Test", properties: { bad: { type: "unknown" }, list: { type: "array", items: 1 } },
       additionalProperties: 3, oneOf: [1], required: [1],
     } }, subresources: { scale: { specReplicasPath: ".spec.items[0]", statusReplicasPath: ".spec.replicas" } },
@@ -126,7 +126,7 @@ test("CRD validation covers optional schema, scale, version and conversion branc
     ["spec.versions[0].subresources", (value) => { version(value).subresources = "invalid"; }],
     ["spec.versions[0].subresources.scale", (value) => { version(value).subresources = { scale: "invalid" }; }],
     ["spec.versions", (value) => { version(value).storage = false; }],
-    ["spec.versions", (value) => { version(value).served = false; }],
+    ["spec.versions[0].name", (value) => { version(value).name = "1beta"; }],
     ["spec.conversion.webhook.clientConfig", (value) => {
       value.spec!.conversion = { strategy: "Webhook", webhook: { conversionReviewVersions: ["v1"], clientConfig: {
         url: "https://example.test/convert", service: { name: "converter", namespace: "system" },

@@ -139,7 +139,25 @@ export class VolumePodIndex {
     this.nodeVersions.clear();
   }
 
-  update(previous: KubernetesObject | undefined, next: KubernetesObject, position?: number): void {
+  /** Takes a new version of a Pod whose node and volumes are the same. */
+  replace(previous: KubernetesObject, next: KubernetesObject): void {
+    const node = string(record(previous.spec)?.nodeName);
+    if (node === undefined) return;
+    const swap = (group: KubernetesObject[] | undefined): void => {
+      const index = group?.indexOf(previous) ?? -1;
+      if (group !== undefined && index >= 0) group[index] = next;
+    };
+    if (this.byNode !== undefined) {
+      swap(this.byNode.get(node));
+      const position = this.positions.get(previous);
+      if (position !== undefined) this.positions.set(next, position);
+    }
+    const claims = this.byClaim?.get(string(previous.metadata.namespace) ?? "default");
+    if (claims === undefined) return;
+    for (const volume of volumes(previous)) swap(claims.get(directClaimName(volume) ?? ""));
+  }
+
+  update(previous: KubernetesObject | undefined, next: KubernetesObject | undefined, position?: number): void {
     if (previous !== undefined && position !== undefined && this.pods[position] !== previous) {
       this.clearNodeIndex();
       this.byClaim = undefined;
@@ -147,9 +165,9 @@ export class VolumePodIndex {
     }
     if (this.byClaim !== undefined) {
       if (previous !== undefined) this.changeClaims(previous, false);
-      this.changeClaims(next, true);
+      if (next !== undefined) this.changeClaims(next, true);
     }
-    const oldNode = record(previous?.spec)?.nodeName, newNode = record(next.spec)?.nodeName;
+    const oldNode = record(previous?.spec)?.nodeName, newNode = record(next?.spec)?.nodeName;
     if (this.attachedByState !== undefined) {
       if (typeof oldNode === "string") this.nodeVersions.set(oldNode, (this.nodeVersions.get(oldNode) ?? 0) + 1);
       if (typeof newNode === "string" && newNode !== oldNode) this.nodeVersions.set(newNode, (this.nodeVersions.get(newNode) ?? 0) + 1);
@@ -165,7 +183,7 @@ export class VolumePodIndex {
       if (group.length === 0) this.byNode.delete(oldNode);
       this.positions.delete(previous);
     }
-    if (typeof newNode !== "string") return;
+    if (next === undefined || typeof newNode !== "string") return;
     this.positions.set(next, slot);
     const group = this.byNode.get(newNode);
     if (group === undefined) { this.byNode.set(newNode, [next]); return; }
@@ -238,7 +256,7 @@ export function volumePreFilterAllows(
     const claim = claimFor(pod, volume, state);
     if (claim === undefined) return false;
     const name = string(record(claim.spec)?.volumeName);
-    if (plugins.binding && (claim.metadata.deletionTimestamp !== undefined ||
+    if (plugins.binding && (claim.metadata.deletionTimestamp !== undefined || record(claim.status)?.phase === "Lost" ||
       !volumeClaimFullyBound(claim) && (name !== undefined || !delayedBinding(claim, state)))) return false;
     if (plugins.zone && direct) {
       if (name === undefined && !delayedBinding(claim, state)) return false;

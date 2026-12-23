@@ -133,8 +133,37 @@ export class CloudController {
   async run(signal: AbortSignal): Promise<void> {
     const nodes = this.registry.getByPlural("nodes"), services = this.registry.getByPlural("services");
     if (nodes === undefined || services === undefined) throw new Error("cloud controller requires Nodes and Services");
-    let dirty = true, force = true, running: Promise<void> | undefined;
-    const request = (resync = false): void => {
+    // Nodes, routes and load balancers have a loop each, so a slow cloud call in one does not hold up the others.
+    const loops = [this.reconcileNodes, this.reconcileRoutes, this.reconcileServices].map((reconcile) =>
+      this.startLoop(signal, (force) => reconcile.call(this, signal, force)));
+    const request = (resource: typeof nodes, resync = false): void => {
+      for (const loop of resource === nodes ? loops : loops.slice(2)) loop.request(resync);
+    };
+    request(nodes);
+    const watch = (resource: typeof nodes): Promise<void> => runWatchLoop(this.store, {
+      resource, includeInitialState: true,
+    }, signal, {
+      onInitial: () => request(resource), onChange: (change) => {
+        const projection = (object: KubernetesObject | undefined): unknown => object === undefined ? undefined :
+          [fingerprint(object), object.status?.addresses, ready(object), object.status?.loadBalancer];
+        if (change.type !== "MODIFIED" || !isDeepStrictEqual(projection(change.previous), projection(change.object))) request(resource);
+      }, onReconnect: () => request(resource), onError: this.onError,
+    });
+    try {
+      await Promise.all([watch(nodes), watch(services), (async () => {
+        while (!signal.aborted) {
+          await waitForAbort(signal, this.interval);
+          if (!signal.aborted) request(nodes, true);
+        }
+      })()]);
+    } finally { await Promise.all(loops.map((loop) => loop.settled())); }
+  }
+
+  private startLoop(signal: AbortSignal, reconcile: (force: boolean) => Promise<void>): {
+    request: (resync: boolean) => void; settled: () => Promise<void> | undefined;
+  } {
+    let dirty = false, force = true, running: Promise<void> | undefined;
+    const request = (resync: boolean): void => {
       dirty = true;
       force ||= resync;
       if (running !== undefined) return;
@@ -143,37 +172,26 @@ export class CloudController {
           dirty = false;
           const currentForce = force;
           force = false;
-          try { await this.reconcile(signal, currentForce); } catch (error) { if (!signal.aborted) this.onError(error); }
+          try { await reconcile(currentForce); } catch (error) { if (!signal.aborted) this.onError(error); }
         }
       })().finally(() => {
         running = undefined;
-        if (dirty && !signal.aborted) request();
+        if (dirty && !signal.aborted) request(false);
       });
     };
-    request();
-    const watch = (resource: typeof nodes): Promise<void> => runWatchLoop(this.store, {
-      resource, includeInitialState: true,
-    }, signal, {
-      onInitial: () => request(), onChange: (change) => {
-        const projection = (object: KubernetesObject | undefined): unknown => object === undefined ? undefined :
-          [fingerprint(object), object.status?.addresses, ready(object), object.status?.loadBalancer];
-        if (change.type !== "MODIFIED" || !isDeepStrictEqual(projection(change.previous), projection(change.object))) request();
-      }, onReconnect: () => request(), onError: this.onError,
-    });
-    try {
-      await Promise.all([watch(nodes), watch(services), (async () => {
-        while (!signal.aborted) {
-          await waitForAbort(signal, this.interval);
-          if (!signal.aborted) request(true);
-        }
-      })()]);
-    } finally { await running; }
+    return { request, settled: () => running };
   }
 
   async reconcile(signal: AbortSignal, force = true): Promise<void> {
-    const nodeResource = this.registry.getByPlural("nodes"), serviceResource = this.registry.getByPlural("services");
-    if (nodeResource === undefined || serviceResource === undefined || signal.aborted) return;
-    const [nodeList, serviceList] = await Promise.all([this.store.list(nodeResource), this.store.list(serviceResource)]);
+    await this.reconcileNodes(signal, force);
+    await this.reconcileRoutes(signal, force);
+    await this.reconcileServices(signal, force);
+  }
+
+  private async reconcileNodes(signal: AbortSignal, force: boolean): Promise<void> {
+    const nodeResource = this.registry.getByPlural("nodes");
+    if (nodeResource === undefined || signal.aborted) return;
+    const nodeList = await this.store.list(nodeResource);
     const liveKeys = new Set<string>();
     for (const node of nodeList.items) {
       if (signal.aborted) return;
@@ -221,18 +239,29 @@ export class CloudController {
         }
       } catch (error) { if (!signal.aborted) this.onError(error); }
     }
+    for (const key of this.signatures.keys()) if (!liveKeys.has(key)) this.signatures.delete(key);
+  }
+
+  private async reconcileRoutes(signal: AbortSignal, force: boolean): Promise<void> {
+    const nodeResource = this.registry.getByPlural("nodes");
+    if (nodeResource === undefined || signal.aborted || this.provider.routes === undefined ||
+      (this.options.clusterCidrs?.length ?? 0) === 0) return;
     const nodes = (await this.store.list(nodeResource)).items;
-    if (this.provider.routes !== undefined && (this.options.clusterCidrs?.length ?? 0) > 0) {
-      const signature = JSON.stringify(nodes.map((node) => JSON.stringify([
-        node.metadata.name, podCidrs(node), node.status?.addresses, node.metadata.deletionTimestamp,
-      ])).sort());
-      if (force || signature !== this.routeSignature) {
-        try {
-          await this.reconcileRoutes(nodes, signal);
-          this.routeSignature = signature;
-        } catch (error) { if (!signal.aborted) this.onError(error); }
-      }
-    }
+    const signature = JSON.stringify(nodes.map((node) => JSON.stringify([
+      node.metadata.name, podCidrs(node), node.status?.addresses, node.metadata.deletionTimestamp,
+    ])).sort());
+    if (!force && signature === this.routeSignature) return;
+    try {
+      await this.syncRoutes(nodes, signal);
+      this.routeSignature = signature;
+    } catch (error) { if (!signal.aborted) this.onError(error); }
+  }
+
+  private async reconcileServices(signal: AbortSignal, force: boolean): Promise<void> {
+    const nodeResource = this.registry.getByPlural("nodes"), serviceResource = this.registry.getByPlural("services");
+    if (nodeResource === undefined || serviceResource === undefined || signal.aborted) return;
+    const [{ items: nodes }, serviceList] = await Promise.all([this.store.list(nodeResource), this.store.list(serviceResource)]);
+    const liveKeys = new Set<string>();
     const targets = nodes.filter(eligibleNode);
     const nodeSignature = JSON.stringify(nodes.map((node) => JSON.stringify([
       node.metadata.uid, node.metadata.name, eligibleNode(node), node.spec?.providerID,
@@ -266,7 +295,6 @@ export class CloudController {
         }
       } catch (error) { if (!signal.aborted) this.onError(error); }
     }
-    for (const key of this.signatures.keys()) if (!liveKeys.has(key)) this.signatures.delete(key);
     for (const key of this.serviceSignatures.keys()) if (!liveKeys.has(key)) this.serviceSignatures.delete(key);
   }
 
@@ -312,7 +340,7 @@ export class CloudController {
     return service;
   }
 
-  private async reconcileRoutes(nodes: KubernetesObject[], signal: AbortSignal): Promise<void> {
+  private async syncRoutes(nodes: KubernetesObject[], signal: AbortSignal): Promise<void> {
     const routes = this.provider.routes, resource = this.registry.getByPlural("nodes");
     if (routes === undefined || resource === undefined) return;
     const ranges = this.options.clusterCidrs ?? [];

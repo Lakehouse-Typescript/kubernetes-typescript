@@ -287,7 +287,7 @@ test("RBAC denial messages preserve non-resource paths", async () => {
   try {
     await assert.rejects(authorizer.authorize({ username: "visitor", groups: [] }, {
       verb: "get", nonResourceURL: "/admin/private",
-    }), /cannot get path \/admin\/private/);
+    }), /forbidden: User "visitor" cannot get path "\/admin\/private"/);
   } finally {
     authorizer.close();
   }

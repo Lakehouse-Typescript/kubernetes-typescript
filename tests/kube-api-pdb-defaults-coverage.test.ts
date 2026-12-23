@@ -47,3 +47,41 @@ test("Pod eviction applies safe defaults and rejects excessive pending entries",
     await store.close();
   }
 });
+
+test("PDB consumption creates a sufficient-disruptions condition when capacity remains", async () => {
+  const registry = new ResourceRegistry();
+  const budgets = registry.getByPlural("poddisruptionbudgets", "policy", "v1")!;
+  const store = new MemoryObjectStore();
+  await store.create(budgets, {
+    apiVersion: "policy/v1",
+    kind: "PodDisruptionBudget",
+    metadata: { name: "web", namespace: "default", generation: 3 },
+    spec: { selector: { matchLabels: { app: "web" } } },
+    status: { observedGeneration: 3, currentHealthy: 3, desiredHealthy: 1, disruptionsAllowed: 2, disruptedPods: {} },
+  });
+  const server = new KubeApiServer({ registry, store });
+  const internal = server as unknown as {
+    consumeDisruptionBudget(resource: typeof budgets, namespace: string, budgetName: string, podName: string,
+      dryRun: boolean): Promise<void>;
+  };
+
+  try {
+    await internal.consumeDisruptionBudget(budgets, "default", "web", "web-1", false);
+
+    const status = (await store.get(budgets, "default", "web"))?.status as {
+      disruptionsAllowed?: number;
+      conditions?: Array<Record<string, unknown>>;
+    } | undefined;
+    assert.equal(status?.disruptionsAllowed, 1);
+    const conditions = status?.conditions ?? [];
+    assert.equal(conditions.length, 1);
+    assert.equal(conditions[0]?.type, "DisruptionAllowed");
+    assert.equal(conditions[0]?.status, "True");
+    assert.equal(conditions[0]?.observedGeneration, 3);
+    assert.equal(conditions[0]?.reason, "SufficientPods");
+    assert.equal(conditions[0]?.message, "there are enough healthy pods to allow a disruption");
+    assert.equal(typeof conditions[0]?.lastTransitionTime, "string");
+  } finally {
+    await store.close();
+  }
+});

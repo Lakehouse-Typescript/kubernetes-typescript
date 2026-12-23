@@ -40,10 +40,10 @@ test("Pod affinity validates term structure, namespaces and label key conflicts"
       null, { weight: 0, podAffinityTerm: { topologyKey: "zone", namespaces: "bad", matchLabelKeys: "bad" } },
     ] },
   } }));
-  includes(fields, [required + "[0]", required + "[1].topologyKey", required + "[1].labelSelector",
+  includes(fields, [required + "[0].topologyKey", required + "[1].topologyKey", required + "[1].labelSelector",
     required + "[1].namespaceSelector", required + "[1].namespaces[0]", required + "[3].matchLabelKeys",
     required + "[2].matchLabelKeys[0]", required + "[2].matchLabelKeys[1]", required + "[2].matchLabelKeys[2]",
-    preferred + "[0]", preferred + "[1].weight", preferred + "[1].podAffinityTerm.namespaces",
+    preferred + "[0].weight", preferred + "[1].weight", preferred + "[1].podAffinityTerm.namespaces",
     preferred + "[1].podAffinityTerm.matchLabelKeys"]);
   includes(invalidFields(() => pod({ affinity: { podAffinity: { requiredDuringSchedulingIgnoredDuringExecution: "bad" },
     podAntiAffinity: [] } })), [required, "spec.affinity.podAntiAffinity"]);
@@ -69,7 +69,7 @@ test("topology spread reports independent constraints and duplicate keys", () =>
       matchLabelKeys: ["app", "tenant", "tenant", "bad key", "zone"] },
     { maxSkew: 1, topologyKey: "zone", whenUnsatisfiable: "ScheduleAnyway" },
   ] }));
-  includes(fields, [prefix + "[0]", ...["maxSkew", "topologyKey", "whenUnsatisfiable", "minDomains", "nodeAffinityPolicy",
+  includes(fields, [prefix + "[0].maxSkew", ...["maxSkew", "topologyKey", "whenUnsatisfiable", "minDomains", "nodeAffinityPolicy",
     "nodeTaintsPolicy", "labelSelector", "matchLabelKeys"].map((field) => prefix + "[1]." + field),
     prefix + "[2].minDomains", prefix + "[2].matchLabelKeys[0]", prefix + "[2].matchLabelKeys[2]",
     prefix + "[2].matchLabelKeys[3]", prefix + "[2].matchLabelKeys[4]", prefix + "[3]"]);
@@ -87,7 +87,7 @@ test("ephemeral containers enforce names, targets and forbidden settings", () =>
     { name: "Bad", image: "example/debug", restartPolicy: "Always", readinessProbe: { exec: { command: ["true"] } } },
     { image: "example/debug" },
   ] }));
-  includes(fields, ["spec.ephemeralContainers[0]", "spec.ephemeralContainers[1].name",
+  includes(fields, ["spec.ephemeralContainers[0].name", "spec.ephemeralContainers[1].name",
     "spec.ephemeralContainers[1].image", "spec.ephemeralContainers[1].targetContainerName",
     "spec.ephemeralContainers[1].ports", "spec.ephemeralContainers[1].resources",
     "spec.ephemeralContainers[1].volumeMounts[0].subPath", "spec.ephemeralContainers[2].name",
@@ -103,7 +103,7 @@ test("container restart rules and tolerations validate their supported operators
     restartPolicyRules: [null, { action: "Other", exitCodes: { operator: "Other", values: "bad" } }] }],
     tolerations: [{ key: "", operator: "Equal", value: "bad value", effect: "NoSchedule", tolerationSeconds: 2 },
       { key: "score", operator: "Lt", value: "01" }] }));
-  includes(fields, ["spec.containers[0].restartPolicy", "spec.containers[0].restartPolicyRules[0]",
+  includes(fields, ["spec.containers[0].restartPolicy", "spec.containers[0].restartPolicyRules[0].action",
     "spec.containers[0].restartPolicyRules[1].action", "spec.containers[0].restartPolicyRules[1].exitCodes.operator",
     "spec.containers[0].restartPolicyRules[1].exitCodes.values", "spec.tolerations[0].operator",
     "spec.tolerations[0].effect", "spec.tolerations[0].value", "spec.tolerations[1].value"]);
@@ -140,5 +140,5 @@ test("ephemeral container validation handles malformed lists and empty optional 
     ephemeralContainers: [{ name: "debug", image: "example/debug" }] })), ["spec.containers"]);
   assert.doesNotThrow(() => pod({ volumes: [{ name: "scratch", emptyDir: {} }], ephemeralContainers: [{ name: "debug", image: "example/debug",
     resources: {}, lifecycle: {}, livenessProbe: null, readinessProbe: false, startupProbe: "",
-    resizePolicy: null, volumeMounts: [null, { name: "scratch", mountPath: "/scratch", subPath: "", subPathExpr: "" }] }] }));
+    resizePolicy: null, volumeMounts: [{ name: "scratch", mountPath: "/scratch", subPath: "", subPathExpr: "" }] }] }));
 });

@@ -61,6 +61,7 @@ import { PodUserNamespaces } from "./pod-user-namespaces.js";
 import { podReadiness } from "./pod-readiness.js";
 import { needsImageUser, runAsNonRootError } from "./run-as-non-root.js";
 import { PodEventRecorder } from "./pod-event-recorder.js";
+import { containerAnnotations } from "./container-annotations.js";
 import { podActiveDeadline } from "./pod-active-deadline.js";
 import { decreasingMemoryLimits, memoryResizeError } from "./pod-memory-resize.js";
 import { containerMemoryQoS, podMemoryQoS, type MemoryQoSContext } from "./memory-qos.js";
@@ -86,6 +87,9 @@ type ImageResolution = { reference: string; runtimeHandler?: string } | { reason
 interface RetryState {
   retryAt: number;
   delayMs: number;
+  /** Only for containers: when the last restart was decided, and what the container looked like then. */
+  restartedAt?: number;
+  configuration?: string;
 }
 
 interface PendingPodReconciliation {
@@ -93,12 +97,26 @@ interface PendingPodReconciliation {
   signal?: AbortSignal;
 }
 
+interface ProbeTarget {
+  pod: KubernetesObject;
+  container: JsonRecord;
+  runtimeId: string;
+  podIp: string;
+  type: ProbeType;
+  probe: JsonRecord;
+}
+
 interface ProbeState {
+  target: ProbeTarget;
   containerId: string;
   nextProbeAt: number;
   consecutiveSuccesses: number;
   consecutiveFailures: number;
   passed: boolean;
+  /** The container has to stop. Nothing probes it again until a new one runs. */
+  failed: boolean;
+  running: boolean;
+  stop: AbortController;
 }
 
 interface ContainerStorageSample {
@@ -211,6 +229,10 @@ export interface PodStreamingRequest {
 }
 
 export { PodStreamError } from '../error-definitions.js';
+
+// The kubelet's defaults: the first restart comes at once, the next ones wait 10, 20, 40, 80, 160 and then 300 seconds.
+const initialRestartDelayMs = 10_000;
+const maxRestartDelayMs = 300_000;
 
 const podUidLabel = "io.kubernetes.pod.uid";
 const podNameLabel = "io.kubernetes.pod.name";
@@ -621,7 +643,7 @@ function containerEphemeralStorageLimit(container: JsonRecord): bigint | undefin
 }
 
 function podEphemeralStorageLimit(pod: KubernetesObject): bigint | undefined {
-  const spec = record(pod.spec) ?? {};
+  const spec = record(pod.spec)!;
   let total = 0n;
   let restartableInitTotal = 0n;
   let peakInitTotal = 0n;
@@ -651,7 +673,7 @@ function podEphemeralStorageLimit(pod: KubernetesObject): bigint | undefined {
 }
 
 function podResourceRequest(pod: KubernetesObject, resourceName: string): bigint {
-  const spec = record(pod.spec) ?? {};
+  const spec = record(pod.spec)!;
   if (resourceName === "memory") {
     const podResources = record(spec.resources) ?? {};
     const podRequests = record(podResources.requests) ?? {};
@@ -697,6 +719,17 @@ function humanBytes(value: bigint): string {
   return `${value} bytes`;
 }
 
+// Reconciliations that are already stopping their Pod, and must be left to finish.
+/** The grace period in seconds of each reconciliation that stops its Pod. */
+const stoppingReconciliations = new WeakMap<AbortController, number>();
+
+function mustStop(pod: KubernetesObject): boolean {
+  const phase = record(pod.status)?.phase;
+  const deadline = podActiveDeadline(pod);
+  return pod.metadata.deletionTimestamp !== undefined || phase === "Succeeded" || phase === "Failed" ||
+    (deadline !== undefined && deadline <= Date.now());
+}
+
 export class PodRuntimeReconciler {
   private readonly nodeIps: string[];
   private hostIps: string[];
@@ -730,6 +763,8 @@ export class PodRuntimeReconciler {
   private readonly csiVolumeReportsByPod = new Map<string, CachedCsiVolumeReports>();
   private containerLogPaths?: ContainerLogPaths;
   private containerStatsError = "";
+  private containerRelistError = "";
+  private relistingContainers = false;
   private containerStatsAvailable = false;
   private sandboxStatsError = "";
   private readonly probeRunner: ProbeRunner;
@@ -1224,7 +1259,10 @@ export class PodRuntimeReconciler {
     const key = keyForPod(namespace, name, uid);
     this.pendingPods.set(key, { pod, ...(signal === undefined ? {} : { signal }) });
     const active = this.reconciliations.get(key);
-    if (active !== undefined) return active;
+    if (active !== undefined) {
+      if (mustStop(pod)) this.interruptReconciliation(key, numberValue(pod.metadata.deletionGracePeriodSeconds));
+      return active;
+    }
     let podDisappeared = false;
     const task = this.processPendingPods(key).catch((error: unknown) => {
       if (!(error instanceof PodStatusNotFoundError)) throw error;
@@ -1250,15 +1288,74 @@ export class PodRuntimeReconciler {
     return task;
   }
 
+  /**
+   * Cancels an image pull, hook or probe of a Pod that has to stop. Returns false when the Pod is stopping already,
+   * which only a shorter grace period interrupts.
+   */
+  private interruptReconciliation(key: string, gracePeriodSeconds = Number.POSITIVE_INFINITY): boolean {
+    const controller = this.reconciliationControllers.get(key);
+    if (controller === undefined) return true;
+    const stopping = stoppingReconciliations.get(controller);
+    if (stopping !== undefined && gracePeriodSeconds >= stopping) return false;
+    controller.abort();
+    return true;
+  }
+
+  private isReconciling(pod: KubernetesObject): boolean {
+    const { namespace, name, uid } = pod.metadata;
+    return namespace !== undefined && name !== undefined && uid !== undefined &&
+      this.reconciliations.has(keyForPod(namespace, name, uid));
+  }
+
   async probeDue(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
     const now = Date.now();
+    for (const state of this.probeStates.values()) this.startProbe(state, signal);
     const imagePullPods = this.imagePullCoordinator.duePods();
-    const due: KubernetesObject[] = [];
     for (const pod of this.activePods.values()) {
-      if (imagePullPods.has(stringValue(pod.metadata.uid) ?? "") || this.hasDueProbe(pod, now) || this.hasDueRestart(pod, now)) due.push(pod);
+      if (this.isReconciling(pod)) continue;
+      if (!imagePullPods.has(stringValue(pod.metadata.uid) ?? "") && !this.hasPendingProbe(pod) && !this.hasDueRestart(pod, now)) continue;
+      // Waiting here would let one slow Pod hold up the probes of every other Pod.
+      void this.reconcile(pod, signal).catch((error: unknown) => {
+        if (!signal?.aborted) console.error("Pod probe reconciliation failed", error);
+      });
     }
-    if (due.length > 0) await Promise.all(due.map((pod) => this.reconcile(pod, signal)));
+    void this.reconcileStoppedContainers(signal);
+  }
+
+  /**
+   * Like the kubelet's relist, notices within a second or so that a container stopped by itself. Its restart would
+   * otherwise wait for the next resync.
+   */
+  private async reconcileStoppedContainers(signal?: AbortSignal): Promise<void> {
+    if (this.relistingContainers) return;
+    const expected = new Map<string, KubernetesObject>();
+    for (const pod of this.activePods.values()) {
+      if (this.isReconciling(pod) || mustStop(pod)) continue;
+      const status = record(pod.status) ?? {};
+      for (const key of ["initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"]) {
+        for (const container of records(status[key])) {
+          const id = stringValue(container.containerID);
+          if (id && record(record(container.state)?.running) !== undefined) expected.set(id.slice(id.indexOf("://") + 3), pod);
+        }
+      }
+    }
+    if (expected.size === 0) return;
+    this.relistingContainers = true;
+    try {
+      const listed = await this.cri.listContainers({ filter: { state: { state: "CONTAINER_RUNNING" } } },
+        signal === undefined ? undefined : { signal });
+      for (const container of listed.containers ?? []) if (container.state === "CONTAINER_RUNNING") expected.delete(container.id);
+      this.containerRelistError = "";
+      for (const pod of new Set(expected.values())) if (!this.isReconciling(pod)) this.requestReconciliation(pod, signal);
+    } catch (error) {
+      if (signal?.aborted) return;
+      const message = String(error);
+      if (message !== this.containerRelistError) console.error("Stopped containers could not be looked up", error);
+      this.containerRelistError = message;
+    } finally {
+      this.relistingContainers = false;
+    }
   }
 
   enforceActiveDeadlines(signal?: AbortSignal): void {
@@ -1271,8 +1368,12 @@ export class PodRuntimeReconciler {
       const name = stringValue(pod.metadata.name);
       const phase = stringValue(record(pod.status)?.phase);
       if (deadline === undefined || deadline > now || uid === undefined || namespace === undefined || name === undefined ||
-          phase === "Succeeded" || phase === "Failed" || pod.metadata.deletionTimestamp !== undefined ||
-          this.reconciliations.has(keyForPod(namespace, name, uid))) continue;
+          phase === "Succeeded" || phase === "Failed" || pod.metadata.deletionTimestamp !== undefined) continue;
+      const key = keyForPod(namespace, name, uid);
+      if (this.reconciliations.has(key)) {
+        this.interruptReconciliation(key);
+        continue;
+      }
       void this.reconcile(pod, signal).catch((error: unknown) => {
         if (!signal?.aborted) console.error("Pod active deadline reconciliation failed", error);
       });
@@ -1550,9 +1651,14 @@ export class PodRuntimeReconciler {
     if (existing !== undefined) return existing;
     const task = (async () => {
       for (const [key] of this.pendingPods) if (key.endsWith(`/${uid}`)) this.pendingPods.delete(key);
-      const pending = [...this.reconciliations].filter(([key]) => key.endsWith(`/${uid}`)).map(([, reconciliation]) => reconciliation);
-      await Promise.allSettled(pending);
-      await this.terminatePod(uid, gracePeriod, undefined, signal);
+      const pending = [...this.reconciliations].filter(([key]) => key.endsWith(`/${uid}`));
+      const grace = numberValue(gracePeriod);
+      for (const [key] of pending) this.interruptReconciliation(key, grace);
+      await Promise.allSettled(pending.map(([, reconciliation]) => reconciliation));
+      // A forced deletion leaves less time than the deletion that the last known Pod describes.
+      const known = numberValue(this.activePods.get(uid)?.metadata.deletionGracePeriodSeconds);
+      await this.terminatePod(uid, gracePeriod, undefined, signal,
+        grace !== undefined && known !== undefined && grace < known ? grace : undefined);
     })();
     this.retirements.set(uid, task);
     try { await task; }
@@ -1976,15 +2082,15 @@ export class PodRuntimeReconciler {
         const leftPriority = priority(leftPod);
         const rightPriority = priority(rightPod);
         if (leftPriority !== rightPriority) return leftPriority - rightPriority;
-        const leftUid = stringValue(leftPod.metadata.uid) ?? "";
-        const rightUid = stringValue(rightPod.metadata.uid) ?? "";
+        const leftUid = leftPod.metadata.uid!;
+        const rightUid = rightPod.metadata.uid!;
         const leftCount = processCountsByPodUid.get(leftUid);
         const rightCount = processCountsByPodUid.get(rightUid);
         if (leftCount === undefined || rightCount === undefined) return leftCount === rightCount ? 0 : leftCount === undefined ? -1 : 1;
         return rightCount - leftCount;
       }
-      const leftUid = stringValue(leftPod.metadata.uid) ?? "";
-      const rightUid = stringValue(rightPod.metadata.uid) ?? "";
+      const leftUid = leftPod.metadata.uid!;
+      const rightUid = rightPod.metadata.uid!;
       const leftUsage = usageByPodUid.get(leftUid);
       const rightUsage = usageByPodUid.get(rightUid);
       const resourceName = resource === "memory" ? "memory" : "ephemeral-storage";
@@ -2009,7 +2115,8 @@ export class PodRuntimeReconciler {
     await this.evictPod(selected, `The node was low on resource: ${reason}.`, signal);
   }
 
-  private hasDueProbe(pod: KubernetesObject, now: number): boolean {
+  /** Whether a running container still lacks its probes, or a probe result waits to be acted upon. */
+  private hasPendingProbe(pod: KubernetesObject): boolean {
     const spec = record(pod.spec) ?? {};
     const uid = stringValue(pod.metadata.uid);
     if (uid === undefined) return false;
@@ -2018,7 +2125,7 @@ export class PodRuntimeReconciler {
     const initCount = init?.length ?? 0;
     let statuses: JsonRecord[] | undefined;
     for (let index = 0; index < initCount + (containers?.length ?? 0); index++) {
-      const container = record(index < initCount ? init?.[index] : containers?.[index - initCount]);
+      const container = record(index < initCount ? init![index] : containers![index - initCount]);
       if (container === undefined || (container.startupProbe === undefined && container.readinessProbe === undefined &&
         container.livenessProbe === undefined)) continue;
       const name = stringValue(container.name);
@@ -2039,7 +2146,7 @@ export class PodRuntimeReconciler {
         const probe = record(container[`${type}Probe`]);
         if (probe === undefined) continue;
         const state = this.probeStates.get(`${uid}/${name}/${type}`);
-        if (state === undefined || state.containerId !== containerId || state.nextProbeAt <= now) return true;
+        if (state === undefined || state.containerId !== containerId || state.failed || (type === "startup" && state.passed)) return true;
       }
     }
     return false;
@@ -2047,14 +2154,16 @@ export class PodRuntimeReconciler {
 
   private hasDueRestart(pod: KubernetesObject, now: number): boolean {
     if (this.retryStates.size === 0) return false;
-    const uid = stringValue(pod.metadata.uid);
+    const { namespace, name: podName, uid } = pod.metadata;
     if (uid === undefined) return false;
+    const podRetryAt = this.retryStates.get(keyForPod(namespace ?? "", podName ?? "", uid))?.retryAt ?? 0;
+    if (podRetryAt > 0 && podRetryAt <= now) return true;
     const spec = record(pod.spec) ?? {};
     const init = Array.isArray(spec.initContainers) ? spec.initContainers : undefined;
     const containers = Array.isArray(spec.containers) ? spec.containers : undefined;
     const initCount = init?.length ?? 0;
     for (let index = 0; index < initCount + (containers?.length ?? 0); index++) {
-      const container = record(index < initCount ? init?.[index] : containers?.[index - initCount]);
+      const container = record(index < initCount ? init![index] : containers![index - initCount]);
       const name = stringValue(container?.name);
       const retryAt = name === undefined ? undefined : this.retryStates.get(`${uid}/${name}`)?.retryAt;
       if (retryAt !== undefined && retryAt > 0 && retryAt <= now) return true;
@@ -2071,6 +2180,11 @@ export class PodRuntimeReconciler {
     init: boolean,
     signal?: AbortSignal,
   ): Promise<ContainerOutcome> {
+    if (outcome.state !== "running") {
+      const uid = stringValue(pod.metadata.uid);
+      const name = stringValue(container.name);
+      if (uid !== undefined && name !== undefined) this.clearContainerProbeStates(uid, name);
+    }
     if (outcome.state === "terminated") {
       const completedInit = init && !isRestartableInitContainer(container) && outcome.exitCode === 0;
       return { ...outcome, status: { ...outcome.status, ready: completedInit, started: false } };
@@ -2091,16 +2205,14 @@ export class PodRuntimeReconciler {
     const startedAt = stringValue(runningState?.startedAt);
     const startedAtMs = startedAt === undefined ? Date.now() : Date.parse(startedAt);
 
+    const target = { pod, container, runtimeId: outcome.runtimeId, podIp };
+
     const startupProbe = record(container.startupProbe);
     if (startupProbe !== undefined) {
-      const startup = this.probeStateFor(uid, name, "startup", statusContainerId, startupProbe, previousStarted, startedAtMs);
-      if (!startup.passed && startup.nextProbeAt <= Date.now()) {
-        const result = await this.evaluateProbe(pod, container, outcome.runtimeId, podIp, "startup", startupProbe, startup, signal);
-        if (result.aborted) return outcome;
-        if (result.failureThresholdReached) {
-          return this.stopAfterProbeFailure(pod, container, outcome, init, "startup", startupProbe, podIp, signal);
-        }
-      }
+      const startup = this.probeStateFor(uid, name, statusContainerId, { ...target, type: "startup", probe: startupProbe },
+        previousStarted, startedAtMs);
+      if (startup.failed) return this.stopAfterProbeFailure(pod, container, outcome, init, "startup", startupProbe, podIp, signal);
+      this.startProbe(startup, signal);
       status.started = startup.passed;
       if (!startup.passed) {
         status.ready = false;
@@ -2114,24 +2226,18 @@ export class PodRuntimeReconciler {
     if (readinessProbe === undefined) {
       status.ready = true;
     } else {
-      const readiness = this.probeStateFor(uid, name, "readiness", statusContainerId, readinessProbe, previousReady, startedAtMs);
-      if (readiness.nextProbeAt <= Date.now()) {
-        const result = await this.evaluateProbe(pod, container, outcome.runtimeId, podIp, "readiness", readinessProbe, readiness, signal);
-        if (result.aborted) return outcome;
-      }
+      const readiness = this.probeStateFor(uid, name, statusContainerId, { ...target, type: "readiness", probe: readinessProbe },
+        previousReady, startedAtMs);
+      this.startProbe(readiness, signal);
       status.ready = readiness.passed;
     }
 
     const livenessProbe = record(container.livenessProbe);
     if (livenessProbe !== undefined) {
-      const liveness = this.probeStateFor(uid, name, "liveness", statusContainerId, livenessProbe, true, startedAtMs);
-      if (liveness.nextProbeAt <= Date.now()) {
-        const result = await this.evaluateProbe(pod, container, outcome.runtimeId, podIp, "liveness", livenessProbe, liveness, signal);
-        if (result.aborted) return outcome;
-        if (result.failureThresholdReached) {
-          return this.stopAfterProbeFailure(pod, container, outcome, init, "liveness", livenessProbe, podIp, signal);
-        }
-      }
+      const liveness = this.probeStateFor(uid, name, statusContainerId, { ...target, type: "liveness", probe: livenessProbe },
+        true, startedAtMs);
+      if (liveness.failed) return this.stopAfterProbeFailure(pod, container, outcome, init, "liveness", livenessProbe, podIp, signal);
+      this.startProbe(liveness, signal);
     }
     return { ...outcome, status };
   }
@@ -2139,66 +2245,99 @@ export class PodRuntimeReconciler {
   private probeStateFor(
     uid: string,
     name: string,
-    type: ProbeType,
     containerId: string,
-    probe: JsonRecord,
+    target: ProbeTarget,
     initiallyPassed: boolean,
     startedAtMs: number,
   ): ProbeState {
-    const key = `${uid}/${name}/${type}`;
+    const key = `${uid}/${name}/${target.type}`;
     const existing = this.probeStates.get(key);
-    if (existing !== undefined && existing.containerId === containerId) return existing;
-    const delaySeconds = Math.max(0, numberValue(probe.initialDelaySeconds) ?? 0);
+    if (existing !== undefined && existing.containerId === containerId) {
+      existing.target = target;
+      return existing;
+    }
+    existing?.stop.abort();
+    const delaySeconds = Math.max(0, numberValue(target.probe.initialDelaySeconds) ?? 0);
     const nextProbeAt = Number.isFinite(startedAtMs)
       ? startedAtMs + delaySeconds * 1_000
       : Date.now() + delaySeconds * 1_000;
     const state: ProbeState = {
+      target,
       containerId,
       nextProbeAt,
       consecutiveSuccesses: 0,
       consecutiveFailures: 0,
       passed: initiallyPassed,
+      failed: false,
+      running: false,
+      stop: new AbortController(),
     };
     this.probeStates.set(key, state);
     return state;
   }
 
-  private async evaluateProbe(
-    pod: KubernetesObject,
-    container: JsonRecord,
-    containerId: string,
-    podIp: string,
-    type: ProbeType,
-    probe: JsonRecord,
-    state: ProbeState,
-    signal?: AbortSignal,
-  ): Promise<{ failureThresholdReached: boolean; aborted: boolean }> {
-    const timeoutSeconds = Math.max(1, numberValue(probe.timeoutSeconds) ?? 1);
+  /**
+   * Runs a due probe on its own, like the kubelet's worker per container and probe type: a slow readiness probe delays
+   * neither the liveness probe nor the Pod. The Pod is reconciled only when the result changes something.
+   */
+  private startProbe(state: ProbeState, signal?: AbortSignal): void {
+    const { type, pod } = state.target;
+    if (state.running || state.failed || (type === "startup" && state.passed) || state.nextProbeAt > Date.now()) return;
+    const latest = this.activePods.get(stringValue(pod.metadata.uid) ?? "");
+    if (latest === undefined || mustStop(latest)) return;
+    const probeSignal = signal === undefined ? state.stop.signal : AbortSignal.any([signal, state.stop.signal]);
+    void this.evaluateProbe(state, probeSignal).then(() => {
+      if (!probeSignal.aborted && this.probeChangesStatus(state)) this.requestReconciliation(pod, signal);
+    }, (error: unknown) => {
+      if (!probeSignal.aborted) console.error(`${type} probe of ${pod.metadata.namespace}/${pod.metadata.name} could not run`, error);
+    });
+  }
+
+  private probeChangesStatus(state: ProbeState): boolean {
+    const { type, pod, container } = state.target;
+    if (state.failed) return true;
+    if (type !== "readiness") return type === "startup" && state.passed;
+    const status = record((this.activePods.get(stringValue(pod.metadata.uid) ?? "") ?? pod).status) ?? {};
+    const reported = [...records(status.initContainerStatuses), ...records(status.containerStatuses)]
+      .find((entry) => entry.name === container.name);
+    return reported?.containerID !== state.containerId || (reported.ready === true) !== state.passed;
+  }
+
+  private async evaluateProbe(state: ProbeState, signal: AbortSignal): Promise<void> {
+    const { container, runtimeId, podIp, type, probe } = state.target;
     const successThreshold = Math.max(1, numberValue(probe.successThreshold) ?? 1);
     const failureThreshold = Math.max(1, numberValue(probe.failureThreshold) ?? 3);
-    const success = await this.probeRunner.run({
-      action: probe,
-      container,
-      containerId,
-      podIp,
-      timeoutSeconds,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    if (signal?.aborted) return { failureThresholdReached: false, aborted: true };
-    state.nextProbeAt = Date.now() + Math.max(1, numberValue(probe.periodSeconds) ?? 10) * 1_000;
+    const startedAt = Date.now();
+    let success: boolean | undefined;
+    state.running = true;
+    try {
+      success = await this.probeRunner.run({
+        action: probe,
+        container,
+        containerId: runtimeId,
+        podIp,
+        timeoutSeconds: Math.max(1, numberValue(probe.timeoutSeconds) ?? 1),
+        signal,
+      });
+    } finally {
+      state.running = false;
+      // The period runs from start to start, so slow probes do not delay the failure threshold.
+      if (!signal.aborted) {
+        state.nextProbeAt = Math.max(Date.now(), startedAt + Math.max(1, numberValue(probe.periodSeconds) ?? 10) * 1_000);
+      }
+    }
+    if (signal.aborted || success === undefined) return;
     if (success) {
       state.consecutiveFailures = 0;
       state.consecutiveSuccesses += 1;
       if (state.consecutiveSuccesses >= successThreshold) state.passed = true;
-      return { failureThresholdReached: false, aborted: false };
+      return;
     }
     state.consecutiveSuccesses = 0;
     state.consecutiveFailures += 1;
-    if (state.consecutiveFailures >= failureThreshold) {
-      state.passed = false;
-      return { failureThresholdReached: type !== "readiness", aborted: false };
-    }
-    return { failureThresholdReached: false, aborted: false };
+    if (state.consecutiveFailures < failureThreshold) return;
+    state.passed = false;
+    state.failed = type !== "readiness";
   }
 
   private async stopAfterProbeFailure(
@@ -2213,7 +2352,6 @@ export class PodRuntimeReconciler {
   ): Promise<ContainerOutcome> {
     const name = stringValue(container.name) ?? "container";
     const uid = stringValue(pod.metadata.uid);
-    if (uid !== undefined) this.clearContainerProbeStates(uid, name);
     const podSpec = record(pod.spec) ?? {};
     const grace = Math.max(
       0,
@@ -2222,6 +2360,8 @@ export class PodRuntimeReconciler {
     if (outcome.runtimeId !== undefined) {
       await this.stopContainerWithPreStop(pod, container, outcome.runtimeId, podIp, grace, true, signal);
     }
+    // Only now: a container that could not be stopped has still failed its probe.
+    if (uid !== undefined) this.clearContainerProbeStates(uid, name);
     const restartCount = numberValue(outcome.status.restartCount) ?? 0;
     const waiting = this.waitingOutcome(
       name,
@@ -2235,16 +2375,19 @@ export class PodRuntimeReconciler {
   }
 
   private clearContainerProbeStates(uid: string, name: string): void {
-    const prefix = `${uid}/${name}/`;
-    for (const key of this.probeStates.keys()) {
-      if (key.startsWith(prefix)) this.probeStates.delete(key);
+    for (const type of ["startup", "readiness", "liveness"]) {
+      const key = `${uid}/${name}/${type}`;
+      this.probeStates.get(key)?.stop.abort();
+      this.probeStates.delete(key);
     }
   }
 
   private clearPodProbeStates(uid: string): void {
     const prefix = `${uid}/`;
-    for (const key of this.probeStates.keys()) {
-      if (key.startsWith(prefix)) this.probeStates.delete(key);
+    for (const [key, state] of this.probeStates) {
+      if (!key.startsWith(prefix)) continue;
+      state.stop.abort();
+      this.probeStates.delete(key);
     }
   }
 
@@ -2252,7 +2395,7 @@ export class PodRuntimeReconciler {
     const uid = stringValue(pod.metadata.uid);
     const latest = uid === undefined ? pod : this.activePods.get(uid) ?? pod;
     void this.reconcile(latest, signal).catch((error: unknown) => {
-      console.error("probe-triggered Pod reconciliation failed", error);
+      if (!signal?.aborted) console.error("Requested Pod reconciliation failed", error);
     });
   }
 
@@ -2355,6 +2498,10 @@ export class PodRuntimeReconciler {
       const controller = new AbortController();
       const signal = pending.signal === undefined ? controller.signal : AbortSignal.any([pending.signal, controller.signal]);
       this.reconciliationControllers.set(key, controller);
+      if (mustStop(pending.pod)) {
+        stoppingReconciliations.set(controller, numberValue(pending.pod.metadata.deletionGracePeriodSeconds) ??
+          numberValue(record(pending.pod.spec)?.terminationGracePeriodSeconds) ?? 30);
+      }
       try {
         await this.reconcilePod(pending.pod, signal);
       } catch (error) {
@@ -2741,6 +2888,8 @@ export class PodRuntimeReconciler {
 
     const retryState = this.retryStates.get(retryKey);
     if (!restartingAll && retryState !== undefined && retryState.retryAt > Date.now()) return;
+    // This is the retry. Left due, it would reconcile a Pod that is still starting every second.
+    if (retryState !== undefined) retryState.retryAt = 0;
 
     const ephemeralStatuses = records(previousStatus.ephemeralContainerStatuses);
     try {
@@ -2793,7 +2942,8 @@ export class PodRuntimeReconciler {
       await this.finishPodReconciliation(containerContext, initResult.statuses, applicationResult);
       this.retryStates.delete(retryKey);
     } catch (error) {
-      if (error instanceof PodStatusNotFoundError) throw error;
+      // An interrupted Pod did not fail, so there is nothing to back off from or report.
+      if (error instanceof PodStatusNotFoundError || signal?.aborted) throw error;
       if (error instanceof KubernetesApiError) {
         if (error.statusCode === 404 || error.statusCode === 409) return;
         throw error;
@@ -2917,7 +3067,10 @@ export class PodRuntimeReconciler {
     const key = keyForPod(namespace, name, uid);
     try {
       const reconciliation = this.reconciliations.get(key);
-      if (reconciliation !== undefined) await reconciliation;
+      if (reconciliation !== undefined) {
+        if (!this.interruptReconciliation(key)) return;
+        await reconciliation;
+      }
       if (signal?.aborted) return;
 
       let currentPod: KubernetesObject;
@@ -2992,6 +3145,7 @@ export class PodRuntimeReconciler {
     graceOverrideSeconds?: number,
   ): Promise<void> {
     const pod = this.activePods.get(uid);
+    this.clearPodProbeStates(uid);
     const grace = Math.max(0, graceOverrideSeconds ??
       numberValue(pod?.metadata.deletionGracePeriodSeconds) ?? numberValue(gracePeriodSeconds) ?? 30);
     const podSpec = record(pod?.spec) ?? {};
@@ -3054,6 +3208,7 @@ export class PodRuntimeReconciler {
             podIp,
             remainingGraceSeconds,
             container.state === "CONTAINER_RUNNING",
+            signal,
           );
         }
       };
@@ -3084,7 +3239,7 @@ export class PodRuntimeReconciler {
     this.activePods.delete(uid);
     this.csiVolumeReportsByPod.delete(uid);
     this.volumeSetupFailures.delete(uid);
-    this.clearPodProbeStates(uid);
+    for (const key of this.retryStates.keys()) if (key.startsWith(`${uid}/`)) this.retryStates.delete(key);
     this.imagePullCoordinator.clearPod(uid);
   }
 
@@ -3562,6 +3717,7 @@ export class PodRuntimeReconciler {
       ...(signal === undefined ? {} : { signal }),
     });
     if (succeeded) return true;
+    signal?.throwIfAborted();
     this.recordPodWarningEvent(pod, "FailedPostStartHook", "PostStartHook failed", signal);
     const podSpec = record(pod.spec) ?? {};
     const grace = Math.max(0, numberValue(podSpec.terminationGracePeriodSeconds) ?? 30);
@@ -3596,6 +3752,8 @@ export class PodRuntimeReconciler {
         signal: hookSignal,
       });
       clearTimeout(timeout);
+      // Whoever interrupted this stop runs the hook again, and the container must not be stopped before it.
+      signal?.throwIfAborted();
       const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1_000);
       remainingGraceSeconds = Math.max(0, remainingGraceSeconds - elapsedSeconds);
       if (!succeeded) {
@@ -3905,28 +4063,42 @@ export class PodRuntimeReconciler {
           this.retryStates.delete(`${uid}/${name}`);
           return result;
         }
+        // Every container is removed before any of them starts again, so upstream finds nothing to back off from.
+        if (restartAction === "RestartAllContainers") return { ...result, restartAllRequested: true };
+        const terminated = record(record(result.status.state)?.terminated);
         const withTermination = (outcome: ContainerOutcome): ContainerOutcome => {
-          const terminated = record(record(result.status.state)?.terminated);
           if (terminated !== undefined) outcome.status.lastState = { terminated };
           return outcome;
         };
         const restartKey = `${uid}/${name}`;
-        const backoff = this.retryStates.get(restartKey);
-        const preserveStarted = restartableSidecar && previousStatus?.started === true;
-        if (backoff !== undefined && backoff.retryAt > Date.now()) {
-          return withTermination(this.waitingOutcome(name, image, priorRestartCount, init, "CrashLoopBackOff", "Container restart is waiting for backoff", preserveStarted));
+        const now = Date.now();
+        const finishedAt = Date.parse(stringValue(terminated?.finishedAt) ?? "");
+        // A new image or new resources may cure the crash, so they start the backoff over.
+        const configuration = JSON.stringify([image, resourceRequirements(spec.resources)]);
+        let backoff = this.retryStates.get(restartKey);
+        // A container that lasted ten minutes since its last restart starts over too, or a daily crash would end at five minutes.
+        if (backoff?.configuration !== configuration || finishedAt - (backoff.restartedAt ?? 0) > 2 * maxRestartDelayMs) backoff = undefined;
+        if (backoff !== undefined) {
+          const retryAt = (Number.isFinite(finishedAt) ? finishedAt : backoff.restartedAt ?? 0) + backoff.delayMs;
+          if (retryAt > now) {
+            if (backoff.retryAt !== retryAt) {
+              backoff.retryAt = retryAt;
+              this.recordPodWarningEvent(pod, "BackOff",
+                `Back-off restarting failed container ${name} in pod ${podName}_${namespace}(${uid})`, signal);
+            }
+            const seconds = Math.round(backoff.delayMs / 1_000);
+            const delayText = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${seconds % 60}s`;
+            return withTermination(this.waitingOutcome(name, image, priorRestartCount, init, "CrashLoopBackOff",
+              `back-off ${delayText} restarting failed container=${name} pod=${podName}_${namespace}(${uid})`,
+              restartableSidecar && previousStatus?.started === true));
+          }
         }
-        if (backoff === undefined) {
-          this.retryStates.set(restartKey, { retryAt: Date.now() + 1_000, delayMs: 1_000 });
-          return withTermination(this.waitingOutcome(name, image, priorRestartCount, init, "CrashLoopBackOff", "Container restart is waiting for backoff", preserveStarted));
-        }
-        if (backoff.retryAt === 0) {
-          const delayMs = Math.min(backoff.delayMs * 2, 300_000);
-          this.retryStates.set(restartKey, { retryAt: Date.now() + delayMs, delayMs });
-          return withTermination(this.waitingOutcome(name, image, priorRestartCount, init, "CrashLoopBackOff", "Container restart is waiting for backoff", preserveStarted));
-        }
-        this.retryStates.set(restartKey, { retryAt: 0, delayMs: backoff.delayMs });
-        if (restartAction === "RestartAllContainers") return { ...result, restartAllRequested: true };
+        this.retryStates.set(restartKey, {
+          retryAt: 0,
+          delayMs: backoff === undefined ? initialRestartDelayMs : Math.min(backoff.delayMs * 2, maxRestartDelayMs),
+          restartedAt: now,
+          configuration,
+        });
         await this.cri.removeContainer({ container_id: latest.id });
         const restartCount = priorRestartCount + 1;
         return withTermination(await this.createAndStartContainer(pod, spec, sandboxId, sandboxConfig, name, podName, namespace, uid, image, labels, restartCount, init, preparedVolumes, podIp, signal, false, podIPs));
@@ -4114,7 +4286,7 @@ export class PodRuntimeReconciler {
       mounts,
       devices: [...runtimeSettings.devices, ...(deviceOptions?.devices ?? [])],
       labels: containerLabels,
-      annotations: { ...stringMap(pod.metadata.annotations), ...deviceOptions?.annotations },
+      annotations: containerAnnotations(pod, spec, attempt, deviceOptions?.annotations),
       log_path: `${name}/${attempt}.log`,
       stdin: spec.stdin === true,
       stdin_once: spec.stdinOnce === true,

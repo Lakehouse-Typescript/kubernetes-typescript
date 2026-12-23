@@ -1,38 +1,10 @@
-import { Environment, type ParseResult } from "@marcbachmann/cel-js";
+import type { Environment, ParseResult } from "@marcbachmann/cel-js";
 import { registerAdmissionPolicyAuthorizerCel } from "../cluster/validating-admission-policy.js";
-import { registerKubernetesQuantityCel } from "./kubernetes-quantity-cel.js";
-import { registerKubernetesSemverCel } from "./kubernetes-semver-cel.js";
-import { registerKubernetesNetworkCel } from "./kubernetes-network-cel.js";
-import { registerKubernetesListsCel } from "./kubernetes-lists-cel.js";
-import { registerKubernetesRegexCel, useKubernetesRegex } from "./kubernetes-regex-cel.js";
-import { registerKubernetesURLCel } from "./kubernetes-url-cel.js";
-import { registerKubernetesFormatCel } from "./kubernetes-format-cel.js";
-import { registerKubernetesSetsCel } from "./kubernetes-sets-cel.js";
-import { registerKubernetesStringsCel, useKubernetesStrings } from "./kubernetes-strings-cel.js";
-import { validateKubernetesLiterals } from "./kubernetes-cel-validation.js";
+import { kubernetesCELEnvironment } from "./kubernetes-cel-environment.js";
+import { parseKubernetesExpression } from "./kubernetes-cel-expression.js";
 
-const admissionCelEnvironment = new Environment({
-  unlistedVariablesAreDyn: true,
-  homogeneousAggregateLiterals: false,
-  enableOptionalTypes: true,
-  limits: {
-    maxAstNodes: 4_096,
-    maxDepth: 128,
-    maxListElements: 1_000,
-    maxMapEntries: 1_000,
-    maxCallArguments: 32,
-  },
-});
+const admissionCelEnvironment = kubernetesCELEnvironment();
 registerAdmissionPolicyAuthorizerCel(admissionCelEnvironment);
-registerKubernetesQuantityCel(admissionCelEnvironment);
-registerKubernetesSemverCel(admissionCelEnvironment);
-registerKubernetesNetworkCel(admissionCelEnvironment);
-registerKubernetesListsCel(admissionCelEnvironment);
-registerKubernetesRegexCel(admissionCelEnvironment);
-registerKubernetesURLCel(admissionCelEnvironment);
-registerKubernetesFormatCel(admissionCelEnvironment);
-registerKubernetesSetsCel(admissionCelEnvironment);
-registerKubernetesStringsCel(admissionCelEnvironment);
 admissionCelEnvironment.registerFunction("escapeJsonPatchKey(string): string", (key) =>
   key.replaceAll("~", "~0").replaceAll("/", "~1"));
 const admissionCelExpressions = new Map<string, ParseResult>();
@@ -59,10 +31,7 @@ export function parseCustomResourceCondition(expression: string, type: string, o
   const key = environmentKey + "\0" + expression;
   let parsed = customResourceExpressions.get(key);
   if (parsed === undefined) {
-    parsed = environment.parse(expression);
-    useKubernetesRegex(parsed.ast);
-    useKubernetesStrings(parsed.ast);
-    parsed = validateKubernetesLiterals(parsed, environment);
+    parsed = parseKubernetesExpression(environment, expression, true);
     customResourceExpressions.set(key, parsed);
     if (customResourceExpressions.size > 512) {
       const oldest = customResourceExpressions.keys().next().value;
@@ -76,10 +45,7 @@ export function parseAdmissionCondition(expression: string): ParseResult {
   if (expression.length > 8_192) throw new Error("CEL match condition exceeds the expression size limit");
   let parsed = admissionCelExpressions.get(expression);
   if (parsed === undefined) {
-    parsed = admissionCelEnvironment.parse(expression);
-    useKubernetesRegex(parsed.ast);
-    useKubernetesStrings(parsed.ast);
-    parsed = validateKubernetesLiterals(parsed, admissionCelEnvironment);
+    parsed = parseKubernetesExpression(admissionCelEnvironment, expression);
     admissionCelExpressions.set(expression, parsed);
     if (admissionCelExpressions.size > 512) {
       const oldest = admissionCelExpressions.keys().next().value;
@@ -108,10 +74,23 @@ function celJsonValue(value: unknown): unknown {
   return value;
 }
 
+const convertedVariables = new WeakMap<object, Map<string, { source: unknown; value: unknown }>>();
+
+/** Converts a variable once for all expressions that share a context. */
+function celVariable(context: Record<string, unknown>, key: string): unknown {
+  let converted = convertedVariables.get(context);
+  if (converted === undefined) { converted = new Map(); convertedVariables.set(context, converted); }
+  const source = context[key], known = converted.get(key);
+  if (known !== undefined && known.source === source) return known.value;
+  const value = celJsonValue(source);
+  converted.set(key, { source, value });
+  return value;
+}
+
 export function evaluatePolicyExpression(expression: string, context: Record<string, unknown>): unknown {
   const projected = { ...context };
   for (const key of ["object", "oldObject", "params", "namespaceObject", "request"]) {
-    if (Object.hasOwn(context, key)) projected[key] = celJsonValue(context[key]);
+    if (Object.hasOwn(context, key)) projected[key] = celVariable(context, key);
   }
   return parseAdmissionCondition(expression)(projected);
 }

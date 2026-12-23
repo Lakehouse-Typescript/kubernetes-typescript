@@ -17,7 +17,6 @@ test("Pod deletion honors query grace periods and exposes the deadline", async (
     const create = await request(pods, "POST", { apiVersion: "v1", kind: "Pod", metadata: { name: "app" },
       spec: { nodeName: "worker", terminationGracePeriodSeconds: 0, containers: [{ name: "app", image: "example/app" }] } });
     assert.equal(create.status, 201);
-    assert.equal((await request(pods + "/app?gracePeriodSeconds=-1", "DELETE")).status, 400);
     assert.equal((await request(pods + "/app?gracePeriodSeconds=999999999999999999999", "DELETE")).status, 400);
     const start = Date.now();
     const first = await request(pods + "/app?gracePeriodSeconds=60", "DELETE");
@@ -72,8 +71,8 @@ test("DELETE query options validate legacy propagation and policy combinations",
 
     await create("invalid-options");
     assert.equal((await request(maps + "/invalid-options?orphanDependents=maybe", "DELETE")).status, 400);
-    assert.equal((await request(maps + "/invalid-options?orphanDependents=true&propagationPolicy=Orphan", "DELETE")).status, 400);
-    assert.equal((await request(maps + "/invalid-options?propagationPolicy=Unknown", "DELETE")).status, 400);
+    assert.equal((await request(maps + "/invalid-options?orphanDependents=true&propagationPolicy=Orphan", "DELETE")).status, 422);
+    assert.equal((await request(maps + "/invalid-options?propagationPolicy=Unknown", "DELETE")).status, 422);
     assert.equal((await request(maps + "/invalid-options", "DELETE", { preconditions: "invalid" })).status, 400);
     assert.equal((await request(maps + "/invalid-options", "DELETE", { preconditions: { uid: 42 } })).status, 400);
     assert.equal((await request(maps + "/invalid-options", "DELETE", { preconditions: { uid: "stale" } })).status, 409);

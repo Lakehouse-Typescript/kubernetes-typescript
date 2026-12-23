@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { validateWorkloadConfiguration } from "../src/api/workload-validation.js";
-import type { KubernetesObject } from "../src/api/types.js";
+import type { KubernetesObject, StatusCause } from "../src/api/types.js";
 
 function workload(kind: string, spec: Record<string, unknown>): KubernetesObject {
   return { apiVersion: "scheduling.k8s.io/v1alpha3", kind, metadata: { name: "batch" }, spec };
 }
 
-function issuesFor(object: KubernetesObject): Array<{ field?: string; message: string }> {
+function issuesFor(object: KubernetesObject): StatusCause[] {
   try {
     validateWorkloadConfiguration(object);
   } catch (error) {
@@ -144,6 +144,6 @@ test("composite templates require children and preserve parent gang and disrupti
   }
   const nestedFields = fieldsFor(workload("Workload", { compositePodGroupTemplates: [nested] }));
   const nestedIssues = issuesFor(workload("Workload", { compositePodGroupTemplates: [nested] }));
-  assert.ok(nestedIssues.some((cause) => cause.message.includes("maximum composite template depth is 5")));
+  assert.ok(nestedIssues.some((cause) => cause.message?.includes("maximum composite template depth is 5")));
   assert.ok(nestedFields.length > 0);
 });

@@ -19,7 +19,7 @@ function pod(volumes: unknown[]) {
 }
 
 function pv(spec: Record<string, unknown>) {
-  return { metadata: { name: "disk" }, spec };
+  return { metadata: { name: "disk" }, spec: { accessModes: ["ReadWriteOnce"], capacity: { storage: "1Gi" }, ...spec } };
 }
 
 test("Volume sources require one source and unique DNS label names", () => {
@@ -30,8 +30,8 @@ test("Volume sources require one source and unique DNS label names", () => {
   assert.throws(() => normalizeObject(pod([{ name: "Bad", emptyDir: {} }]), pods, "ns"), invalid("spec.volumes[0].name"));
   assert.throws(() => normalizeObject(pod([{ name: "data", emptyDir: {} }, { name: "data", emptyDir: {} }]), pods, "ns"),
     invalid("spec.volumes[1].name", "FieldValueDuplicate"));
-  assert.throws(() => normalizeObject(pv({}), volumes), invalid("spec", "FieldValueRequired"));
-  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/data" }, csi: { driver: "example.com", volumeHandle: "id" } }), volumes),
+  assert.throws(() => normalizeObject(pv({}), volumes, undefined), invalid("spec", "FieldValueRequired"));
+  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/data" }, csi: { driver: "example.com", volumeHandle: "id" } }), volumes, undefined),
     invalid("spec.csi", "FieldValueForbidden"));
 });
 
@@ -43,11 +43,11 @@ test("CSI volume sources validate driver, handles and secret references", () => 
   assert.throws(() => inline({ driver: "x".repeat(64) }), invalid("spec.volumes[0].csi.driver", "FieldValueTooLong"));
   assert.throws(() => inline({ driver: "example.com", nodePublishSecretRef: { name: "Bad" } }),
     invalid("spec.volumes[0].csi.nodePublishSecretRef.name"));
-  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com" } }), volumes), invalid("spec.csi.volumeHandle"));
-  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com", volumeHandle: "id", nodeExpandSecretRef: { name: "secret" } } }), volumes),
+  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com" } }), volumes, undefined), invalid("spec.csi.volumeHandle"));
+  assert.throws(() => normalizeObject(pv({ csi: { driver: "example.com", volumeHandle: "id", nodeExpandSecretRef: { name: "secret" } } }), volumes, undefined),
     invalid("spec.csi.nodeExpandSecretRef.namespace"));
   assert.doesNotThrow(() => normalizeObject(pv({ csi: { driver: "example.com", volumeHandle: "id",
-    controllerPublishSecretRef: { name: "secret", namespace: "ns" } } }), volumes));
+    controllerPublishSecretRef: { name: "secret", namespace: "ns" } } }), volumes, undefined));
 });
 
 test("Local, host, object and iSCSI volume fields follow their source rules", () => {
@@ -65,7 +65,7 @@ test("Local, host, object and iSCSI volume fields follow their source rules", ()
     invalid("spec.volumes[0].iscsi.secretRef"));
   assert.doesNotThrow(() => inline({ iscsi: { targetPortal: "server", iqn: "iqn.2016-04.example.com:disk", lun: 1,
     chapAuthSession: true, secretRef: { name: "secret" } } }));
-  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/../disk" } }), volumes), invalid("spec.local.path"));
+  assert.throws(() => normalizeObject(pv({ local: { path: "/mnt/../disk" } }), volumes, undefined), invalid("spec.local.path"));
 });
 
 test("legacy volume sources validate required fields, names and endpoint forms", () => {

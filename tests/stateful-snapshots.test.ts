@@ -23,7 +23,7 @@ function fixture() {
   const resources = { statefulSets: registry.getByPlural("statefulsets", "apps", "v1")!, pods: registry.getByPlural("pods")!,
     claims: registry.getByPlural("persistentvolumeclaims")!, revisions: registry.getByPlural("controllerrevisions", "apps", "v1")! };
   const controller = new StatefulSetController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
-    reconcile(signal: AbortSignal, resources: typeof resources, namespace?: string): Promise<void>;
+    reconcile(signal: AbortSignal, resources: Record<"statefulSets" | "pods" | "claims" | "revisions", ResourceDefinition>, namespace?: string): Promise<void>;
   };
   async function addSet(name: string, app = name) {
     return store.create(resources.statefulSets, { apiVersion: "apps/v1", kind: "StatefulSet",
@@ -42,7 +42,9 @@ test("StatefulSets share stable snapshots and refresh after resource writes", as
     for (const name of ["a", "b", "c", "d"]) await f.addSet(name);
     await f.reconcile();
     assert.deepEqual(f.errors, []);
-    assert.ok(f.store.lists.pods! > 1);
+    for (const name of ["a", "b", "c", "d"]) {
+      assert.equal((await f.store.get(f.resources.statefulSets, "ns", name))?.status?.replicas, 1);
+    }
     const pods = (await f.store.list(f.resources.pods, "ns")).items;
     for (const pod of pods) {
       await f.store.update(f.resources.pods, { ...pod, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } },
@@ -64,8 +66,9 @@ test("StatefulSets share stable snapshots and refresh after resource writes", as
     f.store.lists = {};
     await f.reconcile();
     assert.deepEqual(f.errors, []);
-    assert.ok(f.store.lists.pods! > 1);
-    assert.ok(f.store.lists.controllerrevisions! > 1);
+    const rolling = (await f.store.get(f.resources.statefulSets, "ns", "a"))!;
+    assert.equal(rolling.status?.replicas, 0);
+    assert.notEqual(rolling.status?.updateRevision, rolling.status?.currentRevision);
   } finally { await f.store.close(); }
 });
 

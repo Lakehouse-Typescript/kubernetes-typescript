@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
-import type { KubernetesObject } from "../src/api/types.js";
+import type { KubernetesObject, ObjectMeta } from "../src/api/types.js";
 import { prepareUpdate } from "../src/server/prepare-update.js";
 import { parseResourceRoute } from "../src/server/request-route.js";
 
@@ -18,7 +18,7 @@ function fixture(plural = "configmaps", group = "", name = "sample", subresource
   else segments.push(plural, name);
   if (subresource !== undefined) segments.push(subresource);
   const route = parseResourceRoute(segments, registry);
-  const metadata = {
+  const metadata: ObjectMeta = {
     name,
     ...(resource.namespaced ? { namespace: "default" } : {}),
     uid: "uid-1",
@@ -54,6 +54,7 @@ function fixture(plural = "configmaps", group = "", name = "sample", subresource
     namespaceFinalizeOnly: false,
     resizeOnly: false,
     apply: false,
+    patch: false,
   };
   return { options, current, currentForRequest, resource, route };
 }
@@ -64,9 +65,9 @@ test("prepareUpdate rejects malformed bodies, stale versions, and path-name chan
   assert.throws(() => prepareUpdate({ ...f.options, value: { metadata: "invalid" } }),
     (error: unknown) => error instanceof ApiError);
   assert.throws(() => prepareUpdate({ ...f.options, requireResourceVersion: true, value: { metadata: { name: "sample" } } }),
-    (error: unknown) => error instanceof ApiError && error.reason === "Conflict");
+    (error: unknown) => error instanceof ApiError && error.reason === "Invalid");
   assert.throws(() => prepareUpdate({ ...f.options, requireResourceVersion: true, value: { metadata: { resourceVersion: "0" } } }),
-    (error: unknown) => error instanceof ApiError && error.reason === "Conflict");
+    (error: unknown) => error instanceof ApiError && error.reason === "Invalid");
   assert.throws(() => prepareUpdate({ ...f.options, value: { metadata: { resourceVersion: "2" } } }),
     (error: unknown) => error instanceof ApiError && error.reason === "Conflict");
   assert.throws(() => prepareUpdate({ ...f.options, value: { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "other" } } }),

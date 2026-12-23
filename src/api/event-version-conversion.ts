@@ -6,6 +6,34 @@ export function isEventsV1(resource: ResourceDefinition): boolean {
     resource.version === "v1" && resource.plural === "events" && resource.kind === "Event";
 }
 
+export function isCoreEvent(resource: ResourceDefinition): boolean {
+  return resource.customResourceDefinition === undefined && resource.group === "" &&
+    resource.version === "v1" && resource.plural === "events" && resource.kind === "Event";
+}
+
+// Go always encodes these non-pointer fields, even when empty, so upstream
+// responses carry them; kubectl --sort-by=.lastTimestamp relies on that.
+const coreZeroValues: ReadonlyArray<readonly [string, unknown]> = [
+  ["involvedObject", {}], ["source", {}], ["firstTimestamp", null], ["lastTimestamp", null],
+  ["eventTime", null], ["reportingComponent", ""], ["reportingInstance", ""],
+];
+const eventsZeroValues: ReadonlyArray<readonly [string, unknown]> = [
+  ["eventTime", null], ["regarding", {}], ["deprecatedSource", {}],
+  ["deprecatedFirstTimestamp", null], ["deprecatedLastTimestamp", null],
+];
+
+function withZeroValues(object: KubernetesObject, values: ReadonlyArray<readonly [string, unknown]>): KubernetesObject {
+  const missing = values.filter(([field]) => !Object.hasOwn(object, field));
+  if (missing.length === 0) return object;
+  const result = { ...object };
+  for (const [field, value] of missing) result[field] = structuredClone(value);
+  return result;
+}
+
+export function coreEventForResponse(object: KubernetesObject): KubernetesObject {
+  return object.apiVersion === "v1" ? withZeroValues(object, coreZeroValues) : object;
+}
+
 const sharedFields = ["eventTime", "series", "action", "related", "reason", "type", "reportingInstance"];
 const fieldPairs = [
   ["involvedObject", "regarding"],
@@ -32,8 +60,7 @@ function convertEvent(object: KubernetesObject, toEvents: boolean): KubernetesOb
     if (Object.hasOwn(object, from)) result[to] = structuredClone(object[from]);
     else if (coreField === "involvedObject" || coreField === "source") result[to] = {};
   }
-  if (toEvents && !Object.hasOwn(result, "eventTime")) result.eventTime = null;
-  return result;
+  return toEvents ? withZeroValues(result, eventsZeroValues) : result;
 }
 
 export function eventToCore(object: KubernetesObject): KubernetesObject {

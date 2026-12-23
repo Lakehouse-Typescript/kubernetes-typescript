@@ -1,3 +1,11 @@
+export function validateDnsLabel(value: string): boolean {
+  return value.length > 0 && value.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(value);
+}
+
+export function validDns1035Label(value: string): boolean {
+  return validateDnsLabel(value) && /^[a-z]/.test(value);
+}
+
 export function validateDnsSubdomain(value: string): boolean {
   if (value.length < 1 || value.length > 253) return false;
   return value.split(".").every((part) =>

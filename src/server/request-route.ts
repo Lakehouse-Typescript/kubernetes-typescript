@@ -79,7 +79,7 @@ export function parseResourceRoute(segments: string[], registry: ResourceRegistr
   if (legacyWatch && subresource !== undefined) throw new ApiError("NotFound", "watch subresource not found");
 
   const resource = registry.getByPlural(resourceName, group, version);
-  if (resource === undefined) throw new ApiError("NotFound", "resource " + resourceName + " not found");
+  if (resource === undefined) throw new ApiError("NotFound", "the server could not find the requested resource");
   if (resource.namespaced && resourceName !== "namespaces" && namespace === undefined && name !== undefined) {
     throw new ApiError("BadRequest", "a namespace is required when addressing a namespaced object");
   }

@@ -80,7 +80,7 @@ test("built-in table printers describe configuration and controller resources", 
       spec: { podSelector: { matchLabels: { app: "web" }, matchExpressions: [
         { key: "tier", operator: "NotIn", values: ["b", "a"] }, { key: "ready", operator: "Exists" },
         { key: "disabled", operator: "DoesNotExist" },
-      ] } } }, 0, ["example", "!disabled,app=web,ready,tier notin (a,b)"]],
+      ] } } }, 0, ["example", "app=web,!disabled,ready,tier notin (a,b)"]],
     ["rolebindings", "rbac.authorization.k8s.io", { apiVersion: "rbac.authorization.k8s.io/v1", kind: "RoleBinding", metadata,
       roleRef: { kind: "Role", name: "reader" }, subjects: [{ kind: "User", name: "alice" }, { kind: "Group", name: "team" },
         { kind: "ServiceAccount", namespace: "ns", name: "app" }] }, 0, ["example", "Role/reader"]],
@@ -163,7 +163,7 @@ test("Pod and Job tables show restart reasons and elapsed work", () => {
       conditions: [{ type: "FailureTarget", status: "True" }] } };
   assert.deepEqual(render("jobs", "batch", job).rows[0]?.cells.slice(0, 4), ["job", "FailureTarget", "1/1 of 3", "90s"]);
   job.status = { startTime: "invalid", completionTime: "invalid", conditions: [{ type: "Suspended", status: "True" }] };
-  assert.deepEqual(render("jobs", "batch", job).rows[0]?.cells.slice(0, 4), ["job", "Suspended", "0/1 of 3", ""]);
+  assert.deepEqual(render("jobs", "batch", job).rows[0]?.cells.slice(0, 4), ["job", "Suspended", "0/1 of 3", "0s"]);
 });
 
 test("custom table columns resolve indexed, wildcard and escaped paths", () => {
@@ -235,7 +235,7 @@ test("table printers show workload and Pod state transitions", () => {
   assert.equal(render("pods", "", pod).rows[0]?.cells[2], "Unknown");
   const deployment: KubernetesObject = { apiVersion: "apps/v1", kind: "Deployment", metadata,
     spec: { selector: { matchExpressions: [{ key: "app", operator: "Invalid" }] } } };
-  assert.equal(render("deployments", "apps", deployment).rows[0]?.cells[7], "<error>");
+  assert.equal(render("deployments", "apps", deployment).rows[0]?.cells[7], "<invalid>");
 });
 
 test("table printers cover remainder ages, fallback columns, and malformed workload states", () => {
@@ -247,7 +247,7 @@ test("table printers cover remainder ages, fallback columns, and malformed workl
   assert.equal(ago(3 * 365 * 86_400), "3y");
 
   const metadata = { name: "fallback" };
-  const secret = render("secrets", "", { apiVersion: "v1", kind: "Secret", metadata, data: "invalid" });
+  const secret = render("secrets", "", { apiVersion: "v1", kind: "Secret", metadata, data: "invalid" as unknown as Record<string, unknown> });
   assert.deepEqual(secret.rows[0]?.cells.slice(0, 3), ["fallback", "", 0]);
   const node = render("nodes", "", { apiVersion: "v1", kind: "Node", metadata: {
     ...metadata, labels: { "node-role.kubernetes.io/worker": "", "kubernetes.io/role": "worker" },
@@ -261,7 +261,7 @@ test("table printers cover remainder ages, fallback columns, and malformed workl
 
   const emptyPolicy = render("networkpolicies", "networking.k8s.io", { apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy",
     metadata, spec: { podSelector: { matchExpressions: [{ operator: "Exists" }] } } });
-  assert.equal(emptyPolicy.rows[0]?.cells[1], "");
+  assert.equal(emptyPolicy.rows[0]?.cells[1], "<error>");
   const allPodsPolicy = render("networkpolicies", "networking.k8s.io", { apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy",
     metadata, spec: { podSelector: {} } });
   assert.equal(allPodsPolicy.rows[0]?.cells[1], "<none>");
@@ -370,11 +370,11 @@ test("custom table columns handle JSONPath and type fallbacks", () => {
   const unknownResource = { ...registry.getByPlural("configmaps")!, kind: "Mystery", plural: "mysteries", group: "example.test" };
   const unknown = tableResponse({ apiVersion: "example.test/v1", kind: "Mystery", metadata: { name: "one" } },
     unknownResource, representation, "None") as { columnDefinitions: unknown[]; rows: Array<{ cells: unknown[]; object: null }> };
-  assert.deepEqual(unknown.columnDefinitions, []);
-  assert.deepEqual(unknown.rows[0], { cells: ["one", "<unknown>"], object: null });
+  assert.deepEqual(unknown.columnDefinitions.map((column) => (column as { name: string }).name), ["Name", "Created At"]);
+  assert.deepEqual(unknown.rows[0], { cells: ["one", "0001-01-01T00:00:00Z"], object: null });
   const unknownName = tableResponse({ apiVersion: "example.test/v1", kind: "Mystery", metadata: {} },
     unknownResource, representation, "None") as { rows: Array<{ cells: unknown[] }> };
-  assert.deepEqual(unknownName.rows[0]?.cells, ["", "<unknown>"]);
+  assert.deepEqual(unknownName.rows[0]?.cells, ["", "0001-01-01T00:00:00Z"]);
   const unnamedVersion = render("customresourcedefinitions", "apiextensions.k8s.io", {
     apiVersion: "apiextensions.k8s.io/v1", kind: "CustomResourceDefinition", metadata: { name: "widgets.example.test" },
     spec: { scope: "Namespaced", group: "example.test", names: { kind: "Widget" }, versions: [{ served: true, storage: false }] },

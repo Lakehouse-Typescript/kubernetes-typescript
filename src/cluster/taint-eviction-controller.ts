@@ -6,6 +6,7 @@ import type { ObjectStore, StoreListProjection } from "../storage/object-store.j
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
 import { toleratesTaint } from "../api/taint-toleration.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { RetryBackoff } from "./retry-backoff.js";
 
 const nodeFields: StoreListProjection = { metadataFields: ["name", "uid"], specFields: ["taints"] };
 const podFields: StoreListProjection = {
@@ -29,6 +30,10 @@ export function noExecuteTolerationSeconds(pod: KubernetesObject, node: Kubernet
   return noExecuteTolerance(pod, node, comparisonOperators).seconds;
 }
 
+function hasNoExecuteTaint(node: KubernetesObject): boolean {
+  return records(node.spec?.taints).some((taint) => taint.effect === "NoExecute");
+}
+
 interface TaintStart { node: string; deadline: number }
 export interface TaintEvictionOptions {
   evict: (pod: KubernetesObject, node: KubernetesObject) => Promise<boolean | void>;
@@ -39,8 +44,15 @@ export interface TaintEvictionOptions {
   onError?: (error: unknown) => void;
 }
 
+function podKey(pod: KubernetesObject): string {
+  return pod.metadata.uid ?? (pod.metadata.namespace ?? "") + "/" + (pod.metadata.name ?? "");
+}
+
 export class TaintEvictionController {
   private readonly starts = new Map<string, TaintStart>();
+  // Pod changes matter only on these Nodes. The set is replaced before each Pod list.
+  private taintedNodes = new Set<string>();
+  private readonly backoff: RetryBackoff;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly now: () => number;
   private readonly onError: (error: unknown) => void;
@@ -49,6 +61,7 @@ export class TaintEvictionController {
   constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry,
     private readonly options: TaintEvictionOptions) {
     this.now = options.now ?? Date.now;
+    this.backoff = new RetryBackoff(250, 30_000, this.now);
     this.onError = options.onError ?? ((error) => console.error("Taint eviction reconciliation failed", error));
     this.evictionConcurrency = options.evictionConcurrency ?? 1;
     if (!Number.isSafeInteger(this.evictionConcurrency) || this.evictionConcurrency < 1) {
@@ -87,6 +100,12 @@ export class TaintEvictionController {
         runWatchLoop(this.store, { resource: pods, includeInitialState: false }, signal, {
           ...watchOptions,
           onChange: (change) => {
+            const nodeName = change.object.spec?.nodeName;
+            if (change.type === "DELETED") {
+              this.starts.delete(podKey(change.object));
+              return;
+            }
+            if (typeof nodeName !== "string" || !this.taintedNodes.has(nodeName)) return;
             if (change.type !== "MODIFIED" || change.previous?.spec?.nodeName !== change.object.spec?.nodeName ||
               !isDeepStrictEqual(change.previous?.spec?.tolerations, change.object.spec?.tolerations) ||
               change.previous?.metadata.deletionTimestamp !== change.object.metadata.deletionTimestamp) void queue.request();
@@ -103,15 +122,21 @@ export class TaintEvictionController {
   async reconcile(): Promise<number | undefined> {
     const nodes = this.registry.getByPlural("nodes"), pods = this.registry.getByPlural("pods");
     if (!nodes || !pods) throw new Error("Taint eviction requires the Node and Pod APIs");
-    const byName = new Map((await this.store.list(nodes, undefined, nodeFields)).items.map((node) => [node.metadata.name, node]));
+    const byName = new Map((await this.store.list(nodes, undefined, nodeFields)).items.filter(hasNoExecuteTaint)
+      .map((node) => [node.metadata.name ?? "", node]));
+    this.taintedNodes = new Set(byName.keys());
+    if (byName.size === 0) {
+      this.starts.clear();
+      return undefined;
+    }
     const live = new Set<string>();
     const due: Array<[KubernetesObject, KubernetesObject]> = [];
     let next = Infinity;
     for (const pod of (await this.store.list(pods, undefined, podFields)).items) {
       const name = pod.spec?.nodeName;
-      const key = pod.metadata.uid ?? (pod.metadata.namespace ?? "") + "/" + (pod.metadata.name ?? "");
+      const key = podKey(pod);
       const node = typeof name === "string" ? byName.get(name) : undefined;
-      if (!node || pod.metadata.deletionTimestamp || !records(node.spec?.taints).some((taint) => taint.effect === "NoExecute")) {
+      if (!node || pod.metadata.deletionTimestamp) {
         this.starts.delete(key);
         continue;
       }
@@ -126,26 +151,28 @@ export class TaintEvictionController {
         start = { node: name as string, deadline: this.now() + tolerance.seconds * 1000 };
         this.starts.set(key, start);
       }
-      const deadline = start.deadline;
+      const deadline = Math.max(start.deadline, this.now() + this.backoff.remaining(key));
       if (deadline <= this.now()) {
         due.push([pod, node]);
       } else next = Math.min(next, deadline);
     }
-    let index = 0, failed = false;
-    let failure: unknown;
+    let index = 0;
+    let failure: { error: unknown } | undefined;
     const worker = async (): Promise<void> => {
-      while (!failed) {
-        const item = due[index++];
-        if (item === undefined) return;
+      for (let item = due[index++]; item !== undefined; item = due[index++]) {
+        const key = podKey(item[0]);
         try {
           if (!await this.evictCurrent(pods, nodes, item[0], item[1])) next = Math.min(next, this.now() + 250);
+          this.backoff.forget(key);
         } catch (error) {
-          if (!failed) { failed = true; failure = error; }
+          // A Pod that cannot be evicted waits for its own retry and does not hold up the others.
+          failure ??= { error };
+          next = Math.min(next, this.now() + this.backoff.next(key));
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.evictionConcurrency, due.length) }, worker));
-    if (failed) throw failure;
+    if (failure !== undefined) this.onError(failure.error);
     for (const key of this.starts.keys()) if (!live.has(key)) this.starts.delete(key);
     return Number.isFinite(next) ? next : undefined;
   }

@@ -122,6 +122,17 @@ test("deepened cached trees use the structured-clone fallback after recursion fa
   }
 });
 
+test("cached tree copies propagate non-recursion failures from newly attached values", () => {
+  const source = structuredClone({ child: {} });
+  cloneStoredObject(source);
+  const failure = new Error("nested value could not be inspected");
+  source.child = new Proxy({}, {
+    ownKeys() { throw failure; },
+  });
+
+  assert.throws(() => cloneStoredObject(source), (error: unknown) => error === failure);
+});
+
 test("memory store reads and watch events keep stored versions independent", async () => {
   const resource = new ResourceRegistry().getByPlural("configmaps")!;
   const store = new MemoryObjectStore();

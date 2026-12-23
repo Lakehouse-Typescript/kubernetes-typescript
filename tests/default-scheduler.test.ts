@@ -124,10 +124,9 @@ test("scheduler reconnects a closed node watch and resumes scheduling", { timeou
 });
 
 test("scheduler retries when a node arrives while the scheduling snapshot is being read", { timeout: 10_000 }, async () => {
-  let snapshotCaptured!: () => void, releaseSnapshot!: () => void, nodeWatchReady!: () => void, nodeEventDelivered!: () => void;
+  let snapshotCaptured!: () => void, releaseSnapshot!: () => void, nodeEventDelivered!: () => void;
   const captured = new Promise<void>((resolve) => { snapshotCaptured = resolve; });
   const release = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
-  const watching = new Promise<void>((resolve) => { nodeWatchReady = resolve; });
   const delivered = new Promise<void>((resolve) => { nodeEventDelivered = resolve; });
   class PausedSnapshotStore extends MemoryObjectStore {
     pause = true;
@@ -143,7 +142,6 @@ test("scheduler retries when a node arrives while the scheduling snapshot is bei
     override async watch(options: WatchOptions): Promise<WatchSubscription> {
       const subscription = await super.watch(options);
       if (options.resource.plural !== "nodes") return subscription;
-      nodeWatchReady();
       return { ...subscription, events: { async *[Symbol.asyncIterator]() {
         for await (const event of subscription.events) {
           yield event;
@@ -163,10 +161,10 @@ test("scheduler retries when a node arrives while the scheduling snapshot is bei
   const stop = new AbortController(), errors: unknown[] = [];
   const running = new DefaultScheduler(store, registry, { onError: (error) => errors.push(error) }).run(stop.signal);
   try {
-    await Promise.all([captured, watching]);
+    await captured;
     await store.create(nodes, node("node-b"));
-    await delivered;
     releaseSnapshot();
+    await delivered;
     const deadline = Date.now() + 4_000;
     while ((await store.get(pods, "default", "web"))?.spec?.nodeName !== "node-b") {
       if (Date.now() > deadline) assert.fail("the new node was missed by the scheduler");

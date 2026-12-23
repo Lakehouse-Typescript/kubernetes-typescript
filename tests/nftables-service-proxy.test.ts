@@ -46,7 +46,7 @@ test("nftables renders dual-stack service routing, affinity and incremental upda
   assert.equal(renderNftablesUpdate(buildFamilyPlan(4, [], [], "n1", undefined, []), existing),
     "delete table ip kubernetes_typescript\n");
   const parsed = spawnSync("nft", ["--check", "--file", "-"], { input: script + v6, encoding: "utf8" });
-  if (parsed.error?.code !== "ENOENT") {
+  if ((parsed.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
     assert.doesNotMatch(parsed.stderr, /syntax error/);
     if (parsed.status !== 0) assert.match(parsed.stderr, /Operation not permitted|Permission denied/);
   }

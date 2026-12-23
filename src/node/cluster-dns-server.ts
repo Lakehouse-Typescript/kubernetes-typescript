@@ -34,6 +34,10 @@ interface DnsLookup {
 }
 
 const DNS_TTL_SECONDS = 30;
+const MAX_CONCURRENT_FORWARDS = 1_000;
+const MAX_TCP_CLIENTS = 1_024;
+const MAX_TCP_CLIENTS_PER_ADDRESS = 128;
+const TCP_IDLE_MS = 8_000;
 const DNS_TYPES = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, TXT: 16, AAAA: 28, SRV: 33 } as const;
 
 
@@ -41,38 +45,35 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+// Each pointer must lead to an earlier part of the packet than the labels being
+// read, and the name may not exceed its wire limit. Together these bound the
+// work for one name whatever the packet contains.
 function readName(packet: Buffer, start: number): { name: string; end: number } {
   const labels: string[] = [];
   let cursor = start;
-  let end = start;
-  let jumped = false;
-  let jumps = 0;
+  let segment = start;
+  let end: number | undefined;
+  let size = 1;
   while (cursor < packet.byteLength) {
     const length = packet[cursor]!;
     if ((length & 0xc0) === 0xc0) {
       if (cursor + 1 >= packet.byteLength) throw new Error("truncated DNS name pointer");
       const pointer = ((length & 0x3f) << 8) | packet[cursor + 1]!;
-      if (pointer >= packet.byteLength || ++jumps > 32) throw new Error("invalid DNS name pointer");
-      if (!jumped) end = cursor + 2;
-      cursor = pointer;
-      jumped = true;
+      if (pointer < 12 || pointer >= segment) throw new Error("invalid DNS name pointer");
+      end ??= cursor + 2;
+      cursor = segment = pointer;
       continue;
     }
-    if ((length & 0xc0) !== 0 || length > 63) throw new Error("invalid DNS label");
+    if ((length & 0xc0) !== 0) throw new Error("invalid DNS label");
     cursor += 1;
-    if (length === 0) {
-      if (!jumped) end = cursor;
-      break;
-    }
+    if (length === 0) return { name: labels.join(".").toLowerCase(), end: end ?? cursor };
+    size += length + 1;
+    if (size > 255) throw new Error("DNS name is longer than 255 bytes");
     if (cursor + length > packet.byteLength) throw new Error("truncated DNS label");
-    labels.push(packet.toString("ascii", cursor, cursor + length));
+    labels.push(packet.toString("latin1", cursor, cursor + length));
     cursor += length;
   }
-  if (cursor > packet.byteLength || end === start) throw new Error("truncated DNS name");
-  if (labels.reduce((length, label) => length + label.length + 1, 1) > 255) {
-    throw new Error("DNS name is longer than 255 bytes");
-  }
-  return { name: labels.join(".").toLowerCase(), end };
+  throw new Error("truncated DNS name");
 }
 
 function readQuestion(packet: Buffer): DnsQuestion {
@@ -341,6 +342,8 @@ export class ClusterDnsServer {
   private forwardConfig: DnsForwardConfig = { stubDomains: [] };
   private udpServers: DatagramSocket[] = [];
   private tcpServers: TcpServer[] = [];
+  private readonly tcpClients = new Map<TcpSocket, string>();
+  private activeForwards = 0;
 
   constructor(private readonly api: KubernetesApiClient, private readonly options: ClusterDnsServerOptions) {
     this.clusterDomain = (options.clusterDomain ?? "cluster.local").replace(/^\.|\.$/g, "").toLowerCase();
@@ -361,7 +364,8 @@ export class ClusterDnsServer {
       query.writeUInt16BE(1, 4);
       query.writeUInt16BE(DNS_TYPES.NS, 13);
       query.writeUInt16BE(1, 15);
-      return matchesResponse(query, await this.forwardUdp(query, resolver, 1_000));
+      await this.forwardUdp(query, resolver, 1_000);
+      return true;
     }, options.forwardPolicy);
     this.forwardConfigPath = options.forwardConfigMap === undefined ? undefined : dnsConfigMapPath(options.forwardConfigMap);
     this.port = options.port ?? 53;
@@ -510,6 +514,7 @@ export class ClusterDnsServer {
   close(): void {
     for (const udp of this.udpServers) udp.close();
     for (const tcp of this.tcpServers) tcp.close();
+    for (const socket of this.tcpClients.keys()) socket.destroy();
     this.udpServers = [];
     this.tcpServers = [];
     this.localCache.clear();
@@ -539,12 +544,25 @@ export class ClusterDnsServer {
   }
 
   private async watchResource(path: string, cache: Map<string, KubernetesObject>, signal: AbortSignal): Promise<void> {
+    const reported = new Set<string>();
+    const report = (error: unknown): void => {
+      // An expired revision is routine: the next list replaces it.
+      if (signal.aborted || (error instanceof KubernetesApiError && error.statusCode === 410)) return;
+      const failure = `${String(error)} ${error instanceof Error ? String(error.cause) : ""}`;
+      if (reported.has(failure)) return;
+      reported.add(failure);
+      console.error(`Cluster DNS answers may be outdated, the watch of ${path} failed and will retry`, error);
+    };
     while (!signal.aborted) {
       try {
         const resourceVersion = await this.refreshCache(path, cache, signal);
         const query: Record<string, string> = resourceVersion === undefined ? {} : { resourceVersion };
         try {
-          for await (const event of this.api.watch(path, query, signal, { restartOnExpired: true })) {
+          for await (const event of this.api.watch(path, query, signal, {
+            restartOnExpired: true, replayLastRevision: Boolean(resourceVersion), onRetry: report,
+          })) {
+            // Any event, bookmarks included, proves that the watch works again. A list alone does not.
+            reported.clear();
             const key = objectKey(event.object);
             if (key === undefined) continue;
             if (this.affectsLocalCache(cache) && ["ADDED", "MODIFIED", "DELETED"].includes(event.type)) {
@@ -572,7 +590,8 @@ export class ClusterDnsServer {
           if (cache === this.pods) this.clientAccess.replacePods([]);
         }
         if (!signal.aborted) throw new Error("cluster DNS watch ended");
-      } catch {
+      } catch (error) {
+        report(error);
         if (cache === this.pods) this.clientAccess.replacePods([]);
         if (signal.aborted) return;
         await new Promise<void>((resolvePromise) => {
@@ -590,6 +609,11 @@ export class ClusterDnsServer {
   }
 
   private async handleMessage(packet: Buffer, overTcp: boolean, remoteAddress: string | undefined): Promise<Buffer | undefined> {
+    // Answering a response, or a packet too short to tell, would let two servers
+    // keep each other busy forever with a single spoofed datagram.
+    if (packet.byteLength < 12 || (packet.readUInt16BE(2) & 0x8000) !== 0) return undefined;
+    if ((packet.readUInt16BE(2) & 0x7800) !== 0) return this.errorResponse(packet, 4);
+    if (packet.readUInt16BE(6) > 1 || packet.readUInt16BE(8) > 1 || packet.readUInt16BE(10) > 2) return this.errorResponse(packet, 1);
     let question: DnsQuestion;
     try {
       question = readQuestion(packet);
@@ -1017,14 +1041,32 @@ export class ClusterDnsServer {
   }
 
   private errorResponse(packet: Buffer, responseCode: number): Buffer {
-    const id = packet.byteLength >= 2 ? packet.readUInt16BE(0) : 0;
     const response = Buffer.alloc(12);
-    response.writeUInt16BE(id, 0);
-    response.writeUInt16BE(0x8000 | responseCode, 2);
+    response.writeUInt16BE(packet.readUInt16BE(0), 0);
+    response.writeUInt16BE(0x8000 | (packet.readUInt16BE(2) & 0x7900) | responseCode, 2);
     return response;
   }
 
   private async forward(packet: Buffer, overTcp: boolean, configured?: ResolverAddress[]): Promise<Buffer> {
+    // Each exchange holds a socket until the upstream answers or times out.
+    if (this.activeForwards >= MAX_CONCURRENT_FORWARDS) {
+      return this.localResponse(packet, readQuestion(packet), { answers: [], responseCode: 5 }, overTcp);
+    }
+    this.activeForwards += 1;
+    try {
+      // The client knows its own query ID, so a fresh one keeps it from
+      // spoofing upstream answers into the shared cache.
+      const query = Buffer.from(packet);
+      query.writeUInt16BE(randomInt(65_536), 0);
+      const response = Buffer.from(await this.exchange(query, overTcp, configured));
+      response.writeUInt16BE(packet.readUInt16BE(0), 0);
+      return response;
+    } finally {
+      this.activeForwards -= 1;
+    }
+  }
+
+  private async exchange(packet: Buffer, overTcp: boolean, configured?: ResolverAddress[]): Promise<Buffer> {
     const dnsService = this.services.get("kube-system/kube-dns");
     const dnsSpec = record(dnsService?.spec) ?? {};
     const clusterIps = new Set([
@@ -1072,12 +1114,7 @@ export class ClusterDnsServer {
       }
     }
     if (truncated !== undefined && !overTcp) return fitForwardedUdpResponse(packet, truncated);
-    try {
-      const question = readQuestion(packet);
-      return this.localResponse(packet, question, { answers: [], responseCode: 2 }, overTcp);
-    } catch {
-      return this.errorResponse(packet, 2);
-    }
+    return this.localResponse(packet, readQuestion(packet), { answers: [], responseCode: 2 }, overTcp);
   }
 
   private forwardUdp(packet: Buffer, resolver: ResolverAddress, timeoutMs = 2_000): Promise<Buffer> {
@@ -1098,7 +1135,8 @@ export class ClusterDnsServer {
         else reject(new Error("upstream DNS returned an empty response"));
       };
       socket.once("error", (error) => finish(error));
-      socket.once("message", (message) => finish(undefined, message));
+      // Stray and spoofed datagrams must not end the wait for the real answer.
+      socket.on("message", (message) => { if (matchesResponse(packet, message)) finish(undefined, message); });
       socket.connect(resolver.port ?? 53, resolver.address, () => {
         if (finished) return;
         socket.send(packet, (error) => { if (error !== null) finish(error); });
@@ -1140,25 +1178,47 @@ export class ClusterDnsServer {
   }
 
   private handleTcpConnection(socket: TcpSocket): void {
+    socket.on("error", () => undefined);
+    const address = socket.remoteAddress ?? "";
+    let held = 0;
+    for (const client of this.tcpClients.values()) if (client === address) held += 1;
+    if (this.tcpClients.size >= MAX_TCP_CLIENTS || held >= MAX_TCP_CLIENTS_PER_ADDRESS) {
+      socket.destroy();
+      return;
+    }
+    this.tcpClients.set(socket, address);
+    // The deadline covers a whole exchange. Neither a query sent byte by byte
+    // nor a client that never reads its answers can hold the connection.
+    const deadline = setTimeout(() => socket.destroy(), TCP_IDLE_MS);
+    socket.once("close", () => {
+      clearTimeout(deadline);
+      this.tcpClients.delete(socket);
+    });
     let buffer = Buffer.alloc(0);
-    let pending = Promise.resolve();
-    socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-      while (buffer.byteLength >= 2) {
+    const answerQueries = async (): Promise<void> => {
+      while (!socket.destroyed && buffer.byteLength >= 2) {
         const length = buffer.readUInt16BE(0);
         if (buffer.byteLength < length + 2) break;
         const packet = buffer.subarray(2, length + 2);
         buffer = buffer.subarray(length + 2);
-        pending = pending.then(async () => {
-          const response = await this.handleMessage(packet, true, socket.remoteAddress);
-          if (response === undefined || socket.destroyed) return;
-          const frame = Buffer.alloc(2 + response.byteLength);
-          frame.writeUInt16BE(response.byteLength, 0);
-          response.copy(frame, 2);
-          socket.write(frame);
-        }).catch(() => { socket.destroy(); });
+        const response = await this.handleMessage(packet, true, address);
+        // Empty and unanswerable messages would otherwise renew the deadline.
+        if (response === undefined) { socket.destroy(); return; }
+        const frame = Buffer.alloc(2 + response.byteLength);
+        frame.writeUInt16BE(response.byteLength, 0);
+        response.copy(frame, 2);
+        await new Promise<void>((resolvePromise, reject) => {
+          socket.write(frame, (error) => { if (error) reject(error); else resolvePromise(); });
+        });
+        deadline.refresh();
       }
+      socket.resume();
+    };
+    socket.on("data", (chunk: Buffer) => {
+      // Reading stops while a query is answered, which bounds pipelined queries.
+      socket.pause();
+      buffer = Buffer.concat([buffer, chunk]);
+      answerQueries().catch(() => socket.destroy());
     });
-    socket.on("error", () => undefined);
   }
 }

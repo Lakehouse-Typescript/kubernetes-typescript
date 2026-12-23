@@ -96,7 +96,7 @@ test("health and metrics reflect shutdown, storage and read methods", async () =
   f.shutdown();
   await assert.rejects(f.request("/readyz"), (error: unknown) => error instanceof ApiError && /terminating/.test(error.message));
   assert.equal((await f.request("/livez")).response.statusCode, 200);
-  await assert.rejects(f.request("/healthz/extra"), (error: unknown) => error instanceof ApiError && error.reason === "MethodNotAllowed");
+  await assert.rejects(f.request("/healthz/extra"), (error: unknown) => error instanceof ApiError && error.reason === "NotFound");
   assert.equal((await f.request("/unhandled")).handled, false);
 });
 
@@ -105,7 +105,7 @@ test("OpenID discovery serves enabled documents and enforces read methods", asyn
     openIdDiscoveryEnabled: true,
     openIdConfiguration: () => ({ issuer: "https://issuer.example.test" }),
     jsonWebKeySet: () => ({ keys: [{ kid: "current" }] }),
-  } as NonNullable<Options["serviceAccountTokens"]>;
+  } as unknown as NonNullable<Options["serviceAccountTokens"]>;
   const f = fixture(serviceAccountTokens);
   const discovery = (await f.request("/.well-known/openid-configuration")).response;
   assert.equal(discovery.statusCode, 200);

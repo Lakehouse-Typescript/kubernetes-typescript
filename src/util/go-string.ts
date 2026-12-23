@@ -1,5 +1,8 @@
+const escapes: Record<string, string> = { "\x07": "\\a", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\\": "\\\\", '"': '\\"' };
+const unescaped = /^[ !#-[\]-~]*$/;
+
 export function goQuote(value: string): string {
-  const escapes: Record<string, string> = { "\x07": "\\a", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\\": "\\\\", '"': '\\"' };
+  if (unescaped.test(value)) return '"' + value + '"';
   let result = '"';
   for (const character of value) {
     const code = character.codePointAt(0)!;

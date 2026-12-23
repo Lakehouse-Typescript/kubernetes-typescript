@@ -95,7 +95,7 @@ test("resource claim reconciliation exits when APIs are missing and skips incomp
     spec: { resourceClaims: [{ name: "device", resourceClaimTemplateName: "template" }] } });
   await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "deleting", namespace: "ns", uid: "pod", deletionTimestamp: "2026-12-01T00:00:00Z" },
     spec: { resourceClaims: [{ name: "device", resourceClaimTemplateName: "template" }] } });
-  await new ResourceClaimController(store, partialRegistry).reconcileOnce("ns");
+  await (new ResourceClaimController(store, partialRegistry) as unknown as { reconcileOnce(namespace?: string): Promise<void> }).reconcileOnce("ns");
   assert.equal((await store.list(claims, "ns")).items.length, 0);
   assert.equal((await store.get(groupResource, "ns", podGroups.metadata.name!))?.status, undefined);
   await store.close();
@@ -159,7 +159,7 @@ test("resource claim reconciliation reports PodGroup and Pod creation failures",
   assert.equal(errors.length, 1);
   assert.match(String(errors[0]), /PodGroup claim write failed/);
   assert.equal((await store.get(groups, "ns", group.metadata.name!))?.status, undefined);
-  const podStatuses = (await store.get(pods, "ns", pod.metadata.name!))?.status?.resourceClaimStatuses;
+  const podStatuses = (await store.get(pods, "ns", pod.metadata.name!))?.status?.resourceClaimStatuses as Array<Record<string, unknown>> | undefined;
   assert.equal(podStatuses?.length, 1);
   assert.equal(podStatuses?.[0]?.name, "private");
   assert.match(String(podStatuses?.[0]?.resourceClaimName), /^pod-private-/);

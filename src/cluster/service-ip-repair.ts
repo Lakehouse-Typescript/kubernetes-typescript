@@ -76,6 +76,11 @@ export class ServiceIPRepair {
       this.store.list(this.services), this.store.list(this.addresses), this.store.list(this.cidrs),
     ]);
     const networks = cidrs.items.flatMap(serviceCIDRNetworks);
+    // One object that cannot be repaired is reported after the pass and must not keep the others broken.
+    let failure: { error: unknown } | undefined;
+    const attempt = async (operation: () => Promise<void>): Promise<void> => {
+      try { await this.ignoreRaces(operation); } catch (error) { failure ??= { error }; }
+    };
     const byAddress = new Map(addresses.items.map((address) => [address.metadata.name, address]));
     const byService = new Map(services.items.map((service) =>
       [serviceKey(service.metadata.namespace ?? "", service.metadata.name ?? ""), service]));
@@ -87,7 +92,7 @@ export class ServiceIPRepair {
         return !networks.some((network) => containsAddress(network, ip)) ||
           address === undefined || !referencesService(address, service) || !correctLabels(address, ip);
       });
-      if (needsRepair) await this.ignoreRaces(() => this.syncService(namespace, name, networks));
+      if (needsRepair) await attempt(() => this.syncService(namespace, name, networks));
     }
     for (const address of addresses.items) {
       const ip = address.metadata.name;
@@ -95,9 +100,10 @@ export class ServiceIPRepair {
       const parent = parentService(address);
       const service = parent === undefined ? undefined : byService.get(serviceKey(parent.namespace, parent.name));
       if (service === undefined || !serviceIPs(service).includes(ip)) {
-        await this.ignoreRaces(() => this.syncAddress(ip));
+        await attempt(() => this.syncAddress(ip));
       }
     }
+    if (failure !== undefined) throw (failure as { error: unknown }).error;
   }
 
   async run(signal: AbortSignal): Promise<void> {

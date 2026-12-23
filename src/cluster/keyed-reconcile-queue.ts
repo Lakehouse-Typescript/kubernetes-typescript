@@ -79,7 +79,7 @@ export class KeyedReconcileQueue {
         if (this.dirty.has(key)) {
           this.ready.add(key);
         } else if (failed) {
-          const delay = Math.min(250 * 2 ** Math.min((this.failures.get(key) ?? 1) - 1, 5), 5_000);
+          const delay = Math.min(250 * 2 ** Math.min(this.failures.get(key)! - 1, 5), 5_000);
           this.retries.set(key, setTimeout(() => {
             this.retries.delete(key);
             this.request(key);

@@ -46,7 +46,7 @@ function pod(): KubernetesObject {
 }
 
 test("only successful non-restartable init containers are ready after termination", async () => {
-  const instance = Object.create(PodRuntimeReconciler.prototype) as {
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { probeStates: new Map() }) as unknown as {
     applyProbes(pod: KubernetesObject, container: Record<string, unknown>, outcome: Record<string, unknown>,
       previous: undefined, ip: string, init: boolean): Promise<{ status: { ready: boolean; started: boolean } }>;
   };
@@ -129,7 +129,7 @@ test("short graceful termination runs preStop and preserves the minimum shutdown
     ] };
     const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
       activePods: new Map([["uid", current]]), hostIp: "192.0.2.1", hostIps: ["192.0.2.1"],
-      probeStates: new Map(), csiVolumeReportsByPod: new Map(), volumeSetupFailures: new Map(),
+      probeStates: new Map(), retryStates: new Map(), csiVolumeReportsByPod: new Map(), volumeSetupFailures: new Map(),
       cri: {
         async listPodSandboxes() { return { items: [{ id: "sandbox" }] }; },
         async listContainers() { return { containers: [{ id: "container", state: "CONTAINER_RUNNING", metadata: { name: "web" } }] }; },
@@ -379,7 +379,7 @@ test("Pod reconciliation skips incomplete identities, missing specs, and Pods on
     await instance.reconcilePod(incomplete);
   }
   const missingSpec = pod();
-  missingSpec.spec = null;
+  missingSpec.spec = null as unknown as undefined;
   await instance.reconcilePod(missingSpec);
   const otherNode = pod();
   (otherNode.spec as Record<string, unknown>).nodeName = "node-2";
@@ -423,4 +423,15 @@ test("volume setup failures report named containers and skip incomplete entries"
     name: "web", ready: false, started: false, restartCount: 0, image: "", imageID: "",
     state: { waiting: { reason: "PodInitializing", message: "" } },
   }]);
+});
+
+test("raw volume setup failures retain their message", async () => {
+  const state = runtime();
+  Object.assign(state.instance, { volumeManager: { async prepare() { throw "volume setup pending"; } }, recordPodWarningEvent() {} });
+
+  await state.instance.reconcilePod(pod());
+
+  assert.equal((state.instance as unknown as { volumeSetupFailures: Map<string, string> }).volumeSetupFailures.get("uid"),
+    "volume setup pending");
+  assert.equal(state.statuses.at(-1)?.phase, "Pending");
 });

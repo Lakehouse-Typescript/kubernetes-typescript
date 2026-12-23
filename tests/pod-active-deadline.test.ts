@@ -55,7 +55,7 @@ test("deadline polling schedules only expired active Pods without a reconciliati
   const scheduled: string[] = [];
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     activePods: new Map(pods.map((item) => [item.metadata.uid, item])),
-    reconciliations: new Map([["default/busy/busy", Promise.resolve()]]),
+    reconciliations: new Map([["default/busy/busy", Promise.resolve()]]), reconciliationControllers: new Map(),
     async reconcile(item: KubernetesObject) { scheduled.push(String(item.metadata.uid)); },
   }) as unknown as { enforceActiveDeadlines(signal?: AbortSignal): void };
   instance.enforceActiveDeadlines();

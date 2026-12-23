@@ -1,4 +1,4 @@
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
 
 export interface OwnerReference {
   apiVersion: string;
@@ -72,7 +72,7 @@ export interface KubernetesStatus {
 }
 
 export function cloneObject<T>(value: T): T {
-  return clonePlainObject(value);
+  return copyPlainObject(value);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

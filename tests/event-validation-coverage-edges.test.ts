@@ -28,7 +28,7 @@ function eventV1(overrides: Partial<KubernetesObject> = {}): KubernetesObject {
 
 function fields(error: unknown): string[] {
   assert.ok(error instanceof ApiError);
-  return error.details.causes?.map((cause) => cause.field) ?? [];
+  return error.details.causes?.map((cause) => cause.field ?? "") ?? [];
 }
 
 test("Event validation distinguishes malformed timestamps and namespace defaults", () => {

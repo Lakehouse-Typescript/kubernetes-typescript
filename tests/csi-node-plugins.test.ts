@@ -11,6 +11,9 @@ import type { KubernetesObject } from "../src/api/types.js";
 import { CsiNodeDriver, CsiNodePluginManager, type CsiDriverInfo } from "../src/node/csi-node-plugins.js";
 import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 
+type UnaryCall = grpc.ServerUnaryCall<{ plugin_registered?: boolean }, object>;
+type UnaryCallback = grpc.sendUnaryData<object>;
+
 function definition(path: string, service: string): grpc.ServiceDefinition {
   return protoLoader.loadSync(fileURLToPath(new URL(path, import.meta.url)), { keepCase: true })[service] as grpc.ServiceDefinition;
 }
@@ -40,28 +43,28 @@ async function mockCsiPlugin(directory: string, options: MockCsiPluginOptions = 
   const notifications: boolean[] = [];
   let infoCalls = 0;
   server.addService(definition("../upstream/v1.37/kubelet-pluginregistration/v1/api.proto", "pluginregistration.Registration"), {
-    getInfo: (_call, callback) => {
+    getInfo: (_call: UnaryCall, callback: UnaryCallback) => {
       infoCalls += 1;
       callback(null, {
         type: "CSIPlugin", name: "storage.example.com", endpoint, supported_versions: ["1.0.0"],
         ...options.registration,
       });
     },
-    notifyRegistrationStatus: (call, callback) => {
+    notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => {
       notifications.push(call.request.plugin_registered as boolean);
       callback(null, {});
     },
   });
   server.addService(definition("../upstream/v1.37/csi/csi.proto", "csi.v1.Identity"), {
-    getPluginInfo: (_call, callback) => callback(null, { name: options.pluginName ?? "storage.example.com", vendor_version: "1.0" }),
+    getPluginInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { name: options.pluginName ?? "storage.example.com", vendor_version: "1.0" }),
   });
   server.addService(definition("../upstream/v1.37/csi/csi.proto", "csi.v1.Node"), {
-    nodeGetInfo: (_call, callback) => callback(null, {
+    nodeGetInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, {
       node_id: options.nodeId ?? "node-id",
       max_volumes_per_node: options.maxVolumesPerNode === undefined ? "12" : options.maxVolumesPerNode,
       accessible_topology: { segments: options.topology ?? { "topology.example.com/zone": "zone-a" } },
     }),
-    nodeGetCapabilities: (_call, callback) => callback(null, { capabilities: [{ rpc: { type: "STAGE_UNSTAGE_VOLUME" } }] }),
+    nodeGetCapabilities: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { capabilities: [{ rpc: { type: "STAGE_UNSTAGE_VOLUME" } }] }),
   });
   for (const socket of [endpoint, `unix://${registrationPath}`]) {
     await new Promise<void>((resolve, reject) => server.bindAsync(socket, grpc.ServerCredentials.createInsecure(),
@@ -79,16 +82,16 @@ test("CSI registration updates the node and CSINode, retries conflicts and remov
   const server = new grpc.Server();
   const notifications: boolean[] = [];
   server.addService(definition("../upstream/v1.37/kubelet-pluginregistration/v1/api.proto", "pluginregistration.Registration"), {
-    getInfo: (_call, callback) => callback(null, { type: "CSIPlugin", name: "storage.example.com", endpoint, supported_versions: ["1.0.0"] }),
-    notifyRegistrationStatus: (call, callback) => { notifications.push(call.request.plugin_registered as boolean); callback(null, {}); },
+    getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { type: "CSIPlugin", name: "storage.example.com", endpoint, supported_versions: ["1.0.0"] }),
+    notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => { notifications.push(call.request.plugin_registered as boolean); callback(null, {}); },
   });
   server.addService(definition("../upstream/v1.37/csi/csi.proto", "csi.v1.Identity"), {
-    getPluginInfo: (_call, callback) => callback(null, { name: "storage.example.com", vendor_version: "1.0" }),
+    getPluginInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { name: "storage.example.com", vendor_version: "1.0" }),
   });
   server.addService(definition("../upstream/v1.37/csi/csi.proto", "csi.v1.Node"), {
-    nodeGetInfo: (_call, callback) => callback(null, { node_id: "node-id", max_volumes_per_node: "12",
+    nodeGetInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { node_id: "node-id", max_volumes_per_node: "12",
       accessible_topology: { segments: { "topology.example.com/zone": "zone-a" } } }),
-    nodeGetCapabilities: (_call, callback) => callback(null, { capabilities: [{ rpc: { type: "STAGE_UNSTAGE_VOLUME" } }] }),
+    nodeGetCapabilities: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { capabilities: [{ rpc: { type: "STAGE_UNSTAGE_VOLUME" } }] }),
   });
   let csiNode: KubernetesObject | undefined;
   const node: KubernetesObject = { apiVersion: "v1", kind: "Node", metadata: { name: "node", resourceVersion: "1", labels: { existing: "yes" } } };
@@ -224,7 +227,7 @@ test("CSI registration rejects invalid plugin identities and endpoints", async (
 });
 
 test("CSI registration updates an existing CSINode and handles empty or large capacity", async () => {
-  const cases = [
+  const cases: Array<{ maximum: number | string; expectedCount: number | undefined; topology: Record<string, string>; endpoint: string }> = [
     { maximum: 0, expectedCount: undefined, topology: {}, endpoint: "bare" },
     { maximum: "9223372036854775807", expectedCount: 2_147_483_647, topology: { "topology.example.com/zone": "zone-b" }, endpoint: "unix" },
   ];
@@ -301,7 +304,7 @@ test("CSI node driver handles unsupported methods, cancellation and repeated clo
 
   let cancelled = false;
   const pendingClient = {
-    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, _callback: grpc.requestCallback<object>) => ({
+    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, _callback: (error?: Error, response?: object) => void) => ({
       cancel() { cancelled = true; },
     }),
     close() {},
@@ -340,7 +343,7 @@ test("CSI node driver handles unsupported methods, cancellation and repeated clo
   await assert.rejects(new CsiNodeDriver(info, throwingClient as never, 100).call("NodeGetInfo", {}), /synchronous RPC failure/);
 
   const callbackClient = {
-    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, callback: grpc.requestCallback<object>) => {
+    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, callback: (error?: Error, response?: object) => void) => {
       callback(new Error("RPC failed"), undefined);
       callback(undefined, undefined);
       return { cancel() {} };
@@ -350,7 +353,7 @@ test("CSI node driver handles unsupported methods, cancellation and repeated clo
   await assert.rejects(new CsiNodeDriver(info, callbackClient as never, 100).call("NodeGetInfo", {}), /RPC failed/);
 
   const emptyClient = {
-    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, callback: grpc.requestCallback<object>) => {
+    NodeGetInfo: (_request: object, _metadata: grpc.Metadata, _options: grpc.CallOptions, callback: (error?: Error, response?: object) => void) => {
       callback(undefined, undefined);
       return { cancel() {} };
     },
@@ -565,7 +568,7 @@ test("CSI socket removal tolerates missing CSINodes and reports cleanup failures
       }
       if (removal === "missing") assert.equal(csiPatches, 1);
       if (removal === "conflict") assert.deepEqual(csiNode.spec?.drivers, []);
-      if (removal === "get-failure" || removal === "patch-failure") assert.equal(csiNode.spec?.drivers?.length, 1);
+      if (removal === "get-failure" || removal === "patch-failure") assert.equal((csiNode.spec?.drivers as unknown[] | undefined)?.length, 1);
     } finally {
       manager.close();
       plugin.server.forceShutdown();

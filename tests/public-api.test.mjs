@@ -17,3 +17,9 @@ test("public subpaths start an embedded API server on an allocated port", async 
   assert.ok(server.address.port > 0);
   assert.equal(typeof server.store.currentRevision, "function");
 });
+
+test("the package root exposes the embedded server and storage APIs", async () => {
+  const root = await import("kubernetes-typescript");
+  assert.equal(root.startApiServer, startApiServer);
+  assert.equal(root.MemoryObjectStore, MemoryObjectStore);
+});

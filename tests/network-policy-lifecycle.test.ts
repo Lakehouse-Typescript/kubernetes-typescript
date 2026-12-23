@@ -111,6 +111,164 @@ test("NetworkPolicy protects local Pods before startup and releases stale overla
   await assert.rejects(agent.protectPod(pod, ["10.0.0.4"], controller.signal));
 });
 
+test("NetworkPolicy handles default Pod namespaces and fingerprints unlabeled namespace updates", async () => {
+  const api = new PolicyApi();
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  const controller = new AbortController();
+  await agent.initialize(controller.signal);
+  await assert.rejects(agent.protectPod({
+    ...pod,
+    metadata: { ...pod.metadata, namespace: undefined },
+  }, []), /no Pod IP/);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    api.listeners.get(paths.namespaces)?.({ type: "MODIFIED", object: namespace });
+    await waitFor(() => api.listeners.has(paths.namespaces));
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy Pod startup checks default namespaces and skips policies from other namespaces", async () => {
+  const api = new PolicyApi();
+  api.snapshots.set(paths.policies, { metadata: { resourceVersion: "1" }, items: [
+    {
+      ...policy,
+      metadata: { name: "default-policy" },
+      spec: { podSelector: { matchLabels: { app: "other" } } },
+    },
+    {
+      ...policy,
+      metadata: { name: "other-policy", namespace: "other" },
+      spec: undefined,
+    },
+  ] });
+  const snapshots: KubernetesObject[][] = [];
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync(_policies, _namespaces, pods) { snapshots.push(structuredClone(pods)); } },
+  });
+  await agent.initialize(new AbortController().signal);
+  const podWithoutNamespace = { ...pod, metadata: { ...pod.metadata, namespace: undefined } };
+  await agent.protectPod(podWithoutNamespace, []);
+  assert.equal(snapshots.at(-1)?.[0]?.metadata.namespace, undefined);
+});
+
+test("NetworkPolicy removes released UIDs missing from a fresh Pod snapshot", async () => {
+  const api = new PolicyApi();
+  const snapshots: KubernetesObject[][] = [];
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync(_policies, _namespaces, pods) { snapshots.push(pods); } },
+  });
+  await agent.releasePod("stale-uid");
+  await agent.initialize(new AbortController().signal);
+  assert.ok(snapshots.at(-1)?.some((item) => item.metadata.uid === "web-uid"));
+});
+
+test("NetworkPolicy agent starts watches without a prior snapshot and honors aborted initialization", async () => {
+  const api = new PolicyApi();
+  let syncCalls = 0;
+  const backend: NetworkPolicyBackend = { async sync() { syncCalls += 1; } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  const controller = new AbortController();
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    assert.deepEqual(api.queries.get(paths.policies), {});
+  } finally {
+    controller.abort();
+    await running;
+  }
+
+  const aborted = new AbortController();
+  aborted.abort();
+  const canceledAgent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await canceledAgent.initialize(aborted.signal);
+  assert.equal(syncCalls, 0);
+});
+
+test("NetworkPolicy refreshes overlays for Pods without UIDs and leaves unchanged protected Pods alone", async () => {
+  const api = new PolicyApi();
+  const snapshots: KubernetesObject[][] = [];
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync(_policies, _namespaces, pods) { snapshots.push(structuredClone(pods)); } },
+  });
+  const controller = new AbortController();
+  await agent.initialize(controller.signal);
+  await agent.protectPod(pod, ["10.0.0.1"]);
+  await agent.protectPod({ ...pod, metadata: { ...pod.metadata, name: "bare", uid: "bare-uid" }, spec: undefined }, ["10.0.0.2"]);
+  assert.equal(snapshots.at(-1)?.some((item) => item.metadata.uid === "bare-uid"), true);
+  const protectedSnapshotCount = snapshots.length;
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const withoutUid: KubernetesObject = {
+      apiVersion: "v1", kind: "Pod", metadata: { name: "no-uid", namespace: "default", labels: { app: "client" } },
+      spec: { nodeName: "worker" }, status: { podIP: "10.0.0.3" },
+    };
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: withoutUid });
+    await waitFor(() => api.listeners.has(paths.pods));
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: withoutUid });
+    await waitFor(() => api.listeners.has(paths.pods));
+    api.listeners.get(paths.pods)?.({ type: "MODIFIED", object: pod });
+    await waitFor(() => api.listeners.has(paths.pods));
+    api.listeners.get(paths.pods)?.({ type: "DELETED", object: pod });
+    await waitFor(() => api.listeners.has(paths.pods));
+    assert.equal(snapshots.length, protectedSnapshotCount + 2);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy coalesced sync skips a backend call after every caller is canceled", async () => {
+  const api = new PolicyApi();
+  let syncCalls = 0;
+  const backend: NetworkPolicyBackend = { async sync() { syncCalls += 1; } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(new AbortController().signal);
+  const first = new AbortController(), second = new AbortController();
+  const one = { ...pod, metadata: { ...pod.metadata, name: "one", uid: "one" } };
+  const two = { ...pod, metadata: { ...pod.metadata, name: "two", uid: "two" } };
+  const pending = [agent.protectPod(one, ["10.0.0.4"], first.signal), agent.protectPod(two, ["10.0.0.5"], second.signal)];
+  first.abort();
+  second.abort();
+  assert.deepEqual((await Promise.allSettled(pending)).map((result) => result.status), ["rejected", "rejected"]);
+  assert.equal(syncCalls, 1);
+});
+
+test("NetworkPolicy watch yields after 256 bookmark events and checks shutdown", async () => {
+  const api = new PolicyApi();
+  api.versionEvents = false;
+  const controller = new AbortController();
+  const originalSetImmediate = globalThis.setImmediate;
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    for (let index = 0; index < 256; index++) {
+      await waitFor(() => api.listeners.has(paths.policies));
+      api.listeners.get(paths.policies)?.({
+        type: "BOOKMARK",
+        object: { metadata: { resourceVersion: String(index + 4) } } as KubernetesObject,
+      });
+      if (index === 255) {
+        globalThis.setImmediate = ((...args: Parameters<typeof setImmediate>) => {
+          controller.abort();
+          return originalSetImmediate(...args);
+        }) as typeof setImmediate;
+      }
+    }
+    await running;
+  } finally {
+    globalThis.setImmediate = originalSetImmediate;
+    controller.abort();
+    await running;
+  }
+});
+
 test("NetworkPolicy watches changes and retains allocated addresses when Pod metadata changes", async () => {
   const api = new PolicyApi();
   const snapshots: KubernetesObject[][] = [];
@@ -428,4 +586,293 @@ test("NetworkPolicy watch retry wait ends when the agent is aborted", async (con
   } finally {
     controller.abort();
   }
+});
+
+test("NetworkPolicy exits a failed relist reconciliation after shutdown", async (context) => {
+  context.mock.method(console, "error", () => undefined);
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  let syncCalls = 0;
+  const backend: NetworkPolicyBackend = { async sync() {
+    syncCalls += 1;
+    if (syncCalls === 2) {
+      controller.abort();
+      throw new Error("relist reconciliation failed");
+    }
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  await waitFor(() => api.listeners.size === 3);
+  api.listeners.get(paths.policies)?.(undefined);
+  await running;
+  assert.equal(syncCalls, 2);
+});
+
+test("NetworkPolicy exits a relist after the API aborts during a failed list", async (context) => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  const originalList = api.list.bind(api);
+  let failRelist = false;
+  context.mock.method(api, "list", async (path: string) => {
+    if (failRelist && path === paths.policies) {
+      controller.abort();
+      throw new Error("relist list failed");
+    }
+    return originalList(path);
+  });
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  const running = agent.run(controller.signal);
+  await waitFor(() => api.listeners.size === 3);
+  failRelist = true;
+  api.listeners.get(paths.policies)?.(undefined);
+  await running;
+});
+
+test("NetworkPolicy watch contains state-update errors and continues after a relist", async (context) => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  const messages: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => { messages.push(args); });
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const spec: Record<string, unknown> = { ...(policy.spec as Record<string, unknown>) };
+    spec.cycle = spec;
+    api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: { ...policy, spec } });
+    await waitFor(() => messages.some((args) => args[0] === "NetworkPolicy state update failed"));
+    await waitFor(() => (api.watchCalls.get(paths.policies) ?? 0) >= 2);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy exits a watch when the API aborts during a yielded event", async () => {
+  const controller = new AbortController();
+  const api = {
+    async list() { return { metadata: { resourceVersion: "1" }, items: [] }; },
+    async *watch(path: string): AsyncGenerator<KubernetesWatchEvent> {
+      if (path === paths.policies) {
+        controller.abort();
+        yield { type: "BOOKMARK", object: { metadata: { resourceVersion: "2" } } };
+        return;
+      }
+      if (!controller.signal.aborted) {
+        await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+    },
+  };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.run(controller.signal);
+  assert.equal(controller.signal.aborted, true);
+});
+
+test("NetworkPolicy ignores update errors raised after watch shutdown", async () => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const spec = { toJSON() {
+      controller.abort();
+      throw new Error("state update interrupted");
+    } };
+    api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: { ...policy, spec } });
+    await running;
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy skips watch synchronization when an update aborts mid-fingerprint", async () => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  let syncCalls = 0;
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync() { syncCalls += 1; } },
+  });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    const spec = { toJSON: () => {
+      controller.abort();
+      return { podSelector: { matchLabels: { app: "web" } }, policyTypes: ["Egress"] };
+    } };
+    api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: { ...policy, spec } });
+    await running;
+    assert.equal(syncCalls, 1);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy watch retry wait resolves when logging aborts the agent", async (context) => {
+  const api = new PolicyApi();
+  api.watchFailures.set(paths.policies, [new Error("temporary watch failure")]);
+  const controller = new AbortController();
+  context.mock.method(console, "error", (...args: unknown[]) => {
+    if (args[0] === "NetworkPolicy watch failed") controller.abort();
+  });
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  await agent.run(controller.signal);
+  assert.equal(controller.signal.aborted, true);
+});
+
+test("NetworkPolicy suppresses reconciliation errors after aborting an in-flight watch sync", async () => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  let syncCalls = 0;
+  let rejectSync!: (error: Error) => void;
+  let markSyncStarted!: () => void;
+  const syncStarted = new Promise<void>((resolve) => { markSyncStarted = resolve; });
+  const backend: NetworkPolicyBackend = { async sync() {
+    syncCalls += 1;
+    if (syncCalls === 2) {
+      markSyncStarted();
+      await new Promise<void>((_resolve, reject) => { rejectSync = reject; });
+    }
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  await waitFor(() => api.listeners.size === 3);
+  const changed = { ...policy, spec: { ...policy.spec, policyTypes: ["Ingress", "Egress"] } };
+  api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: changed });
+  await syncStarted;
+  controller.abort();
+  rejectSync(new Error("backend rejected during shutdown"));
+  await running;
+  assert.equal(syncCalls, 2);
+});
+
+test("NetworkPolicy exits when a failed watch is aborted before retry", async () => {
+  const controller = new AbortController();
+  const api = {
+    async list() { return { metadata: { resourceVersion: "1" }, items: [] }; },
+    async *watch(path: string, _query: Record<string, string>, signal: AbortSignal): AsyncGenerator<KubernetesWatchEvent> {
+      if (path === paths.policies) {
+        controller.abort();
+        throw new Error("watch ended during shutdown");
+      }
+      if (!signal.aborted) {
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      yield { type: "BOOKMARK", object: { metadata: { resourceVersion: "1" } } };
+    },
+  };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.run(controller.signal);
+  assert.equal(controller.signal.aborted, true);
+});
+
+test("NetworkPolicy ignores repeated retry requests and stops an aborted retry timer", async (context) => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  let syncCalls = 0;
+  const failures: unknown[][] = [];
+  context.mock.method(console, "error", (...args: unknown[]) => {
+    if (args[0] === "NetworkPolicy watch reconciliation failed") failures.push(args);
+  });
+  const backend: NetworkPolicyBackend = { async sync() {
+    syncCalls += 1;
+    if (syncCalls === 2 || syncCalls === 3) throw new Error("temporary backend failure");
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  try {
+    await waitFor(() => api.listeners.size === 3);
+    api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: {
+      ...policy, spec: { ...policy.spec, policyTypes: ["Egress"] },
+    } });
+    await waitFor(() => failures.length === 1 && api.listeners.has(paths.policies));
+    api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: {
+      ...policy, spec: { ...policy.spec, policyTypes: ["Ingress", "Egress"] },
+    } });
+    await waitFor(() => failures.length === 2 && api.listeners.has(paths.policies));
+    controller.abort();
+    await running;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(syncCalls, 3);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test("NetworkPolicy suppresses failures from an in-flight scheduled retry after shutdown", async (context) => {
+  const api = new PolicyApi();
+  const controller = new AbortController();
+  const messages: unknown[][] = [];
+  let syncCalls = 0;
+  let markRetryStarted!: () => void;
+  let rejectRetry!: (error: Error) => void;
+  const retryStarted = new Promise<void>((resolve) => { markRetryStarted = resolve; });
+  context.mock.method(console, "error", (...args: unknown[]) => {
+    if (args[0] === "NetworkPolicy watch reconciliation failed") messages.push(args);
+  });
+  const backend: NetworkPolicyBackend = { async sync() {
+    syncCalls += 1;
+    if (syncCalls === 2) throw new Error("initial reconciliation failed");
+    if (syncCalls === 3) {
+      markRetryStarted();
+      await new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+    }
+  } };
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  await waitFor(() => api.listeners.size === 3);
+  api.listeners.get(paths.policies)?.({ type: "MODIFIED", object: {
+    ...policy, spec: { ...policy.spec, policyTypes: ["Egress"] },
+  } });
+  await waitFor(() => messages.length === 1);
+  await retryStarted;
+  controller.abort();
+  rejectRetry(new Error("scheduled retry failed during shutdown"));
+  await running;
+  assert.equal(syncCalls, 3);
+});
+
+test("NetworkPolicy restarts a coalesced sync requested as its task finishes", async () => {
+  const api = new PolicyApi();
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], {
+    backend: { async sync() {} },
+  });
+  const internal = agent as unknown as {
+    requestWatchSync(signal: AbortSignal): void;
+    sync(signal?: AbortSignal): Promise<void>;
+    watchSyncTask: Promise<void> | undefined;
+  };
+  const controller = new AbortController();
+  let completeFirstSync!: () => void;
+  let markFirstSyncStarted!: () => void;
+  const firstSyncStarted = new Promise<void>((resolve) => { markFirstSyncStarted = resolve; });
+  const firstSync = new Promise<void>((resolve) => { completeFirstSync = resolve; });
+  let syncCalls = 0;
+  internal.sync = () => {
+    syncCalls += 1;
+    if (syncCalls === 1) {
+      markFirstSyncStarted();
+      return firstSync;
+    }
+    return Promise.resolve();
+  };
+
+  internal.requestWatchSync(controller.signal);
+  await firstSyncStarted;
+  firstSync.then(() => internal.requestWatchSync(controller.signal));
+  completeFirstSync();
+  await waitFor(() => syncCalls === 2 && internal.watchSyncTask === undefined);
+  controller.abort();
+  assert.equal(syncCalls, 2);
 });

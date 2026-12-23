@@ -135,7 +135,9 @@ export class KubernetesServiceEndpoints {
     }));
     await this.upsert(endpointsResource, {
       apiVersion: "v1", kind: "Endpoints", metadata: {
-        name: "kubernetes", namespace: "default", labels: { "endpoints.kubernetes.io/managed-by": manager },
+        name: "kubernetes", namespace: "default",
+        // The slices below are written here, so the mirroring controller must not add another one.
+        labels: { "endpoints.kubernetes.io/managed-by": manager, "endpointslice.kubernetes.io/skip-mirror": "true" },
       }, subsets,
     }, "subsets", signal);
     if (sliceResource === undefined) return;

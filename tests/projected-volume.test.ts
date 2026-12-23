@@ -144,7 +144,7 @@ test("projected volumes skip empty entries and reject ambiguous or malformed sou
 });
 
 test("projected service account tokens reject empty tokens and expired timestamps", async () => {
-  let response: KubernetesObject = {};
+  let response: Record<string, unknown> = {};
   const directory = await mkdtemp(join(tmpdir(), "projected-token-errors-"));
   const api = { create: async () => response } as unknown as KubernetesApiClient;
   const manager = withoutMemoryMounts(new PodVolumeManager(api, directory, {} as CsiNodePluginManager, "node"));

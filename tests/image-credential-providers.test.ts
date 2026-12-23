@@ -160,7 +160,7 @@ process.stdout.write(JSON.stringify({
 test("credential provider configuration rejects malformed versions, patterns, durations and fields", async () => {
   const sandbox = await createProviderSandbox();
   try {
-    assert.deepEqual(await new ImageCredentialProviders().credentialsForImage({} as KubernetesApiClient, {}, image), []);
+    assert.deepEqual(await new ImageCredentialProviders().credentialsForImage({} as KubernetesApiClient, {} as KubernetesObject, image), []);
     await sandbox.writeConfig(sandbox.configValue());
     assert.throws(() => new ImageCredentialProviders(sandbox.config), /BIN_DIR is required/);
     assert.throws(() => new ImageCredentialProviders(sandbox.config, join(sandbox.directory, "missing")), /does not exist/);
@@ -394,7 +394,7 @@ test("bound credential provider tokens validate service accounts and pass select
       tokenAttributes: providerTokenAttributes(),
     })]));
     assert.deepEqual(await noAccount.credentialsForImage({} as KubernetesApiClient, podWithServiceAccount({ serviceAccountName: "" }), image), []);
-    assert.deepEqual(await noAccount.credentialsForImage({} as KubernetesApiClient, {}, image), []);
+    assert.deepEqual(await noAccount.credentialsForImage({} as KubernetesApiClient, {} as KubernetesObject, image), []);
 
     for (const incompletePod of [podWithServiceAccount({ name: "" }), podWithServiceAccount({ uid: "" })]) {
       assert.deepEqual(await provider.credentialsForImage(api, incompletePod, image), []);

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
-import { ApiServiceProxy } from "../src/server/api-service-proxy.js";
+import type { UserInfo } from "../src/auth/authentication.js";
+import { ApiServiceProxy, type ApiServiceBackendTarget } from "../src/server/api-service-proxy.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 const target = { hostname: "localhost", port: 443, servername: "backend", host: "backend", rejectUnauthorized: true };
@@ -26,7 +27,7 @@ test("remote namespace cleanup discovers resources, follows pages and deletes wi
   const proxy = await createProxy([{ group: "example.com", version: "v1" }]);
   context.mock.method(proxy, "backendTarget", async () => target);
   const requests: Array<{ path: string; method?: string; body?: Buffer; user?: string }> = [];
-  context.mock.method(proxy, "requestBody", async (_target, path, _limit, _timeout, identity, _accept, _etag, method, body) => {
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string, _limit: number, _timeout: number, identity: UserInfo | undefined, _accept: string | undefined, _etag: string | undefined, method: string | undefined, body: Buffer | undefined) => {
     requests.push({ path, ...(method === undefined ? {} : { method }), ...(body === undefined ? {} : { body }),
       ...(identity === undefined ? {} : { user: identity.username }) });
     if (path === "/apis") return response({}, 404);
@@ -84,7 +85,7 @@ test("remote scaling and metrics use the autoscaler identity and preserve confli
   const scale = { apiVersion: "autoscaling/v1", kind: "Scale", metadata: { name: "demo", namespace: "team" },
     spec: { replicas: 3 }, status: { replicas: 2 } };
   let conflict = false;
-  context.mock.method(proxy, "requestBody", async (_target, path, _limit, _timeout, identity, _accept, _etag, method, body) => {
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, path: string, _limit: number, _timeout: number, identity: UserInfo | undefined, _accept: string | undefined, _etag: string | undefined, method: string | undefined, body: Buffer | undefined) => {
     requests.push({ path, ...(identity === undefined ? {} : { user: identity.username }),
       ...(method === undefined ? {} : { method }), ...(body === undefined ? {} : { body }) });
     if (path.endsWith("/scale")) return method === "PUT" ? response({}, conflict ? 409 : 200) : response(scale);
@@ -104,19 +105,39 @@ test("remote scaling and metrics use the autoscaler identity and preserve confli
   assert.ok(requests.every((request) => request.user === "system:serviceaccount:kube-system:horizontal-pod-autoscaler"));
 });
 
+test("remote core-group resources use the core API path and version", async (context) => {
+  const proxy = await createProxy([{ group: "", version: "v2" }]);
+  context.mock.method(proxy, "backendTarget", async () => target);
+  context.mock.method(proxy, "requestBody", async () => response({ items: [{ metadata: { name: "widget" } }] }));
+  const items = await proxy.listNamespacedResource({ group: "", version: "v2", plural: "widgets", verbs: ["list"] }, "team");
+  assert.equal(items[0]?.apiVersion, "v2");
+  assert.equal(items[0]?.kind, "widgets");
+});
+
 test("remote namespace cleanup reports incomplete lists and handles unavailable deletion endpoints", async (context) => {
   const proxy = await createProxy([{ group: "example.com", version: "v1" }]);
   context.mock.method(proxy, "backendTarget", async () => target);
   const resource = { group: "example.com", version: "v1", plural: "widgets", verbs: ["list", "delete", "deletecollection"] };
-  let mode: "repeated" | "missing" | "invalid" = "repeated";
-  context.mock.method(proxy, "requestBody", async (_target, _path, _limit, _timeout, _identity, _accept, _etag, method) => {
+  let mode: "repeated" | "missing" | "continuation-missing" | "invalid" | "bad-document" = "repeated";
+  let pageCalls = 0;
+  context.mock.method(proxy, "requestBody", async (_target: ApiServiceBackendTarget, _path: string, _limit: number, _timeout: number, _identity: UserInfo | undefined, _accept: string | undefined, _etag: string | undefined, method: string | undefined) => {
     if (method === "DELETE" || mode === "missing") return response({}, 404);
+    if (mode === "continuation-missing") {
+      pageCalls++;
+      return pageCalls === 1 ? response({ metadata: { continue: "next" }, items: [] }) : response({}, 404);
+    }
     if (mode === "invalid") return response({ items: [{ metadata: { name: "other", namespace: "elsewhere" } }] });
+    if (mode === "bad-document") return response({});
     return response({ metadata: { continue: "same" }, items: [] });
   });
   await assert.rejects(proxy.listNamespacedResource(resource, "team"), /Repeated resource list continuation/);
   mode = "invalid";
   await assert.rejects(proxy.listNamespacedResource(resource, "team"), /Invalid resource metadata/);
+  mode = "bad-document";
+  await assert.rejects(proxy.listNamespacedResource(resource, "team"), /Invalid resource list/);
+  mode = "continuation-missing";
+  pageCalls = 0;
+  await assert.rejects(proxy.listNamespacedResource(resource, "team"), /Resource list became unavailable/);
   mode = "missing";
   assert.deepEqual(await proxy.listNamespacedResource(resource, "team"), []);
   assert.equal(await proxy.deleteNamespacedCollection(resource, "team"), false);
@@ -129,13 +150,15 @@ test("namespace discovery records malformed APIService versions and resource doc
     { group: "invalid..group", version: "v1" },
     { group: "bad.example", version: "v_bad" },
     { group: "stale.example", version: "v1" },
+    { group: "broken.example", version: "v1" },
     { group: "badlist.example", version: "v1" },
     { group: "malformed.example", version: "v1" },
     { group: "offline.example", version: "v1" },
     { group: "apps", version: "v1" },
   ]);
-  context.mock.method(proxy, "aggregatedRemoteVersion", async (group) => {
+  context.mock.method(proxy, "aggregatedRemoteVersion", async (group: string) => {
     if (group === "stale.example") return { version: "v1", freshness: "Stale", resources: [] };
+    if (group === "broken.example") throw new Error("backend error");
     if (group === "badlist.example") return { version: "v1", freshness: "Current", resources: {} as never };
     if (group === "malformed.example") return { version: "v1", freshness: "Current",
       resources: [{ resource: "missing-scope", verbs: ["delete"] }] };
@@ -144,6 +167,8 @@ test("namespace discovery records malformed APIService versions and resource doc
       { resource: "widgets", scope: "Namespaced", verbs: ["get", "delete"] },
       { resource: "clusters", scope: "Cluster", verbs: ["delete"] },
       { resource: "readonly", scope: "Namespaced", verbs: ["get"] },
+      { resource: "verbs-omitted", scope: "Namespaced" },
+      { resource: "verbs-null", scope: "Namespaced", verbs: null },
       { resource: "Invalid_Name", scope: "Namespaced", verbs: ["delete"] },
       { resource: "broken-verbs", scope: "Namespaced", verbs: [1] },
       null,
@@ -152,7 +177,8 @@ test("namespace discovery records malformed APIService versions and resource doc
 
   const result = await proxy.discoverNamespacedResources();
   assert.deepEqual(result.resources, [{ group: "example.com", version: "v1", plural: "widgets", verbs: ["get", "delete"] }]);
-  assert.deepEqual(result.discoveryErrors, ["Discovery failed for offline.example/v1: backend offline", "Discovery failed for stale.example/v1"]);
+  assert.deepEqual(result.discoveryErrors, ["Discovery failed for broken.example/v1: backend error",
+    "Discovery failed for offline.example/v1: backend offline", "Discovery failed for stale.example/v1"]);
   assert.deepEqual(result.parsingErrors, [
     "Invalid group version bad.example/v_bad",
     "Invalid group version invalid..group/v1",
@@ -162,6 +188,10 @@ test("namespace discovery records malformed APIService versions and resource doc
     "Invalid resource discovery for malformed.example/v1",
     "Invalid resource list for badlist.example/v1",
   ]);
+  assert.equal(await proxy.resolveScaleResource({ apiVersion: "apps/v1", kind: "Deployment" }), undefined);
+  assert.equal(await proxy.resolveScaleResource({ apiVersion: "badlist.example/v1", kind: "Widget" }), undefined);
+  await assert.rejects(proxy.resolveScaleResource({ apiVersion: "stale.example/v1", kind: "Widget" }),
+    /Discovery failed for autoscaler resource group stale.example/);
 });
 
 test("autoscaling metrics reject invalid groups and paths and report backend failures", async (context) => {
@@ -171,6 +201,12 @@ test("autoscaling metrics reject invalid groups and paths and report backend fai
   await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "//values"), /path is invalid/);
   await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "/namespaces/../values"), /path is invalid/);
   await assert.rejects(unconfigured.fetchAutoscalingMetric("custom.metrics.k8s.io", "/values"), /is not configured/);
+  await assert.rejects(unconfigured.listNamespacedResource({ group: "missing.example", version: "v1", plural: "widgets", verbs: ["list"] }, "team"),
+    /APIService no longer serves missing.example\/v1/);
+  assert.equal(await unconfigured.resolveScaleResource({ kind: "Widget" }), undefined);
+  assert.equal(await unconfigured.resolveScaleResource({ apiVersion: "example.com/v1" }), undefined);
+  assert.equal(await unconfigured.resolveScaleResource({ apiVersion: "invalid", kind: "Widget" }), undefined);
+  assert.equal(await unconfigured.resolveScaleResource({ apiVersion: "missing.example/v1", kind: "Widget" }), undefined);
 
   const proxy = await createProxy([{ group: "external.metrics.k8s.io", version: "v1beta1" }]);
   context.mock.method(proxy, "backendTarget", async () => target);

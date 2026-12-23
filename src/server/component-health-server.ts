@@ -90,6 +90,7 @@ export class ComponentHealthServer {
       server.once("error", reject);
       server.listen(this.options.port, this.options.host, () => {
         server.removeListener("error", reject);
+        server.on("error", (error) => console.error("Component health listener failed to accept a connection", error));
         resolve();
       });
     });

@@ -71,11 +71,11 @@ function covers(grantedValue: unknown, requested: PolicyRule): boolean {
 }
 
 // Kubernetes compares individual verb, group, resource and name combinations.
-export function uncoveredPolicyRules(requested: readonly unknown[], granted: readonly unknown[], includeNonResource = true): unknown[] {
+export function uncoveredPolicyRules(requested: readonly unknown[], granted: readonly unknown[]): unknown[] {
   const missing: unknown[] = [];
   for (const value of requested) {
     const rules = breakdownRule(value);
-    if (rules === undefined || (!includeNonResource && rules.some((rule) => rule.nonResourceURLs !== undefined))) {
+    if (rules === undefined) {
       missing.push(value);
       continue;
     }
@@ -86,6 +86,6 @@ export function uncoveredPolicyRules(requested: readonly unknown[], granted: rea
   return missing;
 }
 
-export function policyRulesAreSubset(requested: readonly unknown[], granted: readonly unknown[], includeNonResource = true): boolean {
-  return uncoveredPolicyRules(requested, granted, includeNonResource).length === 0;
+export function policyRulesAreSubset(requested: readonly unknown[], granted: readonly unknown[]): boolean {
+  return uncoveredPolicyRules(requested, granted).length === 0;
 }

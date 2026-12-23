@@ -11,7 +11,7 @@ function pod(kind: string, source: object) {
 }
 
 function volume(kind: string, source: object) {
-  return { metadata: { name: "pv" }, spec: { [kind]: source } };
+  return { metadata: { name: "pv" }, spec: { accessModes: ["ReadWriteOnce"], capacity: { storage: "1Gi" }, [kind]: source } };
 }
 
 function invalid(field: string) {
@@ -24,19 +24,19 @@ test("Legacy volume sources validate required fields in Pods and PersistentVolum
     ["scaleIO", "gateway"], ["quobyte", "registry"], ["storageos", "volumeName"],
   ] as const) {
     assert.throws(() => normalizeObject(pod(kind, {}), pods, "ns"), invalid(`spec.volumes[0].${kind}.${field}`));
-    assert.throws(() => normalizeObject(volume(kind, {}), volumes), invalid(`spec.${kind}.${field}`));
+    assert.throws(() => normalizeObject(volume(kind, {}), volumes, undefined), invalid(`spec.${kind}.${field}`));
   }
   assert.throws(() => normalizeObject(pod("flocker", {}), pods, "ns"), invalid("spec.volumes[0].flocker"));
-  assert.throws(() => normalizeObject(volume("flocker", { datasetName: "a/b" }), volumes), invalid("spec.flocker.datasetName"));
-  assert.throws(() => normalizeObject(volume("flocker", { datasetName: "a", datasetUUID: "b" }), volumes), invalid("spec.flocker"));
+  assert.throws(() => normalizeObject(volume("flocker", { datasetName: "a/b" }), volumes, undefined), invalid("spec.flocker.datasetName"));
+  assert.throws(() => normalizeObject(volume("flocker", { datasetName: "a", datasetUUID: "b" }), volumes, undefined), invalid("spec.flocker"));
 });
 
 test("Legacy volume validation handles addresses, namespaces and references", () => {
   assert.doesNotThrow(() => normalizeObject(pod("quobyte", { registry: "host:123,[::1]:456", volume: "data" }), pods, "ns"));
   assert.throws(() => normalizeObject(pod("quobyte", { registry: "host", volume: "data" }), pods, "ns"), invalid("spec.volumes[0].quobyte.registry"));
-  assert.throws(() => normalizeObject(volume("glusterfs", { endpoints: "ep", path: "data", endpointsNamespace: "BAD" }), volumes),
+  assert.throws(() => normalizeObject(volume("glusterfs", { endpoints: "ep", path: "data", endpointsNamespace: "BAD" }), volumes, undefined),
     invalid("spec.glusterfs.endpointsNamespace"));
-  assert.throws(() => normalizeObject(volume("storageos", { volumeName: "data", secretRef: { name: "secret" } }), volumes),
+  assert.throws(() => normalizeObject(volume("storageos", { volumeName: "data", secretRef: { name: "secret" } }), volumes, undefined),
     invalid("spec.storageos.secretRef.namespace"));
   assert.doesNotThrow(() => normalizeObject(pod("storageos", { volumeName: "data", secretRef: { name: "secret" } }), pods, "ns"));
 });

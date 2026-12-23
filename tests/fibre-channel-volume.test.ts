@@ -80,7 +80,7 @@ test("Fibre Channel sources validate identifiers and LUNs for Pods and PVs", () 
     hasField("spec.volumes[0].fc.targetWWNs"));
   assert.throws(() => normalizeObject(pod({ targetWWNs: ["5001"], lun: 256 }), pods, "ns"),
     hasField("spec.volumes[0].fc.lun"));
-  assert.throws(() => normalizeObject({ metadata: { name: "pv" }, spec: { fc: { targetWWNs: ["5001"] } } }, volumes),
+  assert.throws(() => normalizeObject({ metadata: { name: "pv" }, spec: { fc: { targetWWNs: ["5001"] } } }, volumes, undefined),
     hasField("spec.fc.lun"));
   assert.doesNotThrow(() => normalizeObject(pod({ wwids: ["3600"] }), pods, "ns"));
   assert.doesNotThrow(() => normalizeObject(pod({ targetWWNs: ["5001"], lun: 0 }), pods, "ns"));

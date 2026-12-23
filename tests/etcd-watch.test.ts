@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry } from "../src/api/resources.js";
-import { EtcdV3ObjectStore } from "../src/storage/etcd-v3-object-store.js";
+import { EtcdV3ObjectStore, WatchDecodeCache } from "../src/storage/etcd-v3-object-store.js";
 import type { StoreChange, WatchOptions } from "../src/storage/object-store.js";
 
 interface WatchMessageProcessor {
@@ -44,7 +44,7 @@ test("etcd watch reports retry failures without logging credentials", async (con
     throw new TypeError("sensitive credential", { cause: { code: "UND_ERR_INVALID_ARG" } });
   });
   try {
-    await watch.consumeWatch({ resource }, {}, controller.signal, () => controller.signal.aborted,
+    await watch.consumeWatch({ resource, includeInitialState: false }, {}, controller.signal, () => controller.signal.aborted,
       () => undefined, () => undefined, () => assert.fail("Unexpected terminal failure"));
     assert.deepEqual(errors, [["etcd watch failed; retrying", {
       resource: "configmaps", error: "TypeError", code: "UND_ERR_INVALID_ARG",
@@ -60,7 +60,7 @@ test("etcd watch accepts omitted PUT types and commits the complete response rev
   await processor().processWatchMessage(JSON.stringify({ result: { events: [
     { kv: { value: value("first"), create_revision: "10", mod_revision: "10" } },
     { type: "DELETE", kv: { mod_revision: "11" }, prev_kv: { value: value("first"), mod_revision: "10" } },
-  ] } }), { resource }, { push: (change) => { changes.push(change); return true; } }, (revision) => revisions.push(revision));
+  ] } }), { resource, includeInitialState: false }, { push: (change) => { changes.push(change); return true; } }, (revision) => revisions.push(revision));
 
   assert.deepEqual(changes.map((change) => change.type), ["ADDED", "DELETED"]);
   assert.equal(changes[1]?.object.metadata.resourceVersion, "11");
@@ -81,7 +81,7 @@ test("decoded watch revisions are reused only for the same key and revision", as
     projectLiveChange: (change) => ({ object: structuredClone(change.object),
       ...(change.previous === undefined ? {} : { previous: structuredClone(change.previous) }) }) };
   await processor().processWatchMessage(JSON.stringify({ events }), options,
-    { push: (change) => { changes.push(change); return true; } }, () => {}, () => undefined, {});
+    { push: (change) => { changes.push(change); return true; } }, () => {}, () => undefined, new WatchDecodeCache());
   assert.equal(changes[1]?.previous?.metadata.name, "b-before");
   assert.equal(changes[2]?.previous?.metadata.name, "b-older");
 });
@@ -94,12 +94,12 @@ test("a failed decode leaves the whole etcd transaction revision available for r
     { kv: { value: Buffer.from("invalid").toString("base64"), create_revision: "12", mod_revision: "12" } },
   ];
   const queue = { push: (change: StoreChange) => { changes.push(change); return true; } };
-  await assert.rejects(processor().processWatchMessage(JSON.stringify({ events }), { resource }, queue, (revision) => revisions.push(revision)));
+  await assert.rejects(processor().processWatchMessage(JSON.stringify({ events }), { resource, includeInitialState: false }, queue, (revision) => revisions.push(revision)));
   assert.equal(changes.length, 1);
-  assert.deepEqual(revisions, []);
+  assert.deepEqual<bigint[]>(revisions, []);
 
   events[1] = { kv: { value: value("second"), create_revision: "12", mod_revision: "12" } };
-  await processor().processWatchMessage(JSON.stringify({ events }), { resource }, queue, (revision) => revisions.push(revision));
+  await processor().processWatchMessage(JSON.stringify({ events }), { resource, includeInitialState: false }, queue, (revision) => revisions.push(revision));
   assert.deepEqual(revisions, [12n]);
 });
 
@@ -119,7 +119,7 @@ test("etcd watch requests a relist when a deletion cannot be reconstructed", asy
   const revisions: bigint[] = [];
   await assert.rejects(
     processor().processWatchMessage(JSON.stringify({ events: [{ type: "DELETE", kv: { mod_revision: "13" } }] }),
-      { resource }, { push: () => true }, (revision) => revisions.push(revision)),
+      { resource, includeInitialState: false }, { push: () => true }, (revision) => revisions.push(revision)),
     (error: unknown) => error instanceof ApiError && error.reason === "Gone",
   );
   assert.deepEqual(revisions, []);
@@ -130,7 +130,7 @@ test("etcd watch emits progress bookmarks without moving backwards", async () =>
   const queue = { push: (change: StoreChange) => { changes.push(change); return true; } };
   const process = processor();
   const receive = (result: object, last: bigint, allowBookmarks = true) => process.processWatchMessage(
-    JSON.stringify({ result }), { resource, allowBookmarks }, queue, (revision) => revisions.push(revision), () => last,
+    JSON.stringify({ result }), { resource, allowBookmarks, includeInitialState: false }, queue, (revision) => revisions.push(revision), () => last,
   );
   await receive({ header: { revision: "10" } }, 9n);
   await receive({ header: { revision: "8" } }, 10n);
@@ -146,27 +146,27 @@ test("etcd watch preserves previous objects for updates and relists after queue 
     kv: { value: value("updated"), create_revision: "4", mod_revision: "15" },
     prev_kv: { value: value("previous"), create_revision: "4", mod_revision: "9" },
   }] } });
-  await processor().processWatchMessage(line, { resource }, { push: (change) => { changes.push(change); return true; } },
+  await processor().processWatchMessage(line, { resource, includeInitialState: false }, { push: (change) => { changes.push(change); return true; } },
     (revision) => revisions.push(revision), () => 9n);
   assert.equal(changes[0]?.type, "MODIFIED");
   assert.equal(changes[0]?.previous?.metadata.resourceVersion, "9");
   assert.equal(changes[0]?.object.metadata.resourceVersion, "15");
   assert.deepEqual(revisions, [15n]);
   revisions.length = 0;
-  await assert.rejects(processor().processWatchMessage(line, { resource }, { push: () => false },
+  await assert.rejects(processor().processWatchMessage(line, { resource, includeInitialState: false }, { push: () => false },
     (revision) => revisions.push(revision), () => 9n), (error: unknown) => error instanceof ApiError && error.reason === "Gone");
   assert.deepEqual(revisions, []);
 });
 
 test("etcd watch reports compacted history and malformed stream messages", async () => {
   const queue = { push: () => true };
-  const receive = (line: string) => processor().processWatchMessage(line, { resource }, queue, () => assert.fail("No revision expected"), () => 1n);
+  const receive = (line: string) => processor().processWatchMessage(line, { resource, includeInitialState: false }, queue, () => assert.fail("No revision expected"), () => 1n);
   await assert.rejects(receive(JSON.stringify({ result: { canceled: true, compact_revision: "20" } })),
     (error: unknown) => error instanceof ApiError && error.reason === "Gone");
   await assert.rejects(receive(JSON.stringify({ canceled: true, cancel_reason: "stream stopped" })), /stream stopped/);
   await assert.rejects(receive("{"), /invalid watch response/);
   await assert.rejects(receive(JSON.stringify({ events: [{ type: "PUT" }] })), /invalid watch event/);
   await assert.rejects(processor().processWatchMessage(JSON.stringify({ header: { revision: "10" } }),
-    { resource, allowBookmarks: true }, { push: () => false }, () => assert.fail("No revision expected"), () => 1n),
+    { resource, allowBookmarks: true, includeInitialState: false }, { push: () => false }, () => assert.fail("No revision expected"), () => 1n),
   (error: unknown) => error instanceof ApiError && error.reason === "Gone");
 });

@@ -36,6 +36,13 @@ function nftRule(rule: string, family: 4 | 6): string {
       parts.push(`${ip} ${token === "-s" ? "saddr" : "daddr"} ${address}`);
     } else if (token === "-p") {
       const protocol = take();
+      if (protocol === "ipv6-icmp" && family === 6) {
+        if (take() !== "-m" || take() !== "icmp6" || take() !== "--icmpv6-type") throw new Error("invalid NetworkPolicy ICMPv6 match");
+        const type = take();
+        if (type !== "135" && type !== "136") throw new Error("invalid NetworkPolicy ICMPv6 type");
+        parts.push(`icmpv6 type ${type}`);
+        continue;
+      }
       if (!["tcp", "udp", "sctp"].includes(protocol)) throw new Error("invalid NetworkPolicy protocol");
       if (tokens[index] === "--dport") {
         index++;
@@ -102,7 +109,7 @@ export class LinuxNftablesNetworkPolicyBackend implements NetworkPolicyBackend {
       return table?.name === tableName && (table.family === "ip" || table.family === "ip6") ? [table.family] : [];
     });
     const script = plans.map((plan) => renderNftNetworkPolicy(plan, tables.includes(plan.family === 4 ? "ip" : "ip6"))).join("");
-    if (script !== "") await runCommand(this.binary, ["--file", "-"], { input: script });
+    if (script !== "") await runCommand(this.binary, ["--file", "-"], { input: script, inputFromFile: true });
   }
 
   async clearIfAvailable(): Promise<void> {
@@ -119,7 +126,7 @@ export class LinuxNftablesNetworkPolicyBackend implements NetworkPolicyBackend {
     });
     if (families.length === 0) return;
     const script = families.map((family) => `delete table ${family} ${tableName}\n`).join("");
-    await runCommand(this.binary, ["--file", "-"], { input: script });
+    await runCommand(this.binary, ["--file", "-"], { input: script, inputFromFile: true });
   }
 }
 

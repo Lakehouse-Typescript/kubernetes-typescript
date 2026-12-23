@@ -1,22 +1,26 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
-import { ControllerObjectIndex } from "./controller-object-index.js";
+import { ObjectReconciler } from "./reconcile-each.js";
+import { ControllerObjectIndex, isOwnerKind } from "./controller-object-index.js";
 import { record } from "../api/json.js";
 import { ApiError, isNamespaceTerminating } from "../api/errors.js";
 import { toleratesTaint } from "../api/taint-toleration.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { hasOrphanDependentsFinalizer } from "../api/finalizers.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { requestPodDeletion, type PodDeletionHandler } from "./pod-deletion.js";
+import { RetryBackoff } from "./retry-backoff.js";
+import { parallelBatch, slowStartBatch } from "./slow-start-batch.js";
 import { controllerPodTemplateHash, workloadRevisionData } from "./workload-hash.js";
 
 type RecordValue = Record<string, unknown>;
 
 const daemonSetHashLabel = "controller-revision-hash";
 const controllerRevisionHashLabel = "controller.kubernetes.io/hash";
+const failedPodInitialBackoffMs = 1_000;
+const failedPodMaximumBackoffMs = 15 * 60_000;
 const daemonSetControllerTolerations = [
   { key: "node.kubernetes.io/not-ready", effect: "NoExecute" },
   { key: "node.kubernetes.io/unreachable", effect: "NoExecute" },
@@ -165,7 +169,7 @@ function controllerReference(object: KubernetesObject | undefined): OwnerReferen
 
 function ownedByDaemonSet(object: KubernetesObject, context: DaemonSetContext): boolean {
   const reference = controllerReference(object);
-  return reference?.kind === "DaemonSet" && reference.name === context.name && reference.uid === context.uid;
+  return isOwnerKind(reference, "apps", "DaemonSet") && reference.name === context.name && reference.uid === context.uid;
 }
 
 function daemonSetReference(context: DaemonSetContext): OwnerReference {
@@ -414,10 +418,12 @@ export interface DaemonSetControllerOptions {
 
 export class DaemonSetController {
   private readonly onError: (error: unknown) => void;
+  private readonly objects: ObjectReconciler;
   private readonly resyncIntervalMs: number;
   private readonly deletePodRequest: PodDeletionHandler | undefined;
   private queue: NamespacedReconcileQueue | undefined;
   private readonly availabilityTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly failedPodBackoff = new RetryBackoff(failedPodInitialBackoffMs, failedPodMaximumBackoffMs);
 
   constructor(
     private readonly store: ObjectStore,
@@ -425,6 +431,7 @@ export class DaemonSetController {
     options: DaemonSetControllerOptions = {},
   ) {
     this.onError = options.onError ?? ((error) => console.error("daemon set controller reconciliation failed", error));
+    this.objects = new ObjectReconciler((error) => this.onError(error));
     this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
     this.deletePodRequest = options.deletePod;
   }
@@ -438,6 +445,7 @@ export class DaemonSetController {
     const resources: DaemonSetResources = { daemonSets, pods, nodes, revisions };
     const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(resources, namespace), this.onError);
     this.queue = queue;
+    this.objects.queue = queue;
     const resync = setInterval(() => {
       void queue.request();
     }, this.resyncIntervalMs);
@@ -474,33 +482,10 @@ export class DaemonSetController {
       .sort((left, right) =>
         objectNamespace(left)!.localeCompare(objectNamespace(right)!) ||
         objectName(left)!.localeCompare(objectName(right)!));
-    const live = new Set(daemonSets.map((object) =>
-      objectNamespace(object)! + "/" + String(object.metadata.uid)));
-    const podIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(podList.items, { ownerKind: "DaemonSet" }) : undefined;
-    const revisionIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(revisionList.items, { ownerKind: "DaemonSet" }) : undefined;
-    for (const listed of daemonSets) {
-      try {
-        await this.reconcileDaemonSet(listed, podList.items, nodeList.items, revisionList.items, resources, podIndex, revisionIndex);
-      } catch (error) {
-        if (error instanceof ApiError && error.reason === "Conflict") throw error;
-        if (isNamespaceTerminating(error)) continue;
-        this.onError(error);
-      }
-    }
-    for (const pod of podList.items) {
-      const owner = controllerReference(pod);
-      if (owner?.kind !== "DaemonSet" || typeof owner.uid !== "string") continue;
-      const key = objectNamespace(pod)! + "/" + owner.uid;
-      if (live.has(key)) continue;
-      await this.deleteObject(pod, resources.pods);
-    }
-    for (const revision of revisionList.items) {
-      const owner = controllerReference(revision);
-      if (owner?.kind !== "DaemonSet" || typeof owner.uid !== "string") continue;
-      const key = objectNamespace(revision)! + "/" + owner.uid;
-      if (live.has(key)) continue;
-      await this.deleteObject(revision, resources.revisions);
-    }
+    const podIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(podList.items, { owner: { apiGroup: "apps", kind: "DaemonSet" } }) : undefined;
+    const revisionIndex = daemonSets.length >= 4 ? new ControllerObjectIndex(revisionList.items, { owner: { apiGroup: "apps", kind: "DaemonSet" } }) : undefined;
+    await this.objects.each(daemonSets, (daemonSet) => daemonSet,
+      (listed) => this.reconcileDaemonSet(listed, podList.items, nodeList.items, revisionList.items, resources, podIndex, revisionIndex));
   }
 
   private async reconcileDaemonSet(
@@ -517,15 +502,11 @@ export class DaemonSetController {
     if (name === undefined || namespace === undefined) return;
     const current = await this.store.get(resources.daemonSets, namespace, name);
     if (current === undefined || current.metadata.uid !== listed.metadata.uid) return;
+    // The garbage collector removes the dependents of a deleted DaemonSet.
+    if (current.metadata.deletionTimestamp !== undefined) return;
     const context = contextFor(current);
     const ownedPods = await this.claimPods(context, allPods, resources, podIndex);
     const ownedRevisions = await this.claimRevisions(context, revisions, resources, revisionIndex);
-    if (current.metadata.deletionTimestamp !== undefined) {
-      if (hasOrphanDependentsFinalizer(current)) return;
-      for (const pod of ownedPods) await this.deleteObject(pod, resources.pods);
-      for (const revision of ownedRevisions) await this.deleteObject(revision, resources.revisions);
-      return;
-    }
     const revisionResult = await this.ensureCurrentRevision(context, ownedRevisions, resources.revisions);
     const currentRevision = revisionResult.revision;
     const hash = revisionHash(currentRevision);
@@ -533,9 +514,16 @@ export class DaemonSetController {
     for (const node of nodes) {
       if (objectName(node) !== undefined) placements.set(node, nodePlacement(context, node, this.registry.taintTolerationComparisonOperators));
     }
-    await this.managePods(context, ownedPods, nodes, hash, resources.pods, placements);
+    // Status still reports progress when quota or admission rejects a Pod.
+    let manageError: unknown;
+    try {
+      await this.managePods(context, ownedPods, nodes, hash, resources.pods, placements);
+    } catch (error) {
+      manageError = error;
+    }
     await this.updateStatus(context, ownedPods, nodes, hash, revisionResult.collisionCount, resources, placements);
-    await this.cleanupRevisionHistory(context, currentRevision, ownedRevisions, resources.revisions);
+    if (manageError !== undefined) throw manageError;
+    await this.cleanupRevisionHistory(context, currentRevision, ownedRevisions, ownedPods, resources.revisions);
   }
 
   private async claimPods(
@@ -711,11 +699,13 @@ export class DaemonSetController {
       const name = objectName(node);
       return name === undefined ? [] : [[name, node] as const];
     }));
+    const deletions = new Set<KubernetesObject>();
+    const creations: KubernetesObject[] = [];
     const groups = new Map<string, KubernetesObject[]>();
     for (const pod of pods) {
       const name = podNodeName(pod);
       if (name === undefined || name === "") {
-        await this.deleteObject(pod, podResource);
+        deletions.add(pod);
         continue;
       }
       const group = groups.get(name) ?? [];
@@ -727,7 +717,7 @@ export class DaemonSetController {
       const placement = node === undefined ? undefined : placements.get(node);
       if (placement === undefined || !placement.shouldContinue) {
         for (const pod of group) {
-          if (pod.metadata.deletionTimestamp === undefined) await this.deleteObject(pod, podResource);
+          if (pod.metadata.deletionTimestamp === undefined) deletions.add(pod);
         }
       }
     }
@@ -751,46 +741,62 @@ export class DaemonSetController {
 
     for (const { name, node } of desiredNodes) {
       const group = groups.get(name) ?? [];
+      let backingOff = false;
       for (const terminal of group.filter((pod) => pod.metadata.deletionTimestamp === undefined && podIsTerminal(pod))) {
-        await this.deleteObject(terminal, podResource);
+        // A kubelet can reject every replacement, so failed Pods are replaced with backoff as upstream does.
+        if (record(terminal.status)?.phase === "Failed") {
+          const key = [context.uid, context.generation, name].join("/"), delay = this.failedPodBackoff.remaining(key);
+          if (delay > 0) {
+            backingOff = true;
+            this.queue?.requestAfter(context.namespace, delay);
+            continue;
+          }
+          this.failedPodBackoff.next(key);
+        }
+        deletions.add(terminal);
       }
       const active = activePods(group).sort(compareCreationTime);
       const updated = active.filter((pod) => podRevision(pod) === currentHash);
       const old = active.filter((pod) => podRevision(pod) !== currentHash);
       if (bounds.strategy === "OnDelete") {
-        if (active.length === 0 && !group.some((pod) => pod.metadata.deletionTimestamp !== undefined)) {
-          if (!(await this.createDaemonPod(context, node, currentHash, podResource))) return;
-        }
-        for (const extra of active.slice(1)) await this.deleteObject(extra, podResource);
+        if (active.length === 0 && !backingOff && !group.some((pod) => pod.metadata.deletionTimestamp !== undefined)) creations.push(node);
+        for (const extra of active.slice(1)) deletions.add(extra);
         continue;
       }
       if (updated.length > 0) {
         const newPod = updated[0] as KubernetesObject;
         if (podIsAvailable(newPod, context.minReadySeconds, now)) {
-          for (const oldPod of old) await this.deleteObject(oldPod, podResource);
+          for (const oldPod of old) deletions.add(oldPod);
         }
-        for (const duplicate of updated.slice(1)) await this.deleteObject(duplicate, podResource);
+        for (const duplicate of updated.slice(1)) deletions.add(duplicate);
         continue;
       }
       if (old.length === 0) {
+        if (backingOff) continue;
         if (group.some((pod) => pod.metadata.deletionTimestamp !== undefined) && bounds.maxSurge === 0) continue;
         if (noOldRevision || group.length === 0 || bounds.maxSurge > 0 && surgeUsed < bounds.maxSurge) {
-          if (!(await this.createDaemonPod(context, node, currentHash, podResource))) return;
+          creations.push(node);
           if (group.length > 0) surgeUsed += 1;
         }
         continue;
       }
       const oldAvailable = old.some((pod) => podIsAvailable(pod, context.minReadySeconds, now));
       if (bounds.maxSurge > 0 && surgeUsed < bounds.maxSurge) {
-        if (!(await this.createDaemonPod(context, node, currentHash, podResource))) return;
+        creations.push(node);
         surgeUsed += 1;
         continue;
       }
       if (!oldAvailable || unavailable < bounds.maxUnavailable) {
-        await this.deleteObject(old[0] as KubernetesObject, podResource);
+        deletions.add(old[0] as KubernetesObject);
         if (oldAvailable) unavailable += 1;
       }
     }
+    const victims = [...deletions];
+    await parallelBatch(victims.length, (index) => this.deleteObject(victims[index]!, podResource));
+    let terminating = false;
+    await slowStartBatch(creations.length, async (index) => {
+      if (!(await this.createDaemonPod(context, creations[index]!, currentHash, podResource))) terminating = true;
+    }, () => Promise.resolve(!terminating));
   }
 
   private async createDaemonPod(
@@ -936,13 +942,20 @@ export class DaemonSetController {
     context: DaemonSetContext,
     currentRevision: KubernetesObject,
     revisions: KubernetesObject[],
+    pods: KubernetesObject[],
     resource: ResourceDefinition,
   ): Promise<void> {
     const old = revisions
       .filter((revision) => revision.metadata.uid !== currentRevision.metadata.uid)
-      .sort((left, right) => revisionValue(right) - revisionValue(left));
-    for (const revision of old.slice(context.revisionHistoryLimit)) {
+      .sort((left, right) => revisionValue(left) - revisionValue(right));
+    // Like upstream cleanupHistory, keep revisions that live Pods still run, oldest revisions go first.
+    const liveHashes = new Set(pods.map(podRevision));
+    let excess = old.length - context.revisionHistoryLimit;
+    for (const revision of old) {
+      if (excess <= 0) break;
+      if (liveHashes.has(revisionHash(revision))) continue;
       await this.deleteObject(revision, resource);
+      excess -= 1;
     }
   }
 

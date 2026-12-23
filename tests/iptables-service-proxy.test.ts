@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { KubernetesObject } from "../src/api/types.js";
 import type { KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { buildFamilyPlan, KubernetesServiceProxy, serviceExternalIps, serviceLoadBalancerIps } from "../src/node/service-proxy.js";
 
@@ -22,7 +23,7 @@ test("endpoint DNAT includes its transport protocol", () => {
 });
 
 test("services assigned to another proxy are removed from the default routing plan", () => {
-  const service = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
+  const service: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
     spec: { clusterIP: "10.96.0.10", ports: [{ name: "http", port: 80 }] } };
   const slice = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
     metadata: { name: "web-1", namespace: "default", labels: { "kubernetes.io/service-name": "web" } },

@@ -65,6 +65,134 @@ test("scheduler selects a topology with sufficient CSI capacity before binding a
   } finally { await f.close(); }
 });
 
+test("dynamic storage topology and CSI capacity selectors filter malformed requirements", async () => {
+  const scenarios: Array<{
+    name: string;
+    allowedTopologies?: unknown;
+    capacityNodeTopology?: unknown;
+    omitCapacityNodeTopology?: boolean;
+    matches: boolean;
+  }> = [
+    { name: "unconfigured", matches: true },
+    { name: "null-list", allowedTopologies: null, matches: true },
+    { name: "empty", allowedTopologies: [], matches: true },
+    { name: "invalid-list", allowedTopologies: {}, matches: false },
+    { name: "invalid-term", allowedTopologies: [null], matches: false },
+    { name: "invalid-requirement", allowedTopologies: [{ matchLabelExpressions: [null] }], matches: false },
+    { name: "empty-values", allowedTopologies: [{ matchLabelExpressions: [{ key: "zone", values: [] }] }], matches: false },
+    { name: "missing-node-key", allowedTopologies: [{ matchLabelExpressions: [{ key: "rack", values: ["east"] }] }], matches: false },
+    { name: "invalid-requirement-list", allowedTopologies: [{ matchLabelExpressions: "invalid" }], matches: true },
+    { name: "matching-requirement", allowedTopologies: [{ matchLabelExpressions: [{ key: "zone", values: ["east"] }] }], matches: true },
+    { name: "mismatched-requirement", allowedTopologies: [{ matchLabelExpressions: [{ key: "zone", values: ["west"] }] }], matches: false },
+    { name: "capacity selector absent", omitCapacityNodeTopology: true, matches: false },
+    { name: "capacity selector empty", capacityNodeTopology: {}, matches: true },
+    { name: "capacity selector null", capacityNodeTopology: null, matches: false },
+    { name: "capacity selector primitive", capacityNodeTopology: "zone=east", matches: false },
+    { name: "capacity selector malformed match labels", capacityNodeTopology: { matchLabels: [] }, matches: false },
+    { name: "capacity selector mismatches labels", capacityNodeTopology: { matchLabels: { zone: "west" } }, matches: false },
+    { name: "capacity selector malformed expressions", capacityNodeTopology: { matchExpressions: "invalid" }, matches: false },
+    { name: "capacity selector missing expression key", capacityNodeTopology: { matchExpressions: [{ operator: "In", values: ["east"] }] }, matches: false },
+    { name: "capacity selector matches expression", capacityNodeTopology: { matchExpressions: [{ key: "zone", operator: "In", values: ["east"] }] }, matches: true },
+    { name: "capacity selector rejects missing expression value", capacityNodeTopology: { matchExpressions: [{ key: "rack", operator: "Exists" }] }, matches: false },
+  ];
+
+  for (const scenario of scenarios) {
+    const f = fixture();
+    try {
+      await f.node("east-node", "east");
+      await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+        metadata: { name: "fast" }, provisioner: "example.csi.test", volumeBindingMode: "WaitForFirstConsumer",
+        ...(scenario.allowedTopologies === undefined ? {} : { allowedTopologies: scenario.allowedTopologies }) });
+      await f.store.create(f.drivers, { apiVersion: "storage.k8s.io/v1", kind: "CSIDriver",
+        metadata: { name: "example.csi.test" }, spec: { storageCapacity: true } });
+      await f.store.create(f.capacities, { apiVersion: "storage.k8s.io/v1", kind: "CSIStorageCapacity",
+        metadata: { name: "east", namespace: "storage" }, storageClassName: "fast", capacity: "2Gi",
+        ...(scenario.omitCapacityNodeTopology ? {} : {
+          nodeTopology: Object.hasOwn(scenario, "capacityNodeTopology")
+            ? scenario.capacityNodeTopology
+            : { matchLabels: { zone: "east" } },
+        }) });
+      await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+        metadata: { name: "data", namespace: "app", uid: "claim" }, spec: { storageClassName: "fast",
+          accessModes: ["ReadWriteOnce"], resources: { requests: { storage: "1Gi" } } } });
+      await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+
+      await f.scheduler.reconcile();
+
+      assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations?.["volume.kubernetes.io/selected-node"],
+        scenario.matches ? "east-node" : undefined, scenario.name);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test("scheduler rejects conflicting topology parameters on a migrated StorageClass", async () => {
+  const f = fixture();
+  try {
+    await f.node("east-node", "east");
+    await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+      metadata: { name: "legacy-fast" }, provisioner: "kubernetes.io/aws-ebs",
+      volumeBindingMode: "WaitForFirstConsumer", parameters: { zone: "east", zones: "east,west" } });
+    await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+      metadata: { name: "data", namespace: "app" }, spec: { storageClassName: "legacy-fast",
+        resources: { requests: { storage: "1Gi" } } } });
+    await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+
+    await f.scheduler.reconcile();
+
+    assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations, undefined);
+    assert.equal((await f.getPod("consumer"))?.spec?.nodeName, undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+test("CSI storage capacity gates invalid requests and mismatched capacity records", async () => {
+  const scenarios = [
+    { name: "driver does not advertise capacity", driverStorageCapacity: false, request: "1Gi",
+      capacityClassName: undefined, capacity: undefined, maximumVolumeSize: undefined, selectedNode: "east-node" },
+    { name: "invalid requested size", driverStorageCapacity: true, request: "invalid-size",
+      capacityClassName: "fast", capacity: "2Gi", maximumVolumeSize: undefined, selectedNode: undefined },
+    { name: "capacity belongs to another StorageClass", driverStorageCapacity: true, request: "1Gi",
+      capacityClassName: "other", capacity: "2Gi", maximumVolumeSize: undefined, selectedNode: undefined },
+    { name: "capacity has an invalid size", driverStorageCapacity: true, request: "1Gi",
+      capacityClassName: "fast", capacity: "invalid-size", maximumVolumeSize: undefined, selectedNode: undefined },
+    { name: "maximum size is available while current capacity is malformed", driverStorageCapacity: true, request: "1Gi",
+      capacityClassName: "fast", capacity: "invalid-size", maximumVolumeSize: "2Gi", selectedNode: "east-node" },
+  ] as const;
+
+  for (const scenario of scenarios) {
+    const f = fixture();
+    try {
+      await f.node("east-node", "east");
+      await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass",
+        metadata: { name: "fast" }, provisioner: "example.csi.test", volumeBindingMode: "WaitForFirstConsumer" });
+      await f.store.create(f.drivers, { apiVersion: "storage.k8s.io/v1", kind: "CSIDriver",
+        metadata: { name: "example.csi.test" }, spec: { storageCapacity: scenario.driverStorageCapacity } });
+      if (scenario.capacityClassName !== undefined) {
+        await f.store.create(f.capacities, { apiVersion: "storage.k8s.io/v1", kind: "CSIStorageCapacity",
+          metadata: { name: "capacity", namespace: "storage" }, storageClassName: scenario.capacityClassName,
+          capacity: scenario.capacity,
+          ...(scenario.maximumVolumeSize === undefined ? {} : { maximumVolumeSize: scenario.maximumVolumeSize }),
+          nodeTopology: { matchLabels: { zone: "east" } } });
+      }
+      await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+        metadata: { name: "data", namespace: "app" }, spec: { storageClassName: "fast",
+          resources: { requests: { storage: scenario.request } } } });
+      await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+
+      await f.scheduler.reconcile();
+
+      assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations?.["volume.kubernetes.io/selected-node"],
+        scenario.selectedNode, scenario.name);
+      assert.equal((await f.getPod("consumer"))?.spec?.nodeName, undefined, scenario.name);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
 test("scheduler reserves matching static volumes and waits for the claim to bind", async () => {
   const f = fixture();
   try {
@@ -203,23 +331,29 @@ test("scheduler waits for an ephemeral claim owned by the current Pod", async ()
 });
 
 test("scheduler waits for default storage class assignment before selecting a node", async () => {
-  const f = fixture();
-  try {
-    await f.node("node", "east");
-    await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: "fast",
-      annotations: { "storageclass.kubernetes.io/is-default-class": "true" } },
-      provisioner: "example.csi.test", volumeBindingMode: "WaitForFirstConsumer" });
-    const claim = await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
-      metadata: { name: "data", namespace: "app", uid: "claim" }, spec: { accessModes: ["ReadWriteOnce"],
-        resources: { requests: { storage: "1Gi" } } } });
-    await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
-    await f.scheduler.reconcile();
-    assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations, undefined);
-    assert.equal((await f.getPod("consumer"))?.spec?.nodeName, undefined);
-    await f.store.update(f.claims, { ...claim, spec: { ...claim.spec, storageClassName: "fast" } }, claim.metadata.resourceVersion);
-    await f.scheduler.reconcile();
-    assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations?.["volume.kubernetes.io/selected-node"], "node");
-  } finally { await f.close(); }
+  for (const defaultAnnotation of [
+    "storageclass.kubernetes.io/is-default-class",
+    "storageclass.beta.kubernetes.io/is-default-class",
+  ]) {
+    const f = fixture();
+    try {
+      await f.node("node", "east");
+      await f.store.create(f.classes, { apiVersion: "storage.k8s.io/v1", kind: "StorageClass", metadata: { name: "fast",
+        annotations: { [defaultAnnotation]: "true" } },
+        provisioner: "example.csi.test", volumeBindingMode: "WaitForFirstConsumer" });
+      const claim = await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+        metadata: { name: "data", namespace: "app", uid: "claim" }, spec: { accessModes: ["ReadWriteOnce"],
+          resources: { requests: { storage: "1Gi" } } } });
+      await f.pod("consumer", { volumes: [{ name: "data", persistentVolumeClaim: { claimName: "data" } }] });
+      await f.scheduler.reconcile();
+      assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations, undefined, defaultAnnotation);
+      assert.equal((await f.getPod("consumer"))?.spec?.nodeName, undefined, defaultAnnotation);
+      await f.store.update(f.claims, { ...claim, spec: { ...claim.spec, storageClassName: "fast" } }, claim.metadata.resourceVersion);
+      await f.scheduler.reconcile();
+      assert.equal((await f.store.get(f.claims, "app", "data"))?.metadata.annotations?.["volume.kubernetes.io/selected-node"],
+        "node", defaultAnnotation);
+    } finally { await f.close(); }
+  }
 });
 
 test("scheduler waits while a claim is deleting, incompletely pre-bound, or immediately provisioned", async () => {
@@ -318,7 +452,7 @@ test("scheduler evaluates cross-namespace affinity, anti-affinity and preferred 
     namespaceSelector: { matchLabels: { team: "backend" } }, matchLabelKeys: ["tenant"] });
   try {
     await f.node("east-node", "east"); await f.node("west-node", "west");
-    for (const [name, team] of [["database", "backend"], ["app", "frontend"]]) {
+    for (const [name, team] of [["database", "backend"], ["app", "frontend"]] as const) {
       await f.store.create(f.namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name, labels: { team } } });
     }
     await f.pod("db", { nodeName: "east-node" }, "database", { app: "db", tenant: "one" });

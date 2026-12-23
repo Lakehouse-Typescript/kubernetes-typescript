@@ -5,6 +5,10 @@ import { normalizeObject, ResourceRegistry, validateGenerateNameForCreate } from
 import type { KubernetesObject } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
+
+function validateGenerateName(object: unknown, resource: Parameters<typeof validateGenerateNameForCreate>[1]): void {
+  validateGenerateNameForCreate(object as KubernetesObject, resource);
+}
 const workloads = [
   { plural: "deployments", kind: "Deployment", strategyField: "strategy" },
   { plural: "daemonsets", kind: "DaemonSet", strategyField: "updateStrategy" },
@@ -24,7 +28,7 @@ function workloadObject(
     metadata: { name: "web" },
     spec: {
       selector,
-      template: { metadata: { labels }, spec: { restartPolicy: "Always" } },
+      template: { metadata: { labels }, spec: { restartPolicy: "Always", containers: [{ name: "web", image: "example/web" }] } },
       [strategyField]: strategy,
       ...extraSpec,
     },
@@ -51,16 +55,19 @@ test("Deployment and DaemonSet rollout validators cover strategy and value bound
     assert.deepEqual(validate("invalid"), []);
     assert.ok(validate({ type: "Other" }).includes(`spec.${item.strategyField}.type`));
 
-    const replacementType = item.kind === "Deployment" ? "Recreate" : "OnDelete";
-    assert.ok(validate({ type: replacementType, rollingUpdate: {} }).includes(`spec.${item.strategyField}.rollingUpdate`));
+    if (item.kind === "Deployment") {
+      assert.ok(validate({ type: "Recreate", rollingUpdate: {} }).includes("spec.strategy.rollingUpdate"));
+    } else assert.deepEqual(validate({ type: "OnDelete", rollingUpdate: {} }), []);
 
     const invalidValues = validate({ type: "RollingUpdate", rollingUpdate: { maxSurge: -1, maxUnavailable: "invalid" } });
     assert.ok(invalidValues.includes(`spec.${item.strategyField}.rollingUpdate.maxSurge`));
     assert.ok(invalidValues.includes(`spec.${item.strategyField}.rollingUpdate.maxUnavailable`));
 
     const zeroValues = validate({ type: "RollingUpdate", rollingUpdate: { maxSurge: 0, maxUnavailable: "0%" } });
-    assert.ok(zeroValues.includes(`spec.${item.strategyField}.rollingUpdate`));
-    assert.deepEqual(validate({ type: "RollingUpdate", rollingUpdate: { maxSurge: "25%", maxUnavailable: 1 } }), []);
+    assert.ok(zeroValues.includes(item.kind === "Deployment"
+      ? "spec.strategy.rollingUpdate" : "spec.updateStrategy.rollingUpdate.maxUnavailable"));
+    assert.deepEqual(validate({ type: "RollingUpdate", rollingUpdate: { maxSurge: "25%", maxUnavailable: 1 } }),
+      item.kind === "Deployment" ? [] : ["spec.updateStrategy.rollingUpdate.maxSurge"]);
   }
 
   const daemonFields = causes("daemonsets", workloadObject("DaemonSet", "updateStrategy", undefined,
@@ -109,7 +116,7 @@ test("workload defaulting preserves explicitly supplied rollout and replica sett
       revisionHistoryLimit: 8,
       paused: true,
       selector: { matchLabels: { app: "web" } },
-      template: { metadata: { labels: { app: "web" } }, spec: { restartPolicy: "Always" } },
+      template: { metadata: { labels: { app: "web" } }, spec: { restartPolicy: "Always", containers: [{ name: "web", image: "example/web" }] } },
       strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: "10%", maxUnavailable: 2 } },
     },
   }, deploymentResource, "default", { validateSchema: false });
@@ -127,8 +134,8 @@ test("workload defaulting preserves explicitly supplied rollout and replica sett
       minReadySeconds: 3,
       revisionHistoryLimit: 4,
       selector: { matchLabels: { app: "agent" } },
-      template: { metadata: { labels: { app: "agent" } }, spec: { restartPolicy: "Always" } },
-      updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: "10%", maxSurge: 2 } },
+      template: { metadata: { labels: { app: "agent" } }, spec: { restartPolicy: "Always", containers: [{ name: "web", image: "example/web" }] } },
+      updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 2 } },
     },
   }, daemonSetResource, "default", { validateSchema: false });
   assert.equal(daemonSet.spec?.minReadySeconds, 3);
@@ -139,20 +146,20 @@ test("cluster trust bundle generated names validate signer-qualified prefixes", 
   const bundle = registry.getByPlural("clustertrustbundles", "certificates.k8s.io", "v1");
   assert.ok(bundle);
 
-  assert.doesNotThrow(() => validateGenerateNameForCreate({ metadata: { generateName: "bundle-" } }, bundle));
-  assert.doesNotThrow(() => validateGenerateNameForCreate({
+  assert.doesNotThrow(() => validateGenerateName({ metadata: { generateName: "bundle-" } }, bundle));
+  assert.doesNotThrow(() => validateGenerateName({
     metadata: { generateName: "example.com:signer:bundle-" },
     spec: { signerName: "example.com/signer" },
   }, bundle));
-  assert.doesNotThrow(() => validateGenerateNameForCreate({
+  assert.doesNotThrow(() => validateGenerateName({
     metadata: { generateName: "bundle-" },
     spec: { signerName: 42 },
   }, bundle));
-  assert.throws(() => validateGenerateNameForCreate({
+  assert.throws(() => validateGenerateName({
     metadata: { generateName: "example.com:other:bundle-" },
     spec: { signerName: "example.com/signer" },
   }, bundle), /must be a valid DNS name with the signer prefix/);
-  assert.throws(() => validateGenerateNameForCreate({
+  assert.throws(() => validateGenerateName({
     metadata: { generateName: "invalid prefix-" },
   }, bundle), /must be a valid DNS name with the signer prefix/);
 });

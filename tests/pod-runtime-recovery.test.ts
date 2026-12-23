@@ -245,6 +245,9 @@ test("container outcomes fill missing identity and runtime metadata safely", asy
       exitCode: 17, reason: "Error", message: "", containerID: "containerd://id", image: "web:1", imageID: "",
     } });
 
+    status = { state: 12 };
+    assert.equal((await instance.readContainerOutcome("id", "web", "web:1", 0, {}, pod())).state, "waiting");
+
     handlerFeatures.stopSignals = true;
     status = { state: "CONTAINER_RUNNING", image_id: "sha256:running", started_at: "1700000000000000000",
       stop_signal: "SIGNAL_SIGTERM" };

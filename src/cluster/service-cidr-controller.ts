@@ -6,6 +6,7 @@ import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ObjectReconciler } from "./reconcile-each.js";
 
 const deletionGraceMs = 10_000;
 
@@ -33,6 +34,7 @@ function readyCondition(object: KubernetesObject, status: "True" | "False"): Kub
 
 export class ServiceCIDRController {
   private deleting = false;
+  private readonly objects = new ObjectReconciler((error) => this.onError(error));
 
   constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry,
     private readonly updateMetadata: (resource: ResourceDefinition, object: KubernetesObject) => Promise<void>,
@@ -44,6 +46,7 @@ export class ServiceCIDRController {
     if (cidrs === undefined || addresses === undefined) throw new Error("ServiceCIDR and IPAddress APIs are required");
     this.deleting = false;
     const queue = new NamespacedReconcileQueue(signal, () => this.reconcile(cidrs, addresses, signal), this.onError);
+    this.objects.queue = queue;
     const addressChange = (change: StoreChange): void => {
       if (this.deleting && (managedAddress(change.object) || managedAddress(change.previous))) void queue.request();
     };
@@ -74,7 +77,7 @@ export class ServiceCIDRController {
     const activeNetworks = ranges.filter(serviceCIDRReady).flatMap((range) =>
       serviceCIDRNetworks(range).map((network) => ({ name: range.metadata.name, network })));
     const allocated = this.deleting ? (await this.store.list(addresses)).items.filter(managedAddress) : [];
-    for (const range of ranges) {
+    await this.objects.each(ranges, (range) => range, async (range) => {
       if (signal.aborted) return;
       const finalizers = range.metadata.finalizers ?? [];
       const protectedRange = finalizers.includes(serviceCIDRFinalizer);
@@ -83,13 +86,13 @@ export class ServiceCIDRController {
           const updated = structuredClone(range);
           updated.metadata.finalizers = [...finalizers, serviceCIDRFinalizer];
           await this.updateMetadata(cidrs, updated);
-          continue;
+          return;
         }
         const updated = readyCondition(range, "True");
         if (updated !== undefined) await this.store.update(cidrs, updated, range.metadata.resourceVersion, { subresource: "status" });
-        continue;
+        return;
       }
-      if (!protectedRange) continue;
+      if (!protectedRange) return;
       const networks = serviceCIDRNetworks(range);
       const blocked = allocated.some((address) => {
         const ip = address.metadata.name;
@@ -99,15 +102,15 @@ export class ServiceCIDRController {
       if (blocked) {
         const updated = readyCondition(range, "False");
         if (updated !== undefined) await this.store.update(cidrs, updated, range.metadata.resourceVersion, { subresource: "status" });
-        continue;
+        return;
       }
       const deletedAt = Date.parse(range.metadata.deletionTimestamp);
-      if (!Number.isFinite(deletedAt) || Date.now() - deletedAt < deletionGraceMs) continue;
+      if (!Number.isFinite(deletedAt) || Date.now() - deletedAt < deletionGraceMs) return;
       const updated = structuredClone(range);
       const remaining = finalizers.filter((value) => value !== serviceCIDRFinalizer);
       if (remaining.length) updated.metadata.finalizers = remaining;
       else delete updated.metadata.finalizers;
       await this.updateMetadata(cidrs, updated);
-    }
+    });
   }
 }

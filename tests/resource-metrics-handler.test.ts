@@ -206,7 +206,7 @@ test("resource metrics handle selectors, malformed summaries, cache pruning and 
   const pod = (metadata: KubernetesObject["metadata"], nodeName?: string, status?: unknown): KubernetesObject => ({
     apiVersion: "v1", kind: "Pod", metadata,
     spec: nodeName === undefined ? {} : { nodeName },
-    ...(status === undefined ? {} : { status }),
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }),
   });
   const web = pod({ name: "web", namespace: "default", uid: "pod-uid", creationTimestamp: "2024-01-01T00:00:00Z", labels: { app: "web" } }, "node-1", {
     initContainerStatuses: [{ name: "ignored-init", state: { waiting: {} } }],
@@ -228,10 +228,10 @@ test("resource metrics handle selectors, malformed summaries, cache pruning and 
   try {
     await store.create(nodes, node1);
     await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "missing-sample", namespace: "default" }, spec: { nodeName: "node-1" } });
-    await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "invalid-spec", namespace: "default" }, spec: "invalid" });
+    await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "invalid-spec", namespace: "default" }, spec: "invalid" as unknown as Record<string, unknown> });
     await store.create(podsResource, { apiVersion: "v1", kind: "Pod", metadata: { name: "empty-node", namespace: "default" }, spec: { nodeName: "" } });
     const metrics = await metricsHandler.podMetricsFor([web, legacy, nameless, skipped,
-      { apiVersion: "v1", kind: "Pod", metadata: { name: "malformed-spec", namespace: "default" }, spec: "invalid" },
+      { apiVersion: "v1", kind: "Pod", metadata: { name: "malformed-spec", namespace: "default" }, spec: "invalid" as unknown as Record<string, unknown> },
       { apiVersion: "v1", kind: "Pod", metadata: {}, spec: { nodeName: "node-1" } },
       pod({ name: "unassigned", namespace: "default" }), pod({ name: "unknown-node", namespace: "default" }, "missing")]);
     assert.deepEqual(metrics.get("default/web")?.containers, [

@@ -43,7 +43,7 @@ test("topology counts follow Pod changes and agree with direct selection", async
   const storage = { claimsByKey: new Map(), volumesByName: new Map(), storageClassesByName: new Map(),
     csiDriversByName: new Map(), csiNodesByName: new Map(), volumeAttachments: [], capacities: [], assumedVolumeClaims: new Map() };
   const dynamic: DynamicResourceAllocationState = { claimsByKey: new Map(), deviceClassesByName: new Map(),
-    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), sharedCountersByPool: new Map() };
+    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), incompletePools: [], sharedCountersByPool: new Map() };
   const selectors: { services: KubernetesObject[]; replicationControllers: KubernetesObject[];
     replicaSets: KubernetesObject[]; statefulSets: KubernetesObject[] } = {
     services: Array.from({ length: 40 }, (_, index) => ({ apiVersion: "v1", kind: "Service",
@@ -131,7 +131,7 @@ test("hard topology candidates agree with domain counts across varied clusters",
   const storage = { claimsByKey: new Map(), volumesByName: new Map(), storageClassesByName: new Map(),
     csiDriversByName: new Map(), csiNodesByName: new Map(), volumeAttachments: [], capacities: [], assumedVolumeClaims: new Map() };
   const dynamic: DynamicResourceAllocationState = { claimsByKey: new Map(), deviceClassesByName: new Map(),
-    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), sharedCountersByPool: new Map() };
+    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), incompletePools: [], sharedCountersByPool: new Map() };
   const resources = { services: [], replicationControllers: [], replicaSets: [], statefulSets: [] };
   let seed = 0x7c390bf1;
   const random = (limit: number) => {
@@ -165,19 +165,24 @@ test("hard topology candidates agree with domain counts across varied clusters",
         const domain = labels[constraint.topologyKey];
         if (domain === undefined) return false;
         const counts = new Map<string, number>();
+        // Upstream counts only nodes carrying every hard constraint topology key.
+        const hasAllKeys = (other: Record<string, string> | undefined) =>
+          other !== undefined && constraints.every((item) => other[item.topologyKey] !== undefined);
         for (const other of nodeLabels) {
           const value = other[constraint.topologyKey];
-          if (value !== undefined) counts.set(value, 0);
+          if (value !== undefined && hasAllKeys(other)) counts.set(value, 0);
         }
         const [key, value] = Object.entries(constraint.labelSelector.matchLabels)[0]!;
         for (const resident of residents) {
           if (resident.deleted || resident.namespace !== "default" || resident[key as "app" | "tenant"] !== value) continue;
+          if (!hasAllKeys(nodeLabels[resident.node])) continue;
           const residentDomain = nodeLabels[resident.node]?.[constraint.topologyKey];
           if (residentDomain !== undefined) counts.set(residentDomain, (counts.get(residentDomain) ?? 0) + 1);
         }
-        if (incomingLabels[key as "app" | "tenant"] !== value) return true;
+        // A Pod outside its own selector contributes selfMatchNum 0 but is still bound by the skew.
+        const selfMatch = incomingLabels[key as "app" | "tenant"] === value ? 1 : 0;
         const minimum = counts.size < constraint.minDomains ? 0 : Math.min(...counts.values());
-        return (counts.get(domain) ?? 0) + 1 - minimum <= constraint.maxSkew;
+        return (counts.get(domain) ?? 0) + selfMatch - minimum <= constraint.maxSkew;
       }) ? [`node-${index}`] : []);
       const candidates = await scheduler.candidatesForPod(incoming, pods, nodes, [], new Map(), new Map(), storage, dynamic, resources, true);
       assert.deepEqual(candidates.map((candidate) => candidate.name).sort(), expected.sort(), `cluster ${trial}`);

@@ -1,5 +1,5 @@
-import { isDeepStrictEqual } from "node:util";
 import { invalid } from "../api/errors.js";
+import { sameBuiltinField, sameBuiltinValue } from "../api/go-semantic-equality.js";
 import { isRecord, type KubernetesObject, type StatusCause } from "../api/types.js";
 import { parseResourceQuantity } from "../scheduler/quantities.js";
 import { computePodQosClass, getPodQosClass, type PodQosOptions } from "../api/pod-qos.js";
@@ -59,7 +59,7 @@ export function validatePodEphemeralContainersUpdate(candidate: KubernetesObject
         message: `existing ephemeral container ${JSON.stringify(name)} may not be removed`,
         field: "spec.ephemeralContainers",
       });
-    } else if (!isDeepStrictEqual(oldContainer, nextContainer)) {
+    } else if (!sameBuiltinValue("io.k8s.api.core.v1.EphemeralContainer", oldContainer, nextContainer)) {
       causes.push({
         reason: "FieldValueForbidden",
         message: `existing ephemeral container ${JSON.stringify(name)} may not be changed`,
@@ -81,12 +81,12 @@ function copyField(target: Record<string, unknown>, source: Record<string, unkno
   else delete target[field];
 }
 
-function semanticSpec(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(semanticSpec);
-  if (!isRecord(value)) return value;
-  return Object.fromEntries(Object.entries(value)
-    .filter(([, item]) => item !== undefined && !(Array.isArray(item) && item.length === 0))
-    .map(([key, item]) => [key, semanticSpec(item)]));
+function sameResources(left: unknown, right: unknown): boolean {
+  return sameBuiltinField("io.k8s.api.core.v1.Container", "resources", left, right);
+}
+
+function sameResizePolicy(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  return sameBuiltinField("io.k8s.api.core.v1.Container", "resizePolicy", left.resizePolicy, right.resizePolicy);
 }
 
 function requiredNodeTerms(affinity: unknown): unknown[] {
@@ -100,17 +100,18 @@ function nodeAffinityAddsOnly(next: unknown, previous: unknown): boolean {
   const oldTerms = requiredNodeTerms(previous), newTerms = requiredNodeTerms(next);
   if (oldTerms.length === 0) return true;
   if (oldTerms.length !== newTerms.length) return false;
-  return oldTerms.every((oldTerm, index) => {
-    const newTerm = newTerms[index];
-    if (!isRecord(oldTerm) || !isRecord(newTerm)) return isDeepStrictEqual(oldTerm, newTerm);
+  const term = (value: unknown): Record<string, unknown> => isRecord(value) ? value : {};
+  return oldTerms.every((_, index) => {
+    const oldTerm = term(oldTerms[index]), newTerm = term(newTerms[index]);
     const oldExpressions = Array.isArray(oldTerm.matchExpressions) ? oldTerm.matchExpressions : [];
     const oldFields = Array.isArray(oldTerm.matchFields) ? oldTerm.matchFields : [];
     const newExpressions = Array.isArray(newTerm.matchExpressions) ? newTerm.matchExpressions : [];
     const newFields = Array.isArray(newTerm.matchFields) ? newTerm.matchFields : [];
     if (oldExpressions.length + oldFields.length === 0 && newExpressions.length + newFields.length > 0) return false;
     return oldExpressions.length <= newExpressions.length && oldFields.length <= newFields.length &&
-      isDeepStrictEqual(semanticSpec(oldExpressions), semanticSpec(newExpressions.slice(0, oldExpressions.length))) &&
-      isDeepStrictEqual(semanticSpec(oldFields), semanticSpec(newFields.slice(0, oldFields.length)));
+      sameBuiltinValue("io.k8s.api.core.v1.NodeSelectorTerm", { matchExpressions: oldExpressions, matchFields: oldFields }, {
+        matchExpressions: newExpressions.slice(0, oldExpressions.length), matchFields: newFields.slice(0, oldFields.length),
+      });
   });
 }
 
@@ -167,7 +168,7 @@ export function validatePodSpecUpdate(candidate: KubernetesObject, baseline: Kub
     if (!isRecord(old.affinity) && Object.keys(affinity).length === 0) delete next.affinity;
     else next.affinity = affinity;
   }
-  if (!isDeepStrictEqual(semanticSpec(next), semanticSpec(old))) {
+  if (!sameBuiltinValue("io.k8s.api.core.v1.PodSpec", next, old)) {
     forbidden("", "pod updates may only change container images, active deadlines, tolerations, scheduling gates, or gated node scheduling directives");
     causes[causes.length - 1]!.field = "spec";
   }
@@ -252,7 +253,7 @@ export function validatePodResize(
       const next = isRecord(spec.resources) ? spec.resources : undefined;
       const old = isRecord(baselineSpec.resources) ? baselineSpec.resources : undefined;
       if (old && !next) causes.push({ reason: "FieldValueForbidden", message: "pod-level resources cannot be removed", field: "spec.resources" });
-      if (!isDeepStrictEqual(nonCpuMemoryResources(next), nonCpuMemoryResources(old))) {
+      if (!sameResources(nonCpuMemoryResources(next), nonCpuMemoryResources(old))) {
         causes.push({ reason: "FieldValueForbidden", message: "only cpu and memory resources may be changed", field: "spec.resources" });
       }
       for (const field of ["requests", "limits"] as const) {
@@ -282,11 +283,11 @@ export function validatePodResize(
       const oldResources = isRecord(old.resources) ? old.resources : {};
       const fieldPath = `spec.${field}[${index}]`;
       if (!allowResize && !isRestartableInit &&
-        (!isDeepStrictEqual(nextResources, oldResources) || !isDeepStrictEqual(next.resizePolicy, old.resizePolicy))) {
+        (!sameResources(nextResources, oldResources) || !sameResizePolicy(next, old))) {
         causes.push({ reason: "FieldValueForbidden", message: "non-sidecar init containers may not be changed through the resize subresource", field: fieldPath });
       }
       if (isRestartableInit || allowResize) {
-        if (!isDeepStrictEqual(nonCpuMemoryResources(next.resources), nonCpuMemoryResources(old.resources))) {
+        if (!sameResources(nonCpuMemoryResources(next.resources), nonCpuMemoryResources(old.resources))) {
           causes.push({ reason: "FieldValueForbidden", message: "only cpu and memory resources are mutable", field: `${fieldPath}.resources` });
         }
         for (const resourceField of ["requests", "limits"] as const) {
@@ -368,10 +369,10 @@ export function validatePodResourcesImmutable(candidate: KubernetesObject, basel
     for (let index = 0; index < Math.min(nextContainers.length, oldContainers.length); index++) {
       const next = nextContainers[index]!;
       const old = oldContainers[index]!;
-      if (!isDeepStrictEqual(next.resources, old.resources)) {
+      if (!sameResources(next.resources, old.resources)) {
         causes.push({ reason: "FieldValueForbidden", message: "container resources may only be updated through the resize subresource", field: `spec.${field}[${index}].resources` });
       }
-      if (!isDeepStrictEqual(next.resizePolicy, old.resizePolicy)) {
+      if (!sameResizePolicy(next, old)) {
         causes.push({ reason: "FieldValueForbidden", message: "container resizePolicy may only be updated through the resize subresource", field: `spec.${field}[${index}].resizePolicy` });
       }
     }

@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
+import { duplicateFieldProblems, duplicateFieldWarning } from "./request-decoding.js";
+import { identityJson } from "./json.js";
+import { decodeBuiltinObject } from "./builtin-decoding.js";
 import { builtinDiscoveryNames } from "./builtin-discovery-names.js";
 import { isIP } from "node:net";
 import { isDeepStrictEqual } from "node:util";
@@ -13,9 +16,10 @@ import { defaultHorizontalPodAutoscaler } from "./hpa-defaults.js";
 import { defaultDraRequests } from "./dra-version-conversion.js";
 import { validateWorkloadConfiguration } from "./workload-validation.js";
 import { buildOpenApiV3Document } from "./openapi-v3.js";
-import { clearIndexedOpenApiDefinitions, hasIndexedOpenApiDefinition, indexedOpenApiDefinitions } from "./openapi-schema-index.js";
+import { optionalRequiredFields } from "./openapi-optional-fields.js";
+import { clearIndexedOpenApiDefinitions, hasIndexedOpenApiDefinition, indexedOpenApiDefinitions, openApiDefinitionName } from "./openapi-schema-index.js";
 import { isRecord, type KubernetesObject, type ObjectMeta, type StatusCause } from "./types.js";
-import { parseExactResourceQuantity, parseQuantityRatio, parseResourceQuantity } from "../scheduler/quantities.js";
+import { parseQuantityRatio, parseResourceQuantity } from "../scheduler/quantities.js";
 import { compileRE2 } from "../util/re2.js";
 import { taintInteger } from "./taint-toleration.js";
 import type { EmulationVersion } from "../config/effective-version.js";
@@ -27,6 +31,12 @@ import { podDnsCauses } from "./pod-dns.js";
 import { podSysctlCauses } from "./pod-sysctl.js";
 import { podSecurityContextCauses } from "./pod-security-context.js";
 import { podHostnameCauses } from "./pod-hostnames.js";
+import { goSemanticEqual } from "./go-semantic-equality.js";
+import { podNetworkStatusCauses } from "./pod-ip-validation.js";
+import { introducedCauses, statefulSetPodSpec, workloadPodCauses } from "./pod-spec-validation.js";
+import { defaultClaimTemplates } from "./stateful-set-claim-templates.js";
+import { workloadSpecCauses, workloadStatusCauses } from "./workload-spec-validation.js";
+import { defaultPersistentVolumeSpec, persistentVolumeCauses, persistentVolumeClaimSpecCauses } from "./persistent-volume-validation.js";
 import { normalizeClaimDataSources, validateClaimDataSources } from "./pvc-data-source.js";
 import { validateVolumeUserFields } from "./volume-user-fields.js";
 import { validateProjectedVolumes } from "./projected-volume.js";
@@ -39,20 +49,23 @@ import { legacyPersistentVolumeWarnings, legacyPodVolumeWarnings, validateLegacy
 import { validateMigratedVolumeSources } from "./migrated-volume-sources.js";
 import { validateVolumeNames, validateVolumeSource } from "./volume-sources.js";
 import { customResourceSelectableFields } from "./custom-resource-selectable-fields.js";
-import { validQualifiedName, validateDnsSubdomain } from "./validation-names.js";
+import { validateDnsLabel, validateDnsSubdomain, validQualifiedName } from "./validation-names.js";
 import { coordinationCauses, validLeaseCandidateName } from "./coordination.js";
-import { defaultCustomResource } from "./custom-resource-defaults.js";
+import { defaultCustomResource, defaultCustomResourceDefinition } from "./custom-resource-defaults.js";
 import { dropDisabledVolumeBindMountOptions, validateVolumeMountOptions } from "./volume-mount-options.js";
 import { dropDisabledEmptyDirModes, validateEmptyDirModes } from "./empty-dir-mode.js";
 import { dropDisabledEnvFiles, validateEnvFiles } from "./env-files.js";
 import { validateEnvironment } from "./environment-validation.js";
 import { dropDisabledProcMount, dropDisabledUserNamespaces, validateUserNamespaces } from "./pod-user-namespaces.js";
 import { ipAddressCauses, serviceCIDRCauses } from "./service-cidr.js";
+import { defaultEndpointPorts } from "./endpoint-defaults.js";
+import { defaultLimitRange } from "./limit-range-defaults.js";
 import { defaultIngressClass, ingressCauses, ingressClassCauses, ingressStatusCauses } from "./ingress-validation.js";
 import { defaultNetworkPolicy, networkPolicyCauses, networkPolicyWarnings } from "./network-policy-validation.js";
 import { rbacCauses } from "./rbac-validation.js";
 import { secretTypeCauses } from "./secret-validation.js";
 import { metadataCauses } from "./metadata-validation.js";
+import { matchesStringFormat } from "./string-formats.js";
 import { defaultService, prepareServiceStatusConditions, prepareServiceTransition, serviceCauses, serviceStatusCauses, serviceStatusWarnings, serviceWarnings } from "./service-validation.js";
 
 export interface ResourceDefinition {
@@ -144,10 +157,6 @@ export interface NormalizeObjectOptions {
   preserveStatefulSetMaxUnavailable?: boolean;
 }
 
-function validateDnsLabel(value: string): boolean {
-  return value.length > 0 && value.length <= 63 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(value);
-}
-
 function maskTrailingDash(value: string): string {
   return value.length > 1 && value.endsWith("-") ? value.slice(0, -2) + "a" : value;
 }
@@ -178,138 +187,6 @@ function objectCauses(object: KubernetesObject): StatusCause[] {
     });
   }
   return causes;
-}
-
-function validatePodAffinityTerm(rawTerm: unknown, field: string, causes: StatusCause[]): void {
-  if (!isRecord(rawTerm)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an object", field });
-    return;
-  }
-  const topologyKey = rawTerm.topologyKey;
-  if (typeof topologyKey !== "string" || topologyKey.length === 0) {
-    causes.push({ reason: "FieldValueRequired", message: "can not be empty", field: `${field}.topologyKey` });
-  } else if (!validQualifiedName(topologyKey)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be a valid label key", field: `${field}.topologyKey` });
-  }
-
-  const selector = rawTerm.labelSelector;
-  if (selector !== undefined && selector !== null && !isRecord(selector)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an object", field: `${field}.labelSelector` });
-  }
-  const namespaceSelector = rawTerm.namespaceSelector;
-  if (namespaceSelector !== undefined && namespaceSelector !== null && !isRecord(namespaceSelector)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an object", field: `${field}.namespaceSelector` });
-  }
-  const namespaces = rawTerm.namespaces;
-  if (namespaces !== undefined && !Array.isArray(namespaces)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an array of namespace names", field: `${field}.namespaces` });
-  } else if (Array.isArray(namespaces)) {
-    namespaces.forEach((namespace, index) => {
-      if (typeof namespace !== "string" || namespace.length > 63 ||
-        !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(namespace)) {
-        causes.push({ reason: "FieldValueInvalid", message: "must be a valid namespace name", field: `${field}.namespaces[${index}]` });
-      }
-    });
-  }
-  const selectorObject = isRecord(selector) ? selector : undefined;
-  const selectorKeys = new Set<string>(Object.keys(
-    isRecord(selectorObject?.matchLabels) ? selectorObject.matchLabels : {},
-  ));
-  if (Array.isArray(selectorObject?.matchExpressions)) {
-    for (const expression of selectorObject.matchExpressions) {
-      if (isRecord(expression) && typeof expression.key === "string") selectorKeys.add(expression.key);
-    }
-  }
-
-  const matchLabelKeys = rawTerm.matchLabelKeys;
-  const mismatchLabelKeys = rawTerm.mismatchLabelKeys;
-  const validKeys = (keys: unknown, keyField: string): string[] => {
-    if (keys === undefined) return [];
-    if (!Array.isArray(keys)) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be an array of label keys", field: keyField });
-      return [];
-    }
-    return keys.flatMap((key, index) => {
-      if (typeof key !== "string" || !validQualifiedName(key)) {
-        causes.push({ reason: "FieldValueInvalid", message: "must be a valid label key", field: `${keyField}[${index}]` });
-        return [];
-      }
-      if (selector === undefined || selector === null) {
-        causes.push({ reason: "FieldValueForbidden", message: "must not be specified when labelSelector is not set", field: keyField });
-        return [];
-      }
-      return [key];
-    });
-  };
-  const matchKeys = validKeys(matchLabelKeys, `${field}.matchLabelKeys`);
-  const mismatchKeys = validKeys(mismatchLabelKeys, `${field}.mismatchLabelKeys`);
-  for (const [index, key] of matchKeys.entries()) {
-    if (selectorKeys.has(key)) {
-      causes.push({ reason: "FieldValueInvalid", message: "exists in both matchLabelKeys and labelSelector", field: `${field}.matchLabelKeys[${index}]` });
-    }
-    if (mismatchKeys.includes(key)) {
-      causes.push({ reason: "FieldValueInvalid", message: "exists in both matchLabelKeys and mismatchLabelKeys", field: `${field}.matchLabelKeys[${index}]` });
-    }
-  }
-}
-
-function validatePodAffinityTermList(rawTerms: unknown, field: string, causes: StatusCause[]): void {
-  if (rawTerms === undefined) return;
-  if (!Array.isArray(rawTerms)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an array", field });
-    return;
-  }
-  rawTerms.forEach((term, index) => validatePodAffinityTerm(term, `${field}[${index}]`, causes));
-}
-
-function validateWeightedPodAffinityTermList(rawTerms: unknown, field: string, causes: StatusCause[]): void {
-  if (rawTerms === undefined) return;
-  if (!Array.isArray(rawTerms)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an array", field });
-    return;
-  }
-  rawTerms.forEach((rawTerm, index) => {
-    const termField = `${field}[${index}]`;
-    if (!isRecord(rawTerm)) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be an object", field: termField });
-      return;
-    }
-    const weight = rawTerm.weight;
-    if (typeof weight !== "number" || !Number.isInteger(weight) || weight < 1 || weight > 100) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be in the range 1-100", field: `${termField}.weight` });
-    }
-    validatePodAffinityTerm(rawTerm.podAffinityTerm, `${termField}.podAffinityTerm`, causes);
-  });
-}
-
-function validatePodAffinity(spec: Record<string, unknown> | undefined, causes: StatusCause[]): void {
-  const affinity = spec?.affinity;
-  if (affinity === undefined) return;
-  if (!isRecord(affinity)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an object", field: "spec.affinity" });
-    return;
-  }
-  for (const [property, field] of [
-    ["podAffinity", "spec.affinity.podAffinity"],
-    ["podAntiAffinity", "spec.affinity.podAntiAffinity"],
-  ] as const) {
-    const configured = affinity[property];
-    if (configured === undefined) continue;
-    if (!isRecord(configured)) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be an object", field });
-      continue;
-    }
-    validatePodAffinityTermList(
-      configured.requiredDuringSchedulingIgnoredDuringExecution,
-      `${field}.requiredDuringSchedulingIgnoredDuringExecution`,
-      causes,
-    );
-    validateWeightedPodAffinityTermList(
-      configured.preferredDuringSchedulingIgnoredDuringExecution,
-      `${field}.preferredDuringSchedulingIgnoredDuringExecution`,
-      causes,
-    );
-  }
 }
 
 function validateContainerRestartPolicy(container: Record<string, unknown>, field: string, causes: StatusCause[]): void {
@@ -374,139 +251,6 @@ function validatePodContainerRestartPolicies(
   }
 }
 
-function hasEphemeralContainerFieldValue(value: unknown): boolean {
-  if (value === undefined || value === null || value === false || value === 0 || value === "") return false;
-  if (Array.isArray(value)) return true;
-  if (isRecord(value)) return Object.keys(value).length > 0;
-  return true;
-}
-
-function validatePodContainerNames(spec: Record<string, unknown>, causes: StatusCause[]): void {
-  const names = new Set<string>();
-  for (const containerField of ["containers", "initContainers", "ephemeralContainers"] as const) {
-    const containers = spec[containerField];
-    if (!Array.isArray(containers)) continue;
-    containers.forEach((container, index) => {
-      if (!isRecord(container) || typeof container.name !== "string" || container.name === "") return;
-      if (names.has(container.name)) {
-        causes.push({ reason: "FieldValueDuplicate", message: "must be unique across all container types",
-          field: `spec.${containerField}[${index}].name` });
-      }
-      names.add(container.name);
-    });
-  }
-}
-
-function validatePodContainerResources(spec: Record<string, unknown>, causes: StatusCause[]): void {
-  for (const containerField of ["containers", "initContainers", "ephemeralContainers"] as const) {
-    const containers = spec[containerField];
-    if (!Array.isArray(containers)) continue;
-    containers.forEach((container, index) => {
-      if (!isRecord(container) || !isRecord(container.resources)) return;
-      const requests = isRecord(container.resources.requests) ? container.resources.requests : {};
-      const limits = isRecord(container.resources.limits) ? container.resources.limits : {};
-      const parsedRequests = new Map<string, NonNullable<ReturnType<typeof parseQuantityRatio>>>();
-      for (const [name, rawRequest] of Object.entries(requests)) {
-        const request = parseQuantityRatio(rawRequest);
-        if (request === undefined) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be a valid resource quantity",
-            field: `spec.${containerField}[${index}].resources.requests.${name}` });
-          continue;
-        }
-        parsedRequests.set(name, request);
-      }
-      for (const [name, rawLimit] of Object.entries(limits)) {
-        const limit = parseQuantityRatio(rawLimit);
-        if (limit === undefined) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be a valid resource quantity",
-            field: `spec.${containerField}[${index}].resources.limits.${name}` });
-          continue;
-        }
-        const request = parsedRequests.get(name);
-        if (request === undefined) continue;
-        if (request.numerator * limit.denominator > limit.numerator * request.denominator) {
-          causes.push({ reason: "FieldValueInvalid", message: "request must not exceed limit",
-            field: `spec.${containerField}[${index}].resources.requests.${name}` });
-        }
-      }
-    });
-  }
-}
-
-function validatePodEphemeralContainers(spec: Record<string, unknown>, causes: StatusCause[]): void {
-  const rawContainers = spec.ephemeralContainers;
-  if (rawContainers === undefined || rawContainers === null) return;
-  if (!Array.isArray(rawContainers)) {
-    causes.push({ reason: "FieldValueInvalid", message: "must be an array", field: "spec.ephemeralContainers" });
-    return;
-  }
-
-  const regularContainers = Array.isArray(spec.containers) ? spec.containers.filter(isRecord) : [];
-  const initContainers = Array.isArray(spec.initContainers) ? spec.initContainers.filter(isRecord) : [];
-  const targetNames = new Set([...regularContainers, ...initContainers]
-    .map((container) => container.name)
-    .filter((name): name is string => typeof name === "string"));
-  const forbiddenFields = [
-    "ports",
-    "resources",
-    "lifecycle",
-    "livenessProbe",
-    "readinessProbe",
-    "startupProbe",
-    "resizePolicy",
-    "restartPolicy",
-    "restartPolicyRules",
-  ];
-
-  rawContainers.forEach((rawContainer, index) => {
-    const field = `spec.ephemeralContainers[${index}]`;
-    if (!isRecord(rawContainer)) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be an object", field });
-      return;
-    }
-    const name = rawContainer.name;
-    if (typeof name !== "string" || name === "") {
-      causes.push({ reason: "FieldValueRequired", message: "name is required", field: `${field}.name` });
-    } else {
-      if (name.length > 63 || !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(name)) {
-        causes.push({ reason: "FieldValueInvalid", message: "must be a valid DNS label", field: `${field}.name` });
-      }
-    }
-    if (typeof rawContainer.image !== "string" || rawContainer.image === "") {
-      causes.push({ reason: "FieldValueRequired", message: "image is required", field: `${field}.image` });
-    }
-    const targetName = rawContainer.targetContainerName;
-    if (targetName !== undefined && targetName !== null && targetName !== "") {
-      if (typeof targetName !== "string" || !targetNames.has(targetName)) {
-        causes.push({ reason: "FieldValueNotFound", message: "must identify a regular or init container", field: `${field}.targetContainerName` });
-      }
-    }
-    for (const forbiddenField of forbiddenFields) {
-      if (Object.hasOwn(rawContainer, forbiddenField) && hasEphemeralContainerFieldValue(rawContainer[forbiddenField])) {
-        causes.push({
-          reason: "FieldValueForbidden",
-          message: "cannot be set for an ephemeral container",
-          field: `${field}.${forbiddenField}`,
-        });
-      }
-    }
-    if (Array.isArray(rawContainer.volumeMounts)) {
-      rawContainer.volumeMounts.forEach((rawMount, mountIndex) => {
-        if (!isRecord(rawMount)) return;
-        for (const fieldName of ["subPath", "subPathExpr"] as const) {
-          if (typeof rawMount[fieldName] === "string" && rawMount[fieldName] !== "") {
-            causes.push({
-              reason: "FieldValueForbidden",
-              message: "cannot be set for an ephemeral container",
-              field: `${field}.volumeMounts[${mountIndex}].${fieldName}`,
-            });
-          }
-        }
-      });
-    }
-  });
-}
-
 function validateImageVolumes(spec: Record<string, unknown>, path: string, causes: StatusCause[]): void {
   const imageVolumes = new Set<string>();
   if (Array.isArray(spec.volumes)) spec.volumes.forEach((volume: unknown, index: number) => {
@@ -543,124 +287,6 @@ function validatePod(object: KubernetesObject): void {
   if (spec !== undefined) causes.push(...podDnsCauses(spec));
   if (typeof spec?.terminationGracePeriodSeconds === "number" && spec.terminationGracePeriodSeconds < 0) {
     causes.push({ reason: "FieldValueInvalid", message: "must be non-negative", field: "spec.terminationGracePeriodSeconds" });
-  }
-  if (spec === undefined || !Array.isArray(spec.containers) || spec.containers.length === 0) {
-    causes.push({
-      reason: "FieldValueRequired",
-      message: "at least one container is required",
-      field: "spec.containers",
-    });
-  } else {
-    spec.containers.forEach((container, index) => {
-      if (!isRecord(container)) {
-        causes.push({
-          reason: "FieldValueInvalid",
-          message: "must be an object",
-          field: "spec.containers[" + index + "]",
-        });
-        return;
-      }
-      if (typeof container.name !== "string" || container.name.length === 0) {
-        causes.push({
-          reason: "FieldValueRequired",
-          message: "name is required",
-          field: "spec.containers[" + index + "].name",
-        });
-      }
-      if (typeof container.image !== "string" || container.image.length === 0) {
-        causes.push({
-          reason: "FieldValueRequired",
-          message: "image is required",
-          field: "spec.containers[" + index + "].image",
-        });
-      }
-    });
-  }
-  const topologySpreadConstraints = spec?.topologySpreadConstraints;
-  if (topologySpreadConstraints !== undefined) {
-    if (!Array.isArray(topologySpreadConstraints)) {
-      causes.push({
-        reason: "FieldValueInvalid",
-        message: "must be an array",
-        field: "spec.topologySpreadConstraints",
-      });
-    } else {
-      const seenSpreadTypes = new Set<string>();
-      topologySpreadConstraints.forEach((rawConstraint, index) => {
-        const field = `spec.topologySpreadConstraints[${index}]`;
-        if (!isRecord(rawConstraint)) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be an object", field });
-          return;
-        }
-        const { maxSkew, topologyKey, whenUnsatisfiable, minDomains } = rawConstraint;
-        if (typeof maxSkew !== "number" || !Number.isInteger(maxSkew) || maxSkew < 1 || maxSkew > 2_147_483_647) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be a positive int32", field: `${field}.maxSkew` });
-        }
-        if (typeof topologyKey !== "string" || topologyKey.length === 0) {
-          causes.push({ reason: "FieldValueRequired", message: "must not be empty", field: `${field}.topologyKey` });
-        }
-        if (whenUnsatisfiable !== "DoNotSchedule" && whenUnsatisfiable !== "ScheduleAnyway") {
-          causes.push({ reason: "FieldValueNotSupported", message: "must be DoNotSchedule or ScheduleAnyway", field: `${field}.whenUnsatisfiable` });
-        }
-        if (typeof topologyKey === "string" && typeof whenUnsatisfiable === "string") {
-          const spreadType = `${topologyKey}\u0000${whenUnsatisfiable}`;
-          if (seenSpreadTypes.has(spreadType)) {
-            causes.push({ reason: "FieldValueDuplicate", message: "topologyKey and whenUnsatisfiable must be unique", field });
-          }
-          seenSpreadTypes.add(spreadType);
-        }
-        if (minDomains !== undefined &&
-          (typeof minDomains !== "number" || !Number.isInteger(minDomains) || minDomains < 1 || minDomains > 2_147_483_647)) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be a positive int32", field: `${field}.minDomains` });
-        }
-        if (minDomains !== undefined && whenUnsatisfiable !== "DoNotSchedule") {
-          causes.push({ reason: "FieldValueInvalid", message: "can only be used when whenUnsatisfiable is DoNotSchedule", field: `${field}.minDomains` });
-        }
-        for (const policyField of ["nodeAffinityPolicy", "nodeTaintsPolicy"] as const) {
-          const policy = rawConstraint[policyField];
-          if (policy !== undefined && policy !== "Honor" && policy !== "Ignore") {
-            causes.push({ reason: "FieldValueNotSupported", message: "must be Honor or Ignore", field: `${field}.${policyField}` });
-          }
-        }
-        const selector = rawConstraint.labelSelector;
-        if (selector !== undefined && !isRecord(selector)) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be an object", field: `${field}.labelSelector` });
-        }
-        const selectorObject = isRecord(selector) ? selector : undefined;
-        const selectorKeys = new Set(Object.keys(isRecord(selectorObject?.matchLabels) ? selectorObject.matchLabels : {}));
-        if (Array.isArray(selectorObject?.matchExpressions)) {
-          for (const expression of selectorObject.matchExpressions) {
-            if (isRecord(expression) && typeof expression.key === "string") selectorKeys.add(expression.key);
-          }
-        }
-        const matchLabelKeys = rawConstraint.matchLabelKeys;
-        if (matchLabelKeys !== undefined && !Array.isArray(matchLabelKeys)) {
-          causes.push({ reason: "FieldValueInvalid", message: "must be an array of label keys", field: `${field}.matchLabelKeys` });
-        } else if (Array.isArray(matchLabelKeys)) {
-          const seenMatchLabelKeys = new Set<string>();
-          matchLabelKeys.forEach((key, keyIndex) => {
-            const keyField = `${field}.matchLabelKeys[${keyIndex}]`;
-            if (typeof key !== "string" || !validQualifiedName(key)) {
-              causes.push({ reason: "FieldValueInvalid", message: "must be a valid label key", field: keyField });
-              return;
-            }
-            if (seenMatchLabelKeys.has(key)) {
-              causes.push({ reason: "FieldValueDuplicate", message: "label key must be unique", field: keyField });
-            }
-            if (selectorKeys.has(key)) {
-              causes.push({ reason: "FieldValueInvalid", message: "must not also appear in labelSelector", field: keyField });
-            }
-            seenMatchLabelKeys.add(key);
-          });
-        }
-      });
-    }
-  }
-  validatePodAffinity(spec, causes);
-  if (spec !== undefined) {
-    validatePodContainerNames(spec, causes);
-    validatePodContainerResources(spec, causes);
-    validatePodEphemeralContainers(spec, causes);
   }
   if (causes.length > 0) throw invalid("Pod", object.metadata?.name, causes);
 }
@@ -752,6 +378,16 @@ function validateNamespace(object: KubernetesObject): void {
     causes.push({ reason: "FieldValueInvalid", message: "must be a valid DNS label", field: "metadata.name" });
   }
   if (causes.length > 0) throw invalid("Namespace", object.metadata?.name, causes);
+}
+
+/** `podCIDR` and `podCIDRs` are one value: the older field always holds the first range. */
+function defaultNodePodCidrs(object: KubernetesObject): void {
+  const spec = isRecord(object.spec) ? object.spec : undefined;
+  if (spec === undefined) return;
+  const single = typeof spec.podCIDR === "string" ? spec.podCIDR : "";
+  const ranges: unknown[] = Array.isArray(spec.podCIDRs) ? spec.podCIDRs : [];
+  if (single !== "" && ranges.length === 0) spec.podCIDRs = [single];
+  else if (single === "" && typeof ranges[0] === "string") spec.podCIDR = ranges[0];
 }
 
 function validateNode(object: KubernetesObject): void {
@@ -1286,14 +922,6 @@ function validatePersistentVolume(object: KubernetesObject): void {
   if (isRecord(spec.nfs)) validateNfsSource(spec.nfs, "spec.nfs", causes);
   if (isRecord(spec.fc)) validateFibreChannelSource(spec.fc, "spec.fc", causes);
   if (isRecord(spec.flexVolume)) validateFlexVolumeSource(spec.flexVolume, "spec.flexVolume", causes);
-  const className = spec.volumeAttributesClassName;
-  if (className !== undefined && className !== null && (typeof className !== "string" || className === "")) {
-    causes.push({
-      reason: "FieldValueInvalid",
-      message: "must be a non-empty string when specified",
-      field: "spec.volumeAttributesClassName",
-    });
-  }
   if (causes.length > 0) throw invalid("PersistentVolume", object.metadata.name, causes);
 }
 
@@ -1347,21 +975,7 @@ function validatePodVolumeSources(spec: Record<string, unknown>, field: string, 
         causes.push({ reason: "FieldValueInvalid", message: "must be a valid label", field: path + ".metadata.labels" });
       }
     }
-    const claim = isRecord(template.spec) ? template.spec : {};
-    const modes = Array.isArray(claim.accessModes) ? claim.accessModes : [];
-    const supported = ["ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"];
-    if (modes.length === 0 || modes.some((mode) => !supported.includes(String(mode))) ||
-      modes.includes("ReadWriteOncePod") && modes.some((mode) => mode !== "ReadWriteOncePod")) {
-      causes.push({ reason: "FieldValueInvalid", message: "must contain supported access modes", field: path + ".spec.accessModes" });
-    }
-    const requests = isRecord(claim.resources) && isRecord(claim.resources.requests) ? claim.resources.requests : {};
-    const storage = parseResourceQuantity(requests.storage, "storage");
-    if (storage === undefined || storage <= 0n) {
-      causes.push({ reason: "FieldValueInvalid", message: "must be a positive storage quantity", field: path + ".spec.resources.requests.storage" });
-    }
-    if (claim.volumeMode !== undefined && claim.volumeMode !== "Filesystem" && claim.volumeMode !== "Block") {
-      causes.push({ reason: "FieldValueNotSupported", message: "must be Filesystem or Block", field: path + ".spec.volumeMode" });
-    }
+    causes.push(...persistentVolumeClaimSpecCauses(isRecord(template.spec) ? template.spec : {}, path + ".spec"));
   }
 }
 
@@ -1787,9 +1401,6 @@ function validateReplicaController(object: KubernetesObject): void {
   const labels = isRecord(template?.metadata) && isRecord(template.metadata.labels) ? template.metadata.labels : {};
   const causes: StatusCause[] = [];
   if (template === undefined) causes.push({ reason: "FieldValueRequired", message: "template is required", field: "spec.template" });
-  else if (podSpec === undefined || !Array.isArray(podSpec.containers) || podSpec.containers.length === 0) {
-    causes.push({ reason: "FieldValueRequired", message: "at least one container is required", field: "spec.template.spec.containers" });
-  }
   const selector = isRecord(spec.selector) ? spec.selector : undefined;
   const replicaSet = object.kind === "ReplicaSet";
   const matchLabels = replicaSet && isRecord(selector?.matchLabels) ? selector.matchLabels : replicaSet ? {} : selector ?? {};
@@ -1946,7 +1557,7 @@ function defaultDeployment(object: KubernetesObject): void {
   if (spec.revisionHistoryLimit === undefined || spec.revisionHistoryLimit === null) spec.revisionHistoryLimit = 10;
   if (spec.paused === undefined || spec.paused === null) spec.paused = false;
   const strategy = isRecord(spec.strategy) ? spec.strategy : {};
-  if (strategy.type === undefined || strategy.type === null) strategy.type = "RollingUpdate";
+  if (!strategy.type) strategy.type = "RollingUpdate";
   if (strategy.type === "RollingUpdate") {
     const rollingUpdate = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : {};
     if (rollingUpdate.maxSurge === undefined || rollingUpdate.maxSurge === null) rollingUpdate.maxSurge = "25%";
@@ -2042,22 +1653,16 @@ function validateDaemonSet(object: KubernetesObject): void {
     if (strategyType !== undefined && strategyType !== "RollingUpdate" && strategyType !== "OnDelete") {
       causes.push({ reason: "FieldValueNotSupported", message: "must be RollingUpdate or OnDelete", field: "spec.updateStrategy.type" });
     }
-    if (strategyType === "OnDelete" && strategy.rollingUpdate !== undefined) {
-      causes.push({ reason: "FieldValueForbidden", message: "rollingUpdate is only valid for the RollingUpdate strategy", field: "spec.updateStrategy.rollingUpdate" });
-    }
-    const rolling = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : undefined;
+    // A leftover rollingUpdate is ignored after a switch to OnDelete.
+    const rolling = strategyType === "RollingUpdate" && isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : undefined;
     const validateIntOrPercent = (value: unknown, field: string): boolean => {
       if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return true;
       if (typeof value === "string" && /^\d+%$/.test(value)) return true;
       causes.push({ reason: "FieldValueInvalid", message: "must be a non-negative integer or percentage", field });
       return false;
     };
-    const unavailableValid = rolling?.maxUnavailable === undefined || validateIntOrPercent(rolling.maxUnavailable, "spec.updateStrategy.rollingUpdate.maxUnavailable");
-    const surgeValid = rolling?.maxSurge === undefined || validateIntOrPercent(rolling.maxSurge, "spec.updateStrategy.rollingUpdate.maxSurge");
-    const bothZero = (value: unknown): boolean => value === 0 || value === "0%";
-    if (rolling !== undefined && unavailableValid && surgeValid &&
-      bothZero(rolling.maxUnavailable) && bothZero(rolling.maxSurge)) {
-      causes.push({ reason: "FieldValueInvalid", message: "maxUnavailable and maxSurge cannot both be zero", field: "spec.updateStrategy.rollingUpdate" });
+    for (const field of ["maxUnavailable", "maxSurge"]) {
+      if (rolling?.[field] !== undefined) validateIntOrPercent(rolling[field], "spec.updateStrategy.rollingUpdate." + field);
     }
   }
   if (causes.length > 0) throw invalid("DaemonSet", object.metadata?.name, causes);
@@ -2069,7 +1674,7 @@ function defaultDaemonSet(object: KubernetesObject): void {
   if (spec.minReadySeconds === undefined || spec.minReadySeconds === null) spec.minReadySeconds = 0;
   if (spec.revisionHistoryLimit === undefined || spec.revisionHistoryLimit === null) spec.revisionHistoryLimit = 10;
   const strategy = isRecord(spec.updateStrategy) ? spec.updateStrategy : {};
-  if (strategy.type === undefined || strategy.type === null) strategy.type = "RollingUpdate";
+  if (!strategy.type) strategy.type = "RollingUpdate";
   if (strategy.type === "RollingUpdate") {
     const rolling = isRecord(strategy.rollingUpdate) ? strategy.rollingUpdate : {};
     if (rolling.maxUnavailable === undefined || rolling.maxUnavailable === null) rolling.maxUnavailable = 1;
@@ -2085,15 +1690,13 @@ function defaultStatefulSet(object: KubernetesObject, maxUnavailableEnabled: boo
   if (spec.replicas === undefined || spec.replicas === null) spec.replicas = 1;
   if (spec.minReadySeconds === undefined || spec.minReadySeconds === null) spec.minReadySeconds = 0;
   if (spec.revisionHistoryLimit === undefined || spec.revisionHistoryLimit === null) spec.revisionHistoryLimit = 10;
-  if (spec.podManagementPolicy === undefined || spec.podManagementPolicy === null) spec.podManagementPolicy = "OrderedReady";
-  const ordinals = isRecord(spec.ordinals) ? spec.ordinals : {};
-  if (ordinals.start === undefined || ordinals.start === null) ordinals.start = 0;
-  spec.ordinals = ordinals;
+  if (!spec.podManagementPolicy) spec.podManagementPolicy = "OrderedReady";
+  if (spec.volumeClaimTemplates !== undefined) spec.volumeClaimTemplates = defaultClaimTemplates(spec.volumeClaimTemplates);
   const retention = isRecord(spec.persistentVolumeClaimRetentionPolicy)
     ? spec.persistentVolumeClaimRetentionPolicy
     : {};
-  if (retention.whenDeleted === undefined || retention.whenDeleted === null) retention.whenDeleted = "Retain";
-  if (retention.whenScaled === undefined || retention.whenScaled === null) retention.whenScaled = "Retain";
+  if (!retention.whenDeleted) retention.whenDeleted = "Retain";
+  if (!retention.whenScaled) retention.whenScaled = "Retain";
   spec.persistentVolumeClaimRetentionPolicy = retention;
   const strategy = isRecord(spec.updateStrategy) ? spec.updateStrategy : {};
   if (strategy.type === undefined || strategy.type === null || strategy.type === "") {
@@ -2128,7 +1731,7 @@ function validateStatefulSet(object: KubernetesObject, allowRecreateStrategy: bo
     if (policy !== undefined && policy !== "OrderedReady" && policy !== "Parallel") {
       causes.push({ reason: "FieldValueNotSupported", message: "must be OrderedReady or Parallel", field: "spec.podManagementPolicy" });
     }
-    const ordinals = spec.ordinals as Record<string, unknown>;
+    const ordinals = isRecord(spec.ordinals) ? spec.ordinals : {};
     if (ordinals.start !== undefined && (typeof ordinals.start !== "number" || !Number.isSafeInteger(ordinals.start) || ordinals.start < 0)) {
       causes.push({ reason: "FieldValueInvalid", message: "must be a non-negative integer", field: "spec.ordinals.start" });
     }
@@ -2678,6 +2281,7 @@ export const CORE_V1_RESOURCES: ResourceDefinition[] = [
   define("events", "Event", true, { shortNames: ["ev"] }),
   define("limitranges", "LimitRange", true, { shortNames: ["limits"], validate: validateLimitRange }),
   define("namespaces", "Namespace", false, {
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"],
     shortNames: ["ns"],
     subresources: ["status", "finalize"],
     generateNameValidation: "dns-label",
@@ -2895,6 +2499,12 @@ interface SchemaValidationState {
   warnings: string[];
   definitions: Record<string, unknown>;
   builtinSchema: boolean;
+  /** Writes outside the status subresource discard the status, so missing status fields do not matter. */
+  statusDiscarded: boolean;
+  /** Set below anyOf, allOf, oneOf and not, where schemas only restrict values. */
+  valueValidation?: boolean;
+  /** Set while checking a value that an update leaves alone. Upstream tolerates existing errors there. */
+  unchanged?: boolean;
 }
 
 interface SchemaObjectFields {
@@ -2927,12 +2537,6 @@ function schemaObjectFields(schema: Record<string, unknown>): SchemaObjectFields
   return fields;
 }
 
-function openApiDefinitionName(reference: string): string {
-  const name = reference.slice("#/definitions/".length);
-  return name.includes("~") || name.includes("%")
-    ? decodeURIComponent(name.replaceAll("~1", "/").replaceAll("~0", "~")) : name;
-}
-
 function fieldPath(parent: string, child: string): string {
   return parent === "" ? child : parent + "." + child;
 }
@@ -2943,8 +2547,67 @@ function addSchemaCause(
   message: string,
   reason = "FieldValueInvalid",
 ): void {
-  if (state.causes.length >= 100) return;
+  if (state.causes.length >= 100 || state.unchanged === true) return;
   state.causes.push({ reason, message, field });
+}
+
+/** Allows the same relative rounding error of 1e-9 as upstream, so 0.3 is a multiple of 0.1. */
+function isMultipleOf(value: number, factor: number): boolean {
+  if (factor <= 0) return false;
+  const quotient = factor < 1 ? 1 / factor * value : value / factor;
+  if (Number.isInteger(quotient)) return Number.isSafeInteger(quotient);
+  const whole = Math.trunc(quotient), difference = Math.abs(quotient - whole);
+  return whole !== 0 && difference / (Math.abs(quotient) + Math.abs(whole)) < 1e-9;
+}
+
+/** Checks a value against the schemas in anyOf, oneOf, allOf and not. These never default or prune fields. */
+function checkCombinedSchemas(
+  value: unknown, schema: Record<string, unknown>, path: string, state: SchemaValidationState, depth: number,
+): void {
+  if (state.unchanged === true) return;
+  const causesOf = (entry: unknown): StatusCause[] => {
+    if (!isRecord(entry)) return [];
+    const nested: SchemaValidationState = { ...state, causes: [], unknownFields: [], warnings: [], valueValidation: true };
+    applyOpenApiSchema(value, entry, path, nested, depth + 1);
+    return nested.causes;
+  };
+  const alternatives = (keyword: string): unknown[] => Array.isArray(schema[keyword]) ? schema[keyword] : [];
+  const report = (message: string, causes: StatusCause[] = []): void => {
+    addSchemaCause(state, path, JSON.stringify(path) + " " + message);
+    for (const cause of causes) addSchemaCause(state, cause.field ?? path, cause.message ?? "", cause.reason);
+  };
+  const fewest = (results: StatusCause[][]): StatusCause[] =>
+    results.reduce((best, causes) => causes.length < best.length ? causes : best);
+
+  const anyOf = alternatives("anyOf");
+  if (anyOf.length > 0) {
+    const results: StatusCause[][] = [];
+    for (const entry of anyOf) {
+      results.push(causesOf(entry));
+      if (results.at(-1)!.length === 0) break;
+    }
+    if (results.at(-1)!.length > 0) report("must validate at least one schema (anyOf)", fewest(results));
+  }
+  const oneOf = alternatives("oneOf").map(causesOf);
+  if (oneOf.length > 0) {
+    const valid = oneOf.filter((causes) => causes.length === 0).length;
+    if (valid === 0) report("must validate one and only one schema (oneOf). Found none valid", fewest(oneOf));
+    else if (valid > 1) report(`must validate one and only one schema (oneOf). Found ${valid} valid alternatives`);
+  }
+  const allOf = alternatives("allOf").map(causesOf).filter((causes) => causes.length > 0);
+  if (allOf.length > 0) {
+    report("must validate all the schemas (allOf)" + (allOf.length === alternatives("allOf").length ? ". None validated" : ""), allOf.flat());
+  }
+  if (isRecord(schema.not) && causesOf(schema.not).length === 0) report("must not validate the schema (not)");
+}
+
+/** The previous value of each list item, for lists whose items have an identity. */
+function previousListItem(schema: Record<string, unknown>, previous: unknown): (item: unknown) => unknown {
+  const keys = schema["x-kubernetes-list-map-keys"];
+  if (!Array.isArray(previous) || schema["x-kubernetes-list-type"] !== "map" || !Array.isArray(keys)) return () => undefined;
+  const identity = (item: unknown): string => JSON.stringify(isRecord(item) ? keys.map((key) => item[String(key)] ?? null) : []);
+  const items = new Map(previous.map((item) => [identity(item), item as unknown]));
+  return (item) => items.get(identity(item));
 }
 
 function matchesSchemaType(value: unknown, type: string): boolean {
@@ -2965,7 +2628,12 @@ function applyOpenApiSchema(
   path: string,
   state: SchemaValidationState,
   depth = 0,
+  definitionName?: string,
+  previous?: unknown,
 ): unknown {
+  if (previous !== undefined && state.unchanged !== true && isDeepStrictEqual(value, previous)) {
+    return applyOpenApiSchema(value, schema, path, { ...state, unchanged: true }, depth, definitionName);
+  }
   if (depth > 128) {
     addSchemaCause(state, path, "exceeds the maximum schema nesting depth");
     return value;
@@ -2978,27 +2646,29 @@ function applyOpenApiSchema(
       name === "io.k8s.apimachinery.pkg.runtime.RawExtension") && isRecord(value)) return value;
     const definition = state.definitions[name];
     if (isRecord(definition)) {
-      value = applyOpenApiSchema(value, definition, path, state, depth + 1);
+      value = applyOpenApiSchema(value, definition, path, state, depth + 1, name);
       if (Object.keys(schema).every((key) => key === "$ref" || key === "description" || key === "title")) {
         return value;
       }
     }
   }
   if (value === null) return value;
+  if (!state.builtinSchema) checkCombinedSchemas(value, schema, path, state, depth);
 
   const type = typeof schema.type === "string"
     ? schema.type
-    : isRecord(schema.properties) || schema.additionalProperties !== undefined
+    : state.valueValidation !== true && (isRecord(schema.properties) || schema.additionalProperties !== undefined)
       ? "object"
       : undefined;
   const intOrString = schema["x-kubernetes-int-or-string"] === true || schema.format === "int-or-string";
   if (intOrString) {
     if (typeof value !== "string" && !(typeof value === "number" && Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647)) {
       addSchemaCause(state, path, "must be a string or signed 32-bit integer");
+      return value;
     }
-    return value;
-  }
-  if (type !== undefined && !matchesSchemaType(value, type)) {
+    // Custom schemas can also restrict these values, for example with a pattern for quantities.
+    if (state.builtinSchema) return value;
+  } else if (type !== undefined && !matchesSchemaType(value, type)) {
     addSchemaCause(state, path, "must be of type " + type);
     return value;
   }
@@ -3009,11 +2679,18 @@ function applyOpenApiSchema(
   }
 
   if (typeof value === "number") {
-    if (typeof schema.minimum === "number" && value < schema.minimum) {
-      addSchemaCause(state, path, "must be greater than or equal to " + schema.minimum);
+    if (typeof schema.minimum === "number") {
+      if (schema.exclusiveMinimum === true) {
+        if (value <= schema.minimum) addSchemaCause(state, path, "must be greater than " + schema.minimum);
+      } else if (value < schema.minimum) addSchemaCause(state, path, "must be greater than or equal to " + schema.minimum);
     }
-    if (typeof schema.maximum === "number" && value > schema.maximum) {
-      addSchemaCause(state, path, "must be less than or equal to " + schema.maximum);
+    if (typeof schema.maximum === "number") {
+      if (schema.exclusiveMaximum === true) {
+        if (value >= schema.maximum) addSchemaCause(state, path, "must be less than " + schema.maximum);
+      } else if (value > schema.maximum) addSchemaCause(state, path, "must be less than or equal to " + schema.maximum);
+    }
+    if (typeof schema.multipleOf === "number" && !isMultipleOf(value, schema.multipleOf)) {
+      addSchemaCause(state, path, "must be a multiple of " + schema.multipleOf);
     }
     if (schema.format === "int32" && (value < -2_147_483_648 || value > 2_147_483_647)) {
       addSchemaCause(state, path, "must fit in a signed 32-bit integer");
@@ -3033,12 +2710,15 @@ function applyOpenApiSchema(
     if (typeof schema.pattern === "string") {
       try {
         if (!compileRE2(schema.pattern).test(value)) addSchemaCause(state, path, "must match pattern " + schema.pattern);
-      } catch {
-        addSchemaCause(state, path, "has an invalid validation pattern");
+      } catch (error) {
+        const { message } = error as Error;
+        addSchemaCause(state, path, message.startsWith("value is too long") ? message : "has an invalid validation pattern");
       }
     }
-    if (schema.format === "date-time" && !Number.isFinite(Date.parse(value))) {
-      addSchemaCause(state, path, "must be a valid date-time");
+    if (typeof schema.format === "string" && (state.builtinSchema
+      ? schema.format === "date-time" && !Number.isFinite(Date.parse(value))
+      : !matchesStringFormat(schema.format, value))) {
+      addSchemaCause(state, path, "must be a valid " + schema.format);
     }
   }
 
@@ -3050,14 +2730,22 @@ function applyOpenApiSchema(
       addSchemaCause(state, path, "must contain at most " + schema.maxItems + " items");
     }
     if (schema.uniqueItems === true) {
+      const seen = new Set<string>();
       for (let index = 0; index < value.length; index += 1) {
-        if (value.slice(0, index).some((item) => isDeepStrictEqual(item, value[index]))) {
-          addSchemaCause(state, path + "[" + index + "]", "must be unique");
-        }
+        const item = identityJson(value[index]);
+        if (seen.has(item)) addSchemaCause(state, path + "[" + index + "]", "must be unique");
+        seen.add(item);
       }
     }
     if (isRecord(schema.items)) {
-      return value.map((item, index) => applyOpenApiSchema(item, schema.items as Record<string, unknown>, path + "[" + index + "]", state, depth + 1));
+      const items = schema.items, previousItem = previousListItem(schema, previous);
+      return value.map((item, index) => {
+        const itemPath = path + "[" + index + "]";
+        if (item === null && !state.builtinSchema && items.nullable !== true && typeof items.type === "string") {
+          addSchemaCause(state, itemPath, "must be of type " + items.type);
+        }
+        return applyOpenApiSchema(item, items, itemPath, state, depth + 1, undefined, previousItem(item));
+      });
     }
     return value;
   }
@@ -3073,10 +2761,13 @@ function applyOpenApiSchema(
   const required = fields?.required ?? [...new Set([...(embedded ? ["apiVersion", "kind"] : []), ...(Array.isArray(schema.required)
     ? schema.required.filter((entry): entry is string => typeof entry === "string")
     : [])])];
+  const optional = state.builtinSchema && required.length > 0 ? optionalRequiredFields(definitionName) : undefined;
+  const zeroValues: Array<[string, unknown]> = [];
   for (const property of required) {
-    if (!Object.hasOwn(value, property)) {
+    if (Object.hasOwn(value, property) || (state.statusDiscarded && /^status(?![^.[])/.test(path))) continue;
+    if (optional === undefined || !Object.hasOwn(optional, property)) {
       addSchemaCause(state, fieldPath(path, property), "Required value", "FieldValueRequired");
-    }
+    } else if (optional[property] !== null) zeroValues.push([property, structuredClone(optional[property])]);
   }
   if (embedded) {
     if (typeof value.apiVersion === "string" && (value.apiVersion === "" || value.apiVersion.split("/").length > 2)) {
@@ -3098,18 +2789,19 @@ function applyOpenApiSchema(
   const output: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
     const childSchema = Object.hasOwn(properties, key) ? properties[key] : undefined;
+    const previousChild = isRecord(previous) && Object.hasOwn(previous, key) ? previous[key] : undefined;
     let entry: unknown;
     if (isRecord(childSchema)) {
-      entry = applyOpenApiSchema(child, childSchema, fieldPath(path, key), state, depth + 1);
+      entry = applyOpenApiSchema(child, childSchema, fieldPath(path, key), state, depth + 1, undefined, previousChild);
     } else if (isRecord(additionalProperties)) {
-      entry = applyOpenApiSchema(child, additionalProperties, fieldPath(path, key), state, depth + 1);
+      entry = applyOpenApiSchema(child, additionalProperties, fieldPath(path, key), state, depth + 1, undefined, previousChild);
     } else if (additionalProperties === true || preserveUnknown ||
       (fields === undefined ? Object.keys(properties).length === 0 : !fields.hasProperties) && type === undefined) {
       entry = child;
     } else {
       const unknownPath = fieldPath(path, key);
       if (state.unknownFields.length < 100) state.unknownFields.push(unknownPath);
-      if (state.mode === "Warn" && state.warnings.length < 100) state.warnings.push(unknownPath);
+      if (state.mode === "Warn" && state.warnings.length < 100) state.warnings.push("unknown field " + JSON.stringify(unknownPath));
       continue;
     }
     if (key in output) Object.defineProperty(output, key, { value: entry, enumerable: true, configurable: true, writable: true });
@@ -3126,6 +2818,7 @@ function applyOpenApiSchema(
       );
     }
   }
+  for (const [key, zero] of zeroValues) output[key] = zero;
   return output;
 }
 
@@ -3144,8 +2837,10 @@ function validateAndPruneObject(
     warnings: [],
     definitions,
     builtinSchema: resource.openApiSchema === undefined,
+    statusDiscarded: resource.openApiSchema === undefined && options.statusOnly !== true,
   };
-  const normalized = applyOpenApiSchema(value, schema, "", state);
+  const normalized = applyOpenApiSchema(value, schema, "", state, 0, resource.schemaName,
+    resource.customResourceDefinition === undefined ? undefined : options.previous);
   return {
     value: isRecord(normalized) ? normalized as unknown as KubernetesObject : value,
     unknownFields: state.unknownFields,
@@ -3191,55 +2886,19 @@ export function openApiSchemaAtPath(resource: ResourceDefinition, path: string[]
   return openApiSchemaForPath(resource, path, true);
 }
 
+/** True when the field holds any object, such as the data of a ControllerRevision, that is only ever replaced as a whole. */
+export function isRawExtensionAtPath(resource: ResourceDefinition, path: string[]): boolean {
+  return openApiSchemaForPath(resource, path, false)?.$ref === "#/definitions/io.k8s.apimachinery.pkg.runtime.RawExtension";
+}
+
 export function openApiSemanticEqual(
   resource: ResourceDefinition,
   path: string[],
   left: unknown,
   right: unknown,
 ): boolean {
-  if (isDeepStrictEqual(left, right)) return true;
-  const definitions = openApiDefinitions(resource.schemaVersion);
-  const quantity = (value: unknown): bigint | undefined => {
-    const negative = typeof value === "string" ? value.startsWith("-") : typeof value === "number" && value < 0;
-    const magnitude = negative && typeof value === "string" ? value.slice(1) :
-      negative && typeof value === "number" ? -value : value;
-    const parsed = parseExactResourceQuantity(magnitude);
-    return parsed === undefined || !negative ? parsed : -parsed;
-  };
-  const equal = (a: unknown, b: unknown, schema: unknown): boolean => {
-    if (isDeepStrictEqual(a, b)) return true;
-    if (!isRecord(schema)) return false;
-    const reference = schema.$ref;
-    if (reference === "#/definitions/io.k8s.apimachinery.pkg.api.resource.Quantity") {
-      const first = quantity(a), second = quantity(b);
-      return first !== undefined && second !== undefined && first === second;
-    }
-    if (typeof reference === "string" && reference.startsWith("#/definitions/")) {
-      const name = openApiDefinitionName(reference);
-      const definition = definitions[name];
-      if (!isRecord(definition)) return false;
-      schema = { ...definition, ...schema };
-    }
-    if (!isRecord(schema)) return false;
-    const map = isRecord(schema.additionalProperties) || schema.additionalProperties === true;
-    if (a == null || b == null) {
-      const other = a == null ? b : a;
-      return other == null || (schema.type === "array" && Array.isArray(other) && other.length === 0) ||
-        (map && isRecord(other) && Object.keys(other).length === 0);
-    }
-    if (Array.isArray(a) || Array.isArray(b)) {
-      return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
-        a.every((item, index) => equal(item, b[index], schema.items));
-    }
-    if (isRecord(a) && isRecord(b)) {
-      const properties = isRecord(schema.properties) ? schema.properties : {};
-      return [...new Set([...Object.keys(a), ...Object.keys(b)])].every((key) =>
-        equal(a[key], b[key], properties[key] ?? (map ? schema.additionalProperties : undefined)));
-    }
-    return false;
-  };
   // Keep the final reference so quantity values can be compared by value.
-  return equal(left, right, openApiSchemaForPath(resource, path, false));
+  return goSemanticEqual(left, right, openApiSchemaForPath(resource, path, false), openApiDefinitions(resource.schemaVersion));
 }
 
 export function validateResourceSchema(
@@ -3253,8 +2912,8 @@ export function validateResourceSchema(
   const duplicates = options.duplicateFields ?? [];
   if (options.fieldValidation === "Strict" && (result.unknownFields.length > 0 || duplicates.length > 0)) {
     const unknownFields = [...new Set(result.unknownFields)];
-    const problems = [...unknownFields.map((field) => "unknown field " + JSON.stringify(field)),
-      ...duplicates.map((field) => "duplicate field " + JSON.stringify(field))];
+    const { yaml, json } = duplicateFieldProblems(duplicates);
+    const problems = [...yaml, ...unknownFields.map((field) => "unknown field " + JSON.stringify(field)), ...json];
     throw new ApiError("BadRequest", "strict decoding error: " + problems.join(", "), {
       name,
       kind,
@@ -3262,7 +2921,7 @@ export function validateResourceSchema(
     });
   }
   if ((options.fieldValidation ?? "Warn") === "Warn") {
-    options.warnings?.push(...duplicates.map((field) => "duplicate field " + JSON.stringify(field)));
+    options.warnings?.push(...duplicates.map(duplicateFieldWarning));
   }
   if (result.causes.length > 0) throw invalid(kind, name, result.causes);
   options.warnings?.push(...result.warnings);
@@ -3445,12 +3104,6 @@ function inferredKind(plural: string): string {
     : singular[0]!.toUpperCase() + singular.slice(1);
 }
 
-function singularNameFor(plural: string, kind: string): string {
-  if (kind === "Endpoints") return "endpoint";
-  if (plural.endsWith("ies")) return plural.slice(0, -3) + "y";
-  return plural.endsWith("s") ? plural.slice(0, -1) : plural;
-}
-
 function schemaNamesByKind(definitions: Record<string, unknown>): Map<string, string> {
   const result = new Map<string, string>();
   for (const [name, value] of Object.entries(definitions)) {
@@ -3476,6 +3129,9 @@ export function deriveUpstreamResourceCatalog(): ResourceDefinition[] {
     schemaName?: string;
   }>();
   const methods = new Set(["get", "post", "put", "patch", "delete"]);
+  // Every resource that can be watched has a legacy watch URL. ComponentStatus can only be listed.
+  const watchPrefix = /^(\/(?:api\/[^/]+|apis\/[^/]+\/[^/]+)\/)watch\//;
+  const watchable = new Set(Object.keys(paths).filter((path) => watchPrefix.test(path)).map((path) => path.replace(watchPrefix, "$1")));
 
   for (const [path, pathItem] of Object.entries(paths)) {
     // Legacy watch and proxy URLs describe operations on resources.
@@ -3503,7 +3159,9 @@ export function deriveUpstreamResourceCatalog(): ResourceDefinition[] {
         current.kind = gvk.kind;
       }
       if (parsed.subresource === undefined) {
-        for (const verb of actionVerb(method, operation["x-kubernetes-action"])) current.verbs.add(verb);
+        for (const verb of actionVerb(method, operation["x-kubernetes-action"])) {
+          if (verb !== "watch" || watchable.has(path)) current.verbs.add(verb);
+        }
       }
     }
     current.schemaName = schemaNames.get(resourceKey(parsed.group, parsed.version, current.kind));
@@ -3515,7 +3173,7 @@ export function deriveUpstreamResourceCatalog(): ResourceDefinition[] {
     group: resource.group,
     version: resource.version,
     plural: resource.plural,
-    singularName: singularNameFor(resource.plural, resource.kind),
+    singularName: resource.kind.toLowerCase(),
     kind: resource.kind,
     namespaced: resource.namespaced,
     verbs: [...resource.verbs].sort(),
@@ -3770,12 +3428,12 @@ function customResourcesForDefinition(value: KubernetesObject): ResourceDefiniti
     customScale?: CustomResourceScalePaths;
     selectableFields: string[];
   }> = [];
-  let servedCount = 0;
   let storageVersion: string | undefined;
   let storageCount = 0;
   for (const [index, version] of versions.entries()) {
     const versionName = version.name;
     const versionField = "spec.versions[" + index + "]";
+    if (version.storage === true) storageCount += 1;
     if (Array.isArray(version.additionalPrinterColumns)) {
       for (const [columnIndex, column] of version.additionalPrinterColumns.entries()) {
         const field = versionField + ".additionalPrinterColumns[" + columnIndex + "]";
@@ -3798,7 +3456,7 @@ function customResourcesForDefinition(value: KubernetesObject): ResourceDefiniti
         }
       }
     }
-    if (typeof versionName !== "string" || !/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(versionName)) {
+    if (typeof versionName !== "string" || versionName.length > 63 || !/^[a-z](?:[-a-z0-9]*[a-z0-9])?$/.test(versionName)) {
       nameCauses.push({ reason: "FieldValueInvalid", message: "must be a valid lowercase API version name", field: versionField + ".name" });
       continue;
     }
@@ -3818,10 +3476,7 @@ function customResourcesForDefinition(value: KubernetesObject): ResourceDefiniti
         });
       }
     }
-    if (version.storage === true) {
-      storageVersion = versionName;
-      storageCount += 1;
-    }
+    if (version.storage === true) storageVersion = versionName;
     const schema = isRecord(version.schema) && isRecord(version.schema.openAPIV3Schema)
       ? version.schema.openAPIV3Schema
       : undefined;
@@ -3862,16 +3517,12 @@ function customResourcesForDefinition(value: KubernetesObject): ResourceDefiniti
         }
       }
     }
-    if (version.served === true) servedCount += 1;
     if (schema !== undefined) {
       versionSchemas.push({ version, schema, selectableFields, ...(scaleConfiguration === undefined ? {} : { customScale: scaleConfiguration }) });
     }
   }
   if (storageCount !== 1) {
     nameCauses.push({ reason: "FieldValueInvalid", message: "exactly one version must set storage to true", field: "spec.versions" });
-  }
-  if (servedCount === 0) {
-    nameCauses.push({ reason: "FieldValueInvalid", message: "at least one version must be served", field: "spec.versions" });
   }
   const conversion = isRecord(spec.conversion) ? spec.conversion : undefined;
   const strategy = conversion?.strategy ?? "None";
@@ -4062,7 +3713,6 @@ function customResourceOpenApiV2Schema(schema: Record<string, unknown>, root = t
 export class ResourceRegistry {
   private readonly byKey = new Map<string, ResourceDefinition>();
   private readonly byKind = new Map<string, ResourceDefinition[]>();
-  private readonly aliases = new Map<string, ResourceDefinition>();
   private readonly customResources = new Map<string, ResourceDefinition[]>();
   private schemaRevision = 0;
   readonly taintTolerationComparisonOperators: boolean;
@@ -4119,15 +3769,11 @@ export class ResourceRegistry {
         ((resource.kind === "ClusterTrustBundle" && options.clusterTrustBundle === false) ||
          (resource.kind === "PodCertificateRequest" && options.podCertificateRequest === false))) continue;
       this.setResource(resource);
-      if (resource.group === "" && resource.version === "v1") {
-        for (const shortName of resource.shortNames ?? []) this.aliases.set(shortName, resource);
-      }
     }
   }
 
   getByPlural(plural: string, group = "", version = "v1"): ResourceDefinition | undefined {
-    return this.byKey.get(resourceKey(group, version, plural)) ??
-      (group === "" && version === "v1" ? this.aliases.get(plural) : undefined);
+    return this.byKey.get(resourceKey(group, version, plural));
   }
 
   getByKind(kind: string, group = "", version = "v1"): ResourceDefinition | undefined {
@@ -4484,20 +4130,30 @@ export function normalizeObject(
   }
   const input = resource.customResourceDefinition !== undefined && resource.openApiSchema !== undefined && options.validateSchema !== false
     ? defaultCustomResource(value, resource.openApiSchema) as Record<string, unknown> : value;
+  const builtinSchemaName = resource.customResourceDefinition === undefined && resource.openApiSchema === undefined
+    ? resource.schemaName : undefined;
   const rawMetadata = input.metadata;
-  if (rawMetadata !== undefined && !isRecord(rawMetadata)) {
+  if (rawMetadata !== undefined && !isRecord(rawMetadata) && (rawMetadata !== null || builtinSchemaName === undefined)) {
     throw new ApiError("BadRequest", "metadata must be an object");
   }
-  const metadata: ObjectMeta = isRecord(rawMetadata) ? clonePlainObject(rawMetadata) : {};
-  // Metadata is cloned separately so it remains independent of the other fields.
-  const cloneInput = isRecord(rawMetadata) && Object.prototype.propertyIsEnumerable.call(input, "metadata")
-    ? { ...input, metadata: undefined }
-    : input;
-  let object = clonePlainObject(cloneInput) as unknown as KubernetesObject;
+  let object: KubernetesObject;
+  let metadata: ObjectMeta;
+  if (builtinSchemaName !== undefined) {
+    const version = resource.schemaVersion ?? "1.37";
+    object = decodeBuiltinObject(input, builtinSchemaName, version, openApiDefinitions(version)) as unknown as KubernetesObject;
+    metadata = isRecord(object.metadata) ? object.metadata : {};
+  } else {
+    metadata = isRecord(rawMetadata) ? copyPlainObject(rawMetadata) : {};
+    // Metadata is cloned separately so it remains independent of the other fields.
+    const cloneInput = isRecord(rawMetadata) && Object.prototype.propertyIsEnumerable.call(input, "metadata")
+      ? { ...input, metadata: undefined }
+      : input;
+    object = copyPlainObject(cloneInput) as unknown as KubernetesObject;
+  }
   object.apiVersion = typeof input.apiVersion === "string" ? input.apiVersion : resource.apiVersion;
   object.kind = typeof input.kind === "string" ? input.kind : resource.kind;
   object.metadata = metadata;
-  if (resource.group === "" && resource.version === "v1" && resource.kind === "Node" && object.spec === null) object.spec = {};
+  if (resource.group === "" && resource.version === "v1" && resource.kind === "Node" && input.spec === null) object.spec = {};
   if (resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController" && isRecord(object.spec) &&
       isRecord(object.spec.template) && isRecord(object.spec.template.metadata) && isRecord(object.spec.template.metadata.labels)) {
     const labels = object.spec.template.metadata.labels;
@@ -4544,6 +4200,10 @@ export function normalizeObject(
   if (resource.customResourceDefinition === undefined && resource.group === "networking.k8s.io" && resource.kind === "NetworkPolicy") {
     defaultNetworkPolicy(object);
   }
+  if (resource.customResourceDefinition === undefined) defaultEndpointPorts(object, resource.group, resource.kind);
+  if (resource.apiVersion === "v1" && resource.kind === "Node") defaultNodePodCidrs(object);
+  if (resource.apiVersion === "v1" && resource.kind === "LimitRange") defaultLimitRange(object);
+  if (resource.group === "apiextensions.k8s.io" && resource.kind === "CustomResourceDefinition") defaultCustomResourceDefinition(object);
   if (resource.group === "autoscaling" && resource.kind === "HorizontalPodAutoscaler" && resource.customResourceDefinition === undefined) {
     defaultHorizontalPodAutoscaler(object);
   }
@@ -4670,34 +4330,40 @@ export function normalizeObject(
   let restartPolicyField: string | undefined;
   const objectSpec = isRecord(object.spec) ? object.spec : undefined;
   if (resource.group === "" && resource.version === "v1" && resource.kind === "Pod") {
-    restartPolicySpec = objectSpec;
+    restartPolicySpec = objectSpec ?? {};
     restartPolicyField = "spec";
   } else if (resource.group === "" && resource.version === "v1" && resource.kind === "PodTemplate") {
     const template = isRecord(object.template) ? object.template : undefined;
-    restartPolicySpec = isRecord(template?.spec) ? template.spec : undefined;
+    restartPolicySpec = isRecord(template?.spec) ? template.spec : {};
     restartPolicyField = "template.spec";
   } else if (resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController") {
     const template = isRecord(objectSpec?.template) ? objectSpec.template : undefined;
-    restartPolicySpec = isRecord(template?.spec) ? template.spec : undefined;
+    restartPolicySpec = template === undefined ? undefined : isRecord(template.spec) ? template.spec : {};
     restartPolicyField = "spec.template.spec";
   } else if (resource.group === "apps" && resource.version === "v1" &&
     ["Deployment", "ReplicaSet", "DaemonSet", "StatefulSet"].includes(resource.kind)) {
     const template = isRecord(objectSpec?.template) ? objectSpec.template : undefined;
-    restartPolicySpec = isRecord(template?.spec) ? template.spec : undefined;
+    restartPolicySpec = template === undefined ? undefined : isRecord(template.spec) ? template.spec : {};
     restartPolicyField = "spec.template.spec";
   } else if (resource.group === "batch" && resource.version === "v1" && resource.kind === "Job") {
     const template = isRecord(objectSpec?.template) ? objectSpec.template : undefined;
-    restartPolicySpec = isRecord(template?.spec) ? template.spec : undefined;
+    restartPolicySpec = template === undefined ? undefined : isRecord(template.spec) ? template.spec : {};
     restartPolicyField = "spec.template.spec";
   } else if (resource.group === "batch" && resource.version === "v1" && resource.kind === "CronJob") {
     const jobTemplate = isRecord(objectSpec?.jobTemplate) ? objectSpec.jobTemplate : undefined;
     const jobSpec = isRecord(jobTemplate?.spec) ? jobTemplate.spec : undefined;
     const template = isRecord(jobSpec?.template) ? jobSpec.template : undefined;
-    restartPolicySpec = isRecord(template?.spec) ? template.spec : undefined;
+    restartPolicySpec = template === undefined ? undefined : isRecord(template.spec) ? template.spec : {};
     restartPolicyField = "spec.jobTemplate.spec.template.spec";
   }
   if (restartPolicySpec !== undefined && restartPolicyField !== undefined) {
     const causes: StatusCause[] = [];
+    if (resource.kind === "StatefulSet" && objectSpec !== undefined) restartPolicySpec = statefulSetPodSpec(objectSpec, restartPolicySpec);
+    if (!options.statusOnly) {
+      const { previous } = options, path = restartPolicyField;
+      causes.push(...introducedCauses(workloadPodCauses(object, path), () =>
+        previous === undefined ? [] : workloadPodCauses(previous, path)));
+    }
     const deadline = restartPolicySpec.activeDeadlineSeconds;
     const minimumDeadline = resource.group === "" && resource.kind === "Pod" && options.previous !== undefined ? 0 : 1;
     if (deadline !== undefined && deadline !== null &&
@@ -4754,9 +4420,10 @@ export function normalizeObject(
     validateTaintEntries(scheduling?.tolerations, "scheduling.tolerations", causes, true, resource.taintTolerationComparisonOperators);
     if (causes.length > 0) throw invalid(resource.kind, metadata.name, causes);
   }
-  if (!options.statusOnly && ((resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController") ||
-    (resource.group === "apps" && resource.version === "v1" && resource.kind === "ReplicaSet"))) {
-    validateReplicaController(object);
+  if ((resource.group === "" && resource.version === "v1" && resource.kind === "ReplicationController") ||
+    (resource.group === "apps" && resource.version === "v1" && resource.kind === "ReplicaSet")) {
+    if (isRecord(object.spec)) object.spec.replicas ??= 1;
+    if (!options.statusOnly) validateReplicaController(object);
   }
   if (resource.group === "apps" && resource.version === "v1" && resource.kind === "Deployment") {
     defaultDeployment(object);
@@ -4784,6 +4451,9 @@ export function normalizeObject(
   if (resource.group === "certificates.k8s.io" && resource.kind === "ClusterTrustBundle") validateClusterTrustBundle(object);
   if (resource.group === "certificates.k8s.io" && resource.kind === "PodCertificateRequest") validatePodCertificateRequest(object);
   if (resource.group === "resource.k8s.io") defaultDraRequests(object);
+  const persistentVolume = resource.customResourceDefinition === undefined && resource.group === "" &&
+    (resource.kind === "PersistentVolume" || resource.kind === "PersistentVolumeClaim");
+  if (persistentVolume) defaultPersistentVolumeSpec(object);
   if (resource.group === "" && resource.kind === "PersistentVolumeClaim") {
     normalizeClaimDataSources(object);
     validateClaimDataSources(object);
@@ -4867,6 +4537,21 @@ export function normalizeObject(
     if (causes.length) throw invalid(resource.kind, metadata.name, causes);
   }
   resource.validate?.(object);
+  if (options.statusOnly && options.previous !== undefined && resource.customResourceDefinition === undefined) {
+    const causes = [...workloadStatusCauses(object, options.previous), ...podNetworkStatusCauses(object, options.previous)];
+    if (causes.length) throw invalid(resource.kind, metadata.name, causes);
+  }
+  if (!options.statusOnly && resource.customResourceDefinition === undefined) {
+    const { previous } = options;
+    const causes = introducedCauses(workloadSpecCauses(object, previous === undefined), () =>
+      previous === undefined ? [] : workloadSpecCauses(previous, false));
+    if (causes.length) throw invalid(resource.kind, metadata.name, causes);
+  }
+  if (persistentVolume && !options.statusOnly && !options.deferMetadataValidation && options.validateSchema !== false) {
+    const { previous } = options;
+    const causes = introducedCauses(persistentVolumeCauses(object), () => previous === undefined ? [] : persistentVolumeCauses(previous));
+    if (causes.length) throw invalid(resource.kind, metadata.name, causes);
+  }
   if (resource.group === "" && resource.kind === "PersistentVolume" && !options.statusOnly && isRecord(object.spec)) {
     options.warnings?.push(...legacyPersistentVolumeWarnings(object.spec));
   }

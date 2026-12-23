@@ -1,8 +1,8 @@
 import { X509Certificate } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { UserInfo } from "../auth/authentication.js";
-import { verifyCertificateSigningRequest } from "../util/pkcs10.js";
-import { invalid } from "./errors.js";
+import { certificateRequestOrganizations, verifyCertificateSigningRequest } from "../util/pkcs10.js";
+import { ApiError, invalid } from "./errors.js";
 import { isRecord, type KubernetesObject, type StatusCause } from "./types.js";
 
 const usages = new Set([
@@ -97,6 +97,15 @@ export function prepareCertificateSigningRequestUpdate(
       const existing = old.find((item) => item.type === entry.type && item.status === entry.status && item.lastTransitionTime);
       entry.lastTransitionTime = existing?.lastTransitionTime ?? now;
     }
+  }
+}
+
+/** The CertificateSubjectRestriction admission plugin: nobody gets a cluster-admin certificate through a request. */
+export function restrictCertificateSubject(object: KubernetesObject): void {
+  if (object.spec?.signerName !== "kubernetes.io/kube-apiserver-client") return;
+  if (certificateRequestOrganizations(certificateSigningRequestDER(object.spec.request)).includes("system:masters")) {
+    throw new ApiError("Forbidden", "certificatesigningrequests.certificates.k8s.io " + JSON.stringify(object.metadata.name) +
+      " is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed");
   }
 }
 

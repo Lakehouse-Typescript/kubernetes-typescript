@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { isRecord } from "../api/types.js";
 
 type Context = Record<string, unknown>;
@@ -6,6 +7,9 @@ type Evaluate = (expression: string, context: Context) => unknown;
 class PendingPolicyVariable extends Error {
   constructor(readonly result: Promise<unknown>) { super("policy variable is pending"); }
 }
+
+/** How many milliseconds an expression can take before other requests get their turn. */
+const longEvaluation = 20;
 
 export function policyExpressionEvaluator(spec: Context, context: Context, evaluate: Evaluate): (expression: string) => Promise<unknown> {
   const expressions = new Map<string, string>();
@@ -40,10 +44,13 @@ export function policyExpressionEvaluator(spec: Context, context: Context, evalu
   }
   return async (expression) => {
     while (true) {
+      const started = performance.now();
       try { return await evaluate(expression, context); }
       catch (error) {
         if (!(error instanceof PendingPolicyVariable)) throw error;
         await error.result;
+      } finally {
+        if (performance.now() - started > longEvaluation) await setImmediate();
       }
     }
   };

@@ -77,6 +77,12 @@ function indexedSchemas(version: EmulationVersion, path?: string): IndexedSchema
   return result;
 }
 
+export function openApiDefinitionName(reference: string): string {
+  const name = reference.slice("#/definitions/".length);
+  return name.includes("~") || name.includes("%")
+    ? decodeURIComponent(name.replaceAll("~1", "/").replaceAll("~0", "~")) : name;
+}
+
 export function hasIndexedOpenApiDefinition(name: string, version: EmulationVersion): boolean {
   return Object.hasOwn(indexedSchemas(version)!.index.definitions, name);
 }

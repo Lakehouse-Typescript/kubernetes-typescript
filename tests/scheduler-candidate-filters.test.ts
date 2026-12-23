@@ -46,7 +46,7 @@ function fixture() {
   const storage = { claimsByKey: new Map(), volumesByName: new Map(), storageClassesByName: new Map(),
     csiDriversByName: new Map(), csiNodesByName: new Map(), volumeAttachments: [], capacities: [], assumedVolumeClaims: new Map() };
   const dynamic: DynamicResourceAllocationState = { claimsByKey: new Map(), deviceClassesByName: new Map(),
-    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), sharedCountersByPool: new Map() };
+    deviceClassesByExtendedResourceName: new Map(), devices: [], devicesById: new Map(), incompletePools: [], sharedCountersByPool: new Map() };
   const selectors = { services: [], replicationControllers: [], replicaSets: [], statefulSets: [] };
   const candidates = (
     pending: KubernetesObject, nodes: KubernetesObject[], rejections?: Set<string>, allowedNodes?: Set<string>, pods: KubernetesObject[] = [],
@@ -91,7 +91,7 @@ test("candidate passes honor declared features and current plugin settings", asy
 test("generated resource claims leave other candidate request vectors intact", async (context) => {
   const f = fixture();
   const claim: KubernetesObject = { apiVersion: "resource.k8s.io/v1", kind: "ResourceClaim", metadata: { name: "generated" } };
-  context.mock.method(f.scheduler.dynamicResourceAllocator, "planForNode", (_pod, candidate) => candidate.metadata.name === "delegated"
+  context.mock.method(f.scheduler.dynamicResourceAllocator, "planForNode", (_pod: KubernetesObject, candidate: KubernetesObject) => candidate.metadata.name === "delegated"
     ? [{ claim, nodeName: "delegated", generatedExtendedResourceClaim: true, requestMappings: [{ resourceName: "example.com/gpu" }] }]
     : []);
   try {
@@ -126,7 +126,7 @@ test("candidate filtering honors profiles without plugin configuration or volume
   const pending = pod({});
   const nodes = [node("one"), node("two")];
   const profile = f.scheduler.profileFor(pending);
-  const configuredPlugins = profile.plugins;
+  const configuredPlugins = profile.plugins!;
   try {
     const missingSpec: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "missing-spec" } };
     assert.deepEqual(await f.candidates(missingSpec, []), []);
@@ -136,8 +136,8 @@ test("candidate filtering honors profiles without plugin configuration or volume
 
     profile.plugins = {
       ...configuredPlugins,
-      filter: configuredPlugins?.filter.filter(({ name }) => name !== "VolumeBinding" && name !== "DynamicResources") ?? [],
-      preFilter: configuredPlugins?.preFilter.filter(({ name }) => name !== "VolumeBinding" && name !== "VolumeZone") ?? [],
+      filter: configuredPlugins.filter.filter(({ name }) => name !== "VolumeBinding" && name !== "DynamicResources"),
+      preFilter: configuredPlugins.preFilter.filter(({ name }) => name !== "VolumeBinding" && name !== "VolumeZone"),
     };
     delete profile.scoreWeights.NodeResourcesFit;
     delete profile.scoreWeights.ImageLocality;
@@ -165,6 +165,27 @@ test("candidate filtering honors profiles without plugin configuration or volume
 
     const duplicateNodes = [node("same"), node("same")];
     assert.deepEqual((await f.candidates(pending, duplicateNodes)).map((candidate) => candidate.name), ["same", "same"]);
+  } finally { await f.store.close(); }
+});
+
+test("candidate filtering rejects plugins without their required cycle state", async () => {
+  const f = fixture();
+  try {
+    const scenarios = [
+      { pending: pod({}), plugin: "VolumeBinding", point: "preFilter", message: "VolumeBinding requires its PreFilter" },
+      { pending: pod({ containers: [{ name: "app", restartPolicyRules: [{ action: "RestartAllContainers" }] }] }),
+        plugin: "NodeDeclaredFeatures", point: "preFilter", message: "NodeDeclaredFeatures requires its PreFilter" },
+      { pending: pod({}), plugin: "TaintToleration", point: "preScore", message: "TaintToleration requires its PreScore" },
+    ] as const;
+    for (const scenario of scenarios) {
+      const profile = f.scheduler.profileFor(scenario.pending);
+      const plugins = profile.plugins!;
+      profile.plugins = { ...plugins,
+        [scenario.point]: plugins[scenario.point].filter(({ name }) => name !== scenario.plugin),
+      };
+      await assert.rejects(f.candidates(scenario.pending, [node("candidate")]), new RegExp(scenario.message));
+      profile.plugins = plugins;
+    }
   } finally { await f.store.close(); }
 });
 

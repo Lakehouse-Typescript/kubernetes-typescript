@@ -19,7 +19,7 @@ test("Kubernetes string and set extensions match upstream CEL", async () => {
       assert.equal(check.valid, false, expression);
     } else if (error !== undefined) {
       assert.equal(check.valid, true, expression);
-      await assert.rejects(async () => parseAdmissionCondition(expression)({}), undefined, expression);
+      await assert.rejects(async () => parseAdmissionCondition(expression)({}), expression);
     } else {
       assert.equal(check.valid, true, expression);
       assert.equal(display(await parseAdmissionCondition(expression)({})), value, expression);

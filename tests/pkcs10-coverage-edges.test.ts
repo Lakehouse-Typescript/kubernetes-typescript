@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { constants, generateKeyPairSync, sign } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { createPodCertificateCSR, parsePodCertificateCSR, verifyCertificateSigningRequest } from "../src/util/pkcs10.js";
+
+const crypto = createRequire(import.meta.url)("node:crypto") as typeof import("node:crypto");
 
 function tlv(tag: number, content: Buffer): Buffer {
   if (content.length < 128) return Buffer.concat([Buffer.from([tag, content.length]), content]);
@@ -55,6 +58,20 @@ test("PKCS#10 rejects malformed DER tags, lengths, and incomplete envelopes", ()
   }
   assert.throws(() => parsePodCertificateCSR(Buffer.alloc(10_241)), /request size/);
   assert.throws(() => parsePodCertificateCSR(Buffer.from([0x30, 0])));
+});
+
+test("Pod certificate creation returns key generation errors", async (context) => {
+  const failure = new Error("key generation unavailable");
+  context.mock.method(crypto, "generateKeyPair", ((_type: unknown, _options: unknown, callback: unknown) => {
+    (callback as (error: Error | null, publicKey: unknown, privateKey: unknown) => void)(failure, undefined, undefined);
+  }) as typeof crypto.generateKeyPair);
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(createPodCertificateCSR("ED25519"), failure);
+  } finally {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("PKCS#10 rejects malformed request components and unsupported signatures", async () => {

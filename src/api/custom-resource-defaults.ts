@@ -1,4 +1,5 @@
 import { record } from "./json.js";
+import type { KubernetesObject } from "./types.js";
 
 export function defaultCustomResource(value: unknown, schema: Record<string, unknown>): unknown {
   if (value === null && schema.nullable !== true && schema.default != null) {
@@ -63,4 +64,18 @@ export function pruneCustomResource(value: unknown, schema: Record<string, unkno
     return result;
   };
   return prune(value, schema, true, false);
+}
+
+/** Fills the fields that upstream defaults when it decodes a CustomResourceDefinition. */
+export function defaultCustomResourceDefinition(definition: KubernetesObject): void {
+  const spec = record(definition.spec);
+  if (spec === undefined) return;
+  const names = record(spec.names);
+  if (names !== undefined && typeof names.kind === "string" && names.kind !== "") {
+    if (names.singular === undefined || names.singular === "") names.singular = names.kind.toLowerCase();
+    if (names.listKind === undefined || names.listKind === "") names.listKind = names.kind + "List";
+  }
+  spec.conversion ??= { strategy: "None" };
+  const service = record(record(record(record(spec.conversion)?.webhook)?.clientConfig)?.service);
+  if (service !== undefined) service.port ??= 443;
 }

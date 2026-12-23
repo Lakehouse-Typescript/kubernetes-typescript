@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
-import type { ResourceRegistry } from "../api/resources.js";
+import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
@@ -12,10 +12,20 @@ const lockName = "kube-node-cidr-allocation";
 const lockNamespace = "kube-system";
 const lockAnnotation = "kubernetes-typescript.io/node-cidr-allocator";
 
-interface Range { network: IpNetwork; mask: number; count: bigint; used: Array<{ first: bigint; last: bigint }> }
+interface Range {
+  network: IpNetwork; mask: number; count: bigint; used: Array<{ first: bigint; last: bigint }>;
+  // The lowest index that may be free, and the first sorted reservation that was not compared with it.
+  next: bigint; position: number;
+}
 
 function overlaps(a: IpNetwork, b: IpNetwork): boolean {
   return containsNetwork(a, b) || containsNetwork(b, a);
+}
+
+function hasOverlap(networks: IpNetwork[]): boolean {
+  const sorted = [...networks].sort((a, b) => a.family - b.family || (a.network < b.network ? -1 : a.network > b.network ? 1 : a.prefix - b.prefix));
+  // A network that overlaps a later one also overlaps its direct successor.
+  return sorted.some((network, index) => index > 0 && overlaps(sorted[index - 1]!, network));
 }
 
 function reserve(range: Range, network: IpNetwork): void {
@@ -28,14 +38,18 @@ function reserve(range: Range, network: IpNetwork): void {
   range.used.push({ first, last });
 }
 
+function startAllocation(range: Range): void {
+  range.used.sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0);
+  range.next = 0n;
+  range.position = 0;
+}
+
 function allocate(range: Range): string {
-  let index = 0n;
-  for (const used of [...range.used].sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0)) {
-    if (used.first > index) break;
-    if (used.last >= index) index = used.last + 1n;
+  for (let used = range.used[range.position]; used !== undefined && used.first <= range.next; used = range.used[++range.position]) {
+    if (used.last >= range.next) range.next = used.last + 1n;
   }
-  if (index >= range.count) throw new Error("no Node CIDRs remain in " + formatIpNetwork(range.network));
-  range.used.push({ first: index, last: index });
+  if (range.next >= range.count) throw new Error("no Node CIDRs remain in " + formatIpNetwork(range.network));
+  const index = range.next++;
   return formatIpNetwork({ ...range.network, prefix: range.mask,
     network: range.network.network + (index << BigInt(range.network.bits - range.mask)) });
 }
@@ -65,7 +79,7 @@ export class NodeCidrController {
         (network.family === 6 && mask - network.prefix > 16)) {
         throw new Error("invalid Node CIDR mask for " + value);
       }
-      return { network, mask, count: 1n << BigInt(mask - network.prefix), used: [] };
+      return { network, mask, count: 1n << BigInt(mask - network.prefix), used: [], next: 0n, position: 0 };
     });
     if (this.ranges.length === 0) throw new Error("Node CIDR allocation requires a cluster CIDR");
     this.serviceRanges = (options.serviceCidrs ?? []).map((value) => {
@@ -114,6 +128,8 @@ export class NodeCidrController {
     }
     const assigned: IpNetwork[] = [];
     const pending: KubernetesObject[] = [];
+    // A Node with an unusable assignment is reported, but the others still get their ranges.
+    let invalid: Error | undefined;
     for (const node of list) {
       const spec = node.spec ?? {};
       const values = Array.isArray(spec.podCIDRs) && spec.podCIDRs.length > 0 ? spec.podCIDRs :
@@ -122,21 +138,33 @@ export class NodeCidrController {
         if (node.metadata.deletionTimestamp === undefined) pending.push(node);
         continue;
       }
-      if (values.length > this.ranges.length) throw new Error("Node has more Pod CIDRs than cluster ranges");
+      if (values.length > this.ranges.length) invalid ??= new Error("Node has more Pod CIDRs than cluster ranges");
       for (let index = 0; index < values.length; index++) {
         const value = values[index], range = this.ranges[index];
         const network = typeof value === "string" ? parseIpNetwork(value) : undefined;
         if (network === undefined || range === undefined || !containsNetwork(range.network, network)) {
-          throw new Error("Node " + (node.metadata.name ?? "") + " has a Pod CIDR outside its cluster range");
+          invalid ??= new Error("Node " + (node.metadata.name ?? "") + " has a Pod CIDR outside its cluster range");
+          if (network !== undefined) for (const other of this.ranges) reserve(other, network);
+          continue;
         }
-        if (assigned.some((other) => overlaps(other, network))) throw new Error("Node Pod CIDRs overlap");
         assigned.push(network);
         reserve(range, network);
       }
     }
+    if (hasOverlap(assigned)) invalid ??= new Error("Node Pod CIDRs overlap");
+    this.ranges.forEach(startAllocation);
     for (const node of pending) {
       if (signal.aborted) return;
-      const podCIDRs = this.ranges.map(allocate);
+      lock = await this.assign(maps, nodes, lock, node, this.ranges.map(allocate));
+    }
+    if (invalid !== undefined) throw invalid;
+  }
+
+  private async assign(
+    maps: ResourceDefinition, nodes: ResourceDefinition, lock: KubernetesObject, pending: KubernetesObject, podCIDRs: string[],
+  ): Promise<KubernetesObject> {
+    let node = pending;
+    for (let attempt = 0; ; attempt++) {
       const updated = structuredClone(node);
       updated.spec = { ...updated.spec, podCIDR: podCIDRs[0], podCIDRs };
       const guard: KubernetesObject = structuredClone(lock);
@@ -146,10 +174,18 @@ export class NodeCidrController {
           { type: "update", resource: maps, object: guard, expectedResourceVersion: lock.metadata.resourceVersion ?? "" },
           { type: "update", resource: nodes, object: updated, expectedResourceVersion: node.metadata.resourceVersion ?? "" },
         ]);
-        lock = result[0] ?? guard;
+        return result[0] ?? guard;
       } catch (error) {
-        if (error instanceof ApiError && error.reason === "Conflict") throw new Error("Node CIDR allocation changed concurrently", { cause: error });
-        throw error;
+        if (!(error instanceof ApiError) || error.reason !== "Conflict" || attempt === 4) throw error;
+        // A Node that reported its status meanwhile keeps its range while no other allocator was active.
+        const [currentLock, currentNode] = await Promise.all([
+          this.store.get(maps, lockNamespace, lockName), this.store.get(nodes, undefined, node.metadata.name ?? ""),
+        ]);
+        if (currentLock?.metadata.resourceVersion !== lock.metadata.resourceVersion) throw error;
+        if (currentNode === undefined || currentNode.metadata.uid !== node.metadata.uid ||
+          currentNode.metadata.deletionTimestamp !== undefined) return lock;
+        if (currentNode.spec?.podCIDR || (Array.isArray(currentNode.spec?.podCIDRs) && currentNode.spec.podCIDRs.length > 0)) throw error;
+        node = currentNode;
       }
     }
   }

@@ -120,6 +120,7 @@ export class ClusterDnsEndpointController {
       }
     })().finally(() => {
       this.reconcilePromise = undefined;
+      if (this.dirty && !signal.aborted) void this.requestReconcile(signal);
     });
     return this.reconcilePromise;
   }

@@ -69,7 +69,7 @@ test("ephemeral container validation reports identity and forbidden settings", (
     "spec.ephemeralContainers[0].name", "spec.ephemeralContainers[0].image", "spec.ephemeralContainers[0].targetContainerName",
     "spec.ephemeralContainers[0].ports", "spec.ephemeralContainers[0].resources",
   ]);
-  expectFields(() => normalize([null]), ["spec.ephemeralContainers[0]"]);
+  expectFields(() => normalize([null]), ["spec.ephemeralContainers[0].name"]);
 });
 
 test("schema discovery identifies unknown fields and lists served paths", () => {

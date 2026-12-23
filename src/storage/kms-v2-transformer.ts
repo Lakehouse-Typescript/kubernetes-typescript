@@ -309,7 +309,8 @@ export class KmsV2StorageTransformer implements StorageValueTransformer {
   }
 
   async encode(plaintext: Buffer, context: string): Promise<Buffer> {
-    await this.ensureReady();
+    // Keep using a recent key for a few minutes while the plugin is unavailable.
+    if (this.cachedWriteSeed() === undefined) await this.ensureReady();
     const seed = await this.getWriteSeed();
     const info = randomBytes(32);
     const key = deriveSeedKey(seed.plaintext, info);
@@ -325,7 +326,6 @@ export class KmsV2StorageTransformer implements StorageValueTransformer {
   }
 
   async decode(encoded: Buffer, context: string): Promise<Buffer> {
-    await this.ensureReady();
     const value = decodeEncryptedObject(this.payload(encoded));
     const source = await this.getDecryptionSource(value);
     const key = value.encryptedDEKSourceType === seedSourceType
@@ -401,11 +401,16 @@ export class KmsV2StorageTransformer implements StorageValueTransformer {
     }
   }
 
+  private cachedWriteSeed(): CachedSeed | undefined {
+    const cached = this.currentKeyID === undefined ? undefined : this.seedCache.get(this.currentKeyID);
+    return cached !== undefined && cached.expiresAt > Date.now() ? cached : undefined;
+  }
+
   private async getWriteSeed(): Promise<CachedSeed & { plaintext: Buffer }> {
     const keyID = this.currentKeyID;
     if (keyID === undefined) throw new Error("KMS provider has no active key ID");
-    const cached = this.seedCache.get(keyID);
-    if (cached !== undefined && cached.expiresAt > Date.now()) {
+    const cached = this.cachedWriteSeed();
+    if (cached !== undefined) {
       this.seedCache.delete(keyID);
       this.seedCache.set(keyID, cached);
       return { ...cached, plaintext: Buffer.from(cached.plaintext) };
@@ -461,6 +466,8 @@ export class KmsV2StorageTransformer implements StorageValueTransformer {
       return Buffer.from(cached.plaintext);
     }
     this.decryptionCache.delete(cacheKey);
+    // A key that is already known does not need the plugin.
+    await this.ensureReady();
     const plaintext = await this.decryptSource(value.keyID, value.encryptedDEKSource, value.annotations);
     if (plaintext.byteLength !== 32) throw new Error("KMS Decrypt returned a DEK source that is not 32 bytes");
     const now = Date.now();

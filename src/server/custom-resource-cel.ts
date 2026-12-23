@@ -2,15 +2,17 @@ import { isDeepStrictEqual } from "node:util";
 import type { ASTNode, ParseResult } from "@marcbachmann/cel-js";
 import { invalid } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
+import { parseFormatDate, parseFormatDateTime, parseFormatDuration } from "../api/string-formats.js";
 import { isRecord, type KubernetesObject, type StatusCause } from "../api/types.js";
-import { customResourceCELEnvironment, parseAdmissionCondition, parseCustomResourceCondition } from "./admission-cel.js";
-import { useKubernetesRegex } from "./kubernetes-regex-cel.js";
-import { useKubernetesStrings } from "./kubernetes-strings-cel.js";
-import { validateKubernetesLiterals } from "./kubernetes-cel-validation.js";
+import { customResourceCELEnvironment, parseCustomResourceCondition } from "./admission-cel.js";
+import { CelCostBudget, celCostBudget, CelCostError, shareCelBudget } from "./kubernetes-cel-cost.js";
+import { parseKubernetesExpression } from "./kubernetes-cel-expression.js";
+import { durationFromNanoseconds } from "./kubernetes-time-cel.js";
+import { markCelHiddenFields, markCelList } from "./kubernetes-values-cel.js";
 
 type Schema = Record<string, unknown>;
 const reasons = new Set(["FieldValueInvalid", "FieldValueForbidden", "FieldValueRequired", "FieldValueDuplicate"]);
-const reserved = new Set(["true", "false", "null", "in", "as", "break", "const", "continue", "else", "for", "function", "if", "import", "let", "loop", "package", "namespace", "return"]);
+const reserved = new Set(["true", "false", "null", "in", "as", "break", "const", "continue", "else", "for", "function", "if", "import", "let", "loop", "package", "namespace", "return", "var", "void", "while"]);
 
 function escapeProperty(name: string): string | undefined {
   if (!/^[a-zA-Z_][a-zA-Z0-9_./-]*$/.test(name)) return undefined;
@@ -35,6 +37,21 @@ function celType(schema: Schema): string {
   }
 }
 
+/**
+ * The fields that rules can use. Resources, including embedded ones, always expose their type, name and generateName,
+ * and no other metadata unless an embedded resource's schema describes all of these fields.
+ */
+function exposedProperties(schema: Schema, root: boolean): Schema {
+  const properties = isRecord(schema.properties) ? schema.properties : {};
+  if (!root && schema["x-kubernetes-embedded-resource"] !== true) return properties;
+  const type = (value: unknown): unknown => isRecord(value) ? value.type : undefined;
+  const metadata = isRecord(properties.metadata) && isRecord(properties.metadata.properties) ? properties.metadata.properties : {};
+  if (type(properties.kind) === "string" && type(properties.apiVersion) === "string" && type(properties.metadata) === "object" &&
+    type(metadata.name) === "string" && type(metadata.generateName) === "string") return properties;
+  const text = { type: "string" };
+  return { ...properties, apiVersion: text, kind: text, metadata: { type: "object", properties: { name: text, generateName: text } } };
+}
+
 const schemaCheckers = new WeakMap<Schema, Map<boolean, ReturnType<typeof customResourceCELEnvironment>>>();
 
 function schemaExpression(schema: Schema, expression: string, optional: boolean, root: boolean): ParseResult {
@@ -44,36 +61,37 @@ function schemaExpression(schema: Schema, expression: string, optional: boolean,
   if (environment === undefined) {
     environment = customResourceCELEnvironment();
     let next = 0;
-    const typeOf = (node: Schema, depth: number): string => {
-      if (depth > 64 || next > 2000) return "dyn";
-      if (node.type === "array" && isRecord(node.items)) return `list<${typeOf(node.items, depth + 1)}>`;
-      if (node.type !== "object" && !isRecord(node.properties)) return celType(node);
-      const properties = { ...(isRecord(node.properties) ? node.properties : {}), ...(root && depth === 0 ? {
-        apiVersion: { type: "string" }, kind: { type: "string" }, metadata: { type: "object", properties: {
-          name: { type: "string" }, generateName: { type: "string" },
-        } },
-      } : {}) };
-      if (Object.keys(properties).length === 0) {
-        return isRecord(node.additionalProperties) ? `map<string, ${typeOf(node.additionalProperties, depth + 1)}>` : "map<string, dyn>";
-      }
+    // Rules cannot use values whose schema has no type, nor the lists and maps that contain them.
+    const typeOf = (node: Schema, depth: number): string | undefined => {
+      if (depth > 64 || next > 2000 || node["x-kubernetes-int-or-string"] === true) return "dyn";
+      const listOrMap = (child: unknown, wrap: (type: string) => string): string | undefined => {
+        const type = isRecord(child) ? typeOf(child, depth + 1) : undefined;
+        return type === undefined ? undefined : wrap(type);
+      };
+      if (node.type === "array") return listOrMap(node.items, (type) => `list<${type}>`);
+      if (node.type !== "object") return typeof node.type === "string" ? celType(node) : undefined;
+      if (isRecord(node.additionalProperties)) return listOrMap(node.additionalProperties, (type) => `map<string, ${type}>`);
+      const properties = exposedProperties(node, root && depth === 0);
       const fields: Record<string, string> = {};
       for (const [name, child] of Object.entries(properties)) {
-        const escaped = escapeProperty(name);
-        if (escaped !== undefined && isRecord(child)) fields[escaped] = typeOf(child, depth + 1);
+        const escaped = escapeProperty(name), type = escaped !== undefined && isRecord(child) ? typeOf(child, depth + 1) : undefined;
+        if (escaped === undefined || type === undefined) continue;
+        fields[escaped] = type;
+        // Fields with a reserved name can be selected with and without escaping them.
+        if (reserved.has(name)) fields[name] = type;
       }
       const name = `CRDSchemaType${++next}`;
       environment!.registerType(name, { fields });
+      // This environment only checks types. Rules are evaluated on plain maps.
+      environment!.registerOperator(`${name} == ${name}`, () => false).registerOperator(`${name} == null`, () => false);
       return name;
     };
-    const type = typeOf(schema, 0);
+    const type = typeOf(schema, 0) ?? "dyn";
     environment.registerVariable("self", type).registerVariable("oldSelf", optional ? `optional<${type}>` : type);
     variants.set(optional, environment);
   }
   if (expression.length > 8192) throw new Error("CEL expression exceeds the size limit");
-  const parsed = environment.parse(expression);
-  useKubernetesRegex(parsed.ast);
-  useKubernetesStrings(parsed.ast);
-  return validateKubernetesLiterals(parsed, environment);
+  return parseKubernetesExpression(environment, expression);
 }
 
 function usesOldSelf(node: ASTNode): boolean {
@@ -181,33 +199,45 @@ function project(value: unknown, schema: Schema, root = false): unknown {
   if (typeof value === "string" && schema.type === "string") {
     if (schema.format === "byte") return Buffer.from(value, "base64");
     if (schema.format === "date" || schema.format === "date-time" || schema.format === "duration") {
-      const converter = schema.format === "duration" ? "duration(value)" : "timestamp(value)";
-      return parseAdmissionCondition(converter)({ value });
+      const duration = schema.format === "duration" ? parseFormatDuration(value) : undefined;
+      const converted = schema.format === "date" ? parseFormatDate(value)
+        : schema.format === "date-time" ? parseFormatDateTime(value)
+        : duration === undefined ? undefined : durationFromNanoseconds(duration);
+      if (converted === undefined) throw new Error(`invalid ${schema.format} ${JSON.stringify(value)}`);
+      return converted;
     }
   }
-  if (Array.isArray(value) && isRecord(schema.items)) return value.map((item: unknown) => project(item, schema.items as Schema));
+  if (Array.isArray(value) && isRecord(schema.items)) {
+    const list = value.map((item: unknown) => project(item, schema.items as Schema)), listType = schema["x-kubernetes-list-type"];
+    if (listType === "set") return markCelList(list, { type: "set" });
+    const keys = schema["x-kubernetes-list-map-keys"];
+    return listType !== "map" || !Array.isArray(keys) ? list
+      : markCelList(list, { type: "map", keys: keys.map((key) => escapeProperty(String(key)) ?? String(key)) });
+  }
   if (isRecord(value)) {
     const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    if (isRecord(schema.properties)) {
-      for (const [name, child] of Object.entries(schema.properties)) {
-        const key = escapeProperty(name);
-        if (key !== undefined && isRecord(child) && value[name] !== undefined && value[name] !== null) result[key] = project(value[name], child);
-      }
-    }
-    if (root && isRecord(value.metadata)) {
-      result.metadata = Object.fromEntries(["name", "generateName"].filter((key) => value.metadata && isRecord(value.metadata) && value.metadata[key] !== undefined)
-        .map((key) => [key, (value.metadata as Schema)[key]]));
-    }
     if (isRecord(schema.additionalProperties)) {
       for (const [key, entry] of Object.entries(value)) result[key] = project(entry, schema.additionalProperties);
+      return result;
     }
+    const properties = exposedProperties(schema, root), hidden: Record<string, unknown> = {};
+    for (const [name, entry] of Object.entries(value)) {
+      const key = escapeProperty(name), child = Object.hasOwn(properties, name) ? properties[name] : undefined;
+      if (key === undefined || !isRecord(child) || (child.type === undefined && child["x-kubernetes-int-or-string"] !== true)) {
+        if (entry !== undefined) hidden[name] = entry;
+      } else if (entry !== undefined && entry !== null) {
+        result[key] = project(entry, child);
+        if (reserved.has(name)) Object.defineProperty(result, name, { value: result[key], enumerable: false });
+      }
+    }
+    markCelHiddenFields(result, hidden);
     return result;
   }
   return value;
 }
 
-function evaluate(expression: ParseResult, self: unknown, old: unknown, type: string, optional: boolean): unknown {
-  const context: Record<string, unknown> = { self };
+function evaluate(expression: ParseResult, self: unknown, old: unknown, type: string, optional: boolean, budget: CelCostBudget): unknown {
+  const context: Record<string, unknown> = shareCelBudget({ self }, budget);
   if (optional) {
     context.oldSelf = old === undefined || old === null
       ? parseCustomResourceCondition("optional.none()", type, true)({})
@@ -218,7 +248,9 @@ function evaluate(expression: ParseResult, self: unknown, old: unknown, type: st
   return result;
 }
 
-export function validateCustomResourceCEL(resource: ResourceDefinition, value: KubernetesObject, old?: KubernetesObject): void {
+/** Checks the rules of a custom resource. They share a budget, and no other rule runs once it is spent. */
+export function validateCustomResourceCEL(resource: ResourceDefinition, value: KubernetesObject, old?: KubernetesObject,
+  budget = new CelCostBudget(celCostBudget)): void {
   if (resource.customResourceDefinition === undefined || resource.openApiSchema === undefined || !hasRules(resource.openApiSchema)) return;
   const causes: StatusCause[] = [];
   let visited = 0;
@@ -226,6 +258,7 @@ export function validateCustomResourceCEL(resource: ResourceDefinition, value: K
     if (current === undefined || current === null) return;
     if (++visited > 100_000) throw invalid(resource.kind, value.metadata.name, [{ reason: "FieldValueInvalid", field: path, message: "validation cost limit exceeded" }]);
     const rules = schema["x-kubernetes-validations"];
+    let values: { self: unknown; oldSelf: unknown } | undefined;
     if (Array.isArray(rules)) for (const rule of rules) {
       if (!isRecord(rule) || typeof rule.rule !== "string") continue;
       const type = celType(schema);
@@ -234,9 +267,8 @@ export function validateCustomResourceCEL(resource: ResourceDefinition, value: K
         const expression = parseCustomResourceCondition(rule.rule, type, optional);
         const transition = usesOldSelf(expression.ast);
         if (transition && (previous === undefined || previous === null) && !optional) continue;
-        const self = project(current, schema, root);
-        const oldSelf = project(previous, schema, root);
-        const result = evaluate(expression, self, oldSelf, type, optional);
+        const { self, oldSelf } = values ??= { self: project(current, schema, root), oldSelf: project(previous, schema, root) };
+        const result = evaluate(expression, self, oldSelf, type, optional, budget);
         if (result === true) continue;
         if (result !== false) throw new Error("rule did not evaluate to a boolean");
         if (!transition && previous !== undefined && isDeepStrictEqual(current, previous)) continue;
@@ -244,14 +276,22 @@ export function validateCustomResourceCEL(resource: ResourceDefinition, value: K
         if (typeof rule.messageExpression === "string") {
           try {
             const expression = parseCustomResourceCondition(rule.messageExpression, type, optional);
-            const dynamic = evaluate(expression, self, oldSelf, type, optional);
+            const dynamic = evaluate(expression, self, oldSelf, type, optional, budget);
             if (typeof dynamic === "string" && dynamic.trim() !== "" && !/[\r\n]/.test(dynamic)) message = dynamic.trim();
-          } catch { /* Use the configured message when the expression cannot produce one. */ }
+          } catch (error) {
+            // Use the configured message when the expression cannot produce one.
+            if (error instanceof CelCostError) throw error;
+          }
         }
         const relative = typeof rule.fieldPath === "string" ? fieldPath(schema, rule.fieldPath) : undefined;
         const field = relative === undefined ? path : path === "" ? relative : path + "." + relative;
         causes.push({ reason: typeof rule.reason === "string" && reasons.has(rule.reason) ? rule.reason : "FieldValueInvalid", field, message });
       } catch (error) {
+        if (error instanceof CelCostError) {
+          causes.push({ reason: "FieldValueInvalid", field: path, message: error.budgetExhausted ? error.message
+            : `'${error.message}': no further validation rules will be run due to call cost exceeds limit for rule: ${rule.rule}` });
+          throw invalid(resource.kind, value.metadata.name, causes);
+        }
         causes.push({ reason: "FieldValueInvalid", field: path, message: (error instanceof Error ? error.message : String(error)) + ` evaluating rule: ${rule.rule}` });
       }
     }

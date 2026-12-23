@@ -362,7 +362,7 @@ test("OIDC egress verifies TLS proxy and destination certificates", { skip: spaw
         (error, stream) => error ? reject(error) : resolve(stream as TLSSocket));
       assert.equal(returned, undefined);
     });
-    if (destination.secureConnecting) await once(destination, "secureConnect");
+    if ((destination as TLSSocket & { secureConnecting?: boolean }).secureConnecting) await once(destination, "secureConnect");
     const destinationReply = once(destination, "data");
     destination.write("to-destination");
     const [destinationData] = await destinationReply;
@@ -372,7 +372,7 @@ test("OIDC egress verifies TLS proxy and destination certificates", { skip: spaw
       agent!.createConnection({ host: "127.0.0.1", port: targetAddress.port, servername: "127.0.0.1", rejectUnauthorized: false },
         (error, stream) => error ? reject(error) : resolve(stream as TLSSocket));
     });
-    if (ipDestination.secureConnecting) await once(ipDestination, "secureConnect");
+    if ((ipDestination as TLSSocket & { secureConnecting?: boolean }).secureConnecting) await once(ipDestination, "secureConnect");
     const ipReply = once(ipDestination, "data");
     ipDestination.write("ip-identity");
     const [ipData] = await ipReply;

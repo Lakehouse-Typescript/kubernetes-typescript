@@ -24,3 +24,11 @@ export function canonicalJson(value: unknown): string {
   }
   return escapeJsonHtml(JSON.stringify(value) ?? "null");
 }
+
+/** Encodes a value with sorted keys, so equal values have equal text. */
+export function identityJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(identityJson).join(",") + "]";
+  const object = value as Record<string, unknown>;
+  return "{" + Object.keys(object).sort().map((key) => JSON.stringify(key) + ":" + identityJson(object[key])).join(",") + "}";
+}

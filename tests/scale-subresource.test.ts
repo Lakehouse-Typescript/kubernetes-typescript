@@ -76,7 +76,7 @@ test("PUT follows each resource's update strategy", { timeout: 15_000 }, async (
     const leases = "/apis/coordination.k8s.io/v1/namespaces/default/leases";
     const lease = { apiVersion: "coordination.k8s.io/v1", kind: "Lease", metadata: { name: "lock" }, spec: { holderIdentity: "one" } };
     assert.equal((await request(leases, "POST", lease)).status, 201);
-    assert.equal((await request(leases + "/lock", "PUT", lease)).status, 409);
+    assert.equal((await request(leases + "/lock", "PUT", lease)).status, 422);
   } finally {
     await server.close();
   }

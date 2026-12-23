@@ -68,7 +68,6 @@ async function checkProjection(store: ObjectStore, nodeScoped: boolean): Promise
     const moved = await store.update(pods, { ...status, spec: { ...status.spec, nodeName: "node-b" } }, status.metadata.resourceVersion);
     const event = await nextEvent(watch.events);
     assert.equal(event.type, "MODIFIED");
-    if (event.type === "BOOKMARK") throw new Error("unexpected bookmark");
     assert.equal(event.object.spec?.nodeName, "node-b");
     assert.equal(event.previous?.spec?.nodeName, "node-a");
     assert.equal(event.object.status, undefined);
@@ -101,9 +100,9 @@ test("live projections filter and isolate etcd events with shared node watches",
   }
 });
 
-test("owned etcd projections reuse only the previous small decoded revision", { timeout: 20_000 }, async () => {
+test("etcd watches reuse the previous small decoded revision without sharing it between consumers", { timeout: 20_000 }, async () => {
   for (const [owned, payload, transformed, expectedDecodes] of [
-    [true, 0, false, 4], [false, 0, false, 7], [true, 50_000, false, 7], [true, 0, true, 7],
+    [true, 0, false, 4], [false, 0, false, 4], [true, 50_000, false, 7], [true, 0, true, 7],
   ] as const) {
     const gateway = new FakeEtcdGateway();
     const options = { endpoints: [await gateway.listen()], compactionIntervalMs: 0 };

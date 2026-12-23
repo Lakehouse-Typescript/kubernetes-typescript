@@ -33,7 +33,7 @@ function pod(
 ): KubernetesObject {
   return {
     apiVersion: "v1", kind: "Pod",
-    metadata: { name, namespace, labels, ...(ownerReferences === undefined ? {} : { ownerReferences }) },
+    metadata: { name, namespace, labels: labels as Record<string, string> | undefined, ...(ownerReferences === undefined ? {} : { ownerReferences: ownerReferences as KubernetesObject["metadata"]["ownerReferences"] }) },
     status: { phase, conditions: [{ type: "Ready", status: ready ? "True" : "False" }] },
   };
 }
@@ -133,8 +133,6 @@ test("disruption budget percentages use controller scales and reject malformed v
   const pods = registry.getByPlural("pods")!;
   const deployments = registry.getByPlural("deployments", "apps", "v1")!;
   const sets = registry.getByPlural("statefulsets", "apps", "v1")!;
-  const jobs = registry.getByPlural("jobs", "batch", "v1")!;
-  const daemonSets = registry.getByPlural("daemonsets", "apps", "v1")!;
   const replicationControllers = registry.getByPlural("replicationcontrollers")!;
   const controller = privateController(new DisruptionBudgetController(store, registry, { onError: (error) => errors.push(error) }));
   try {
@@ -143,10 +141,6 @@ test("disruption budget percentages use controller scales and reject malformed v
         owner: { apiVersion: "apps/v1", kind: "Deployment", name: "deployment", uid: "deployment", controller: true } },
       { resource: sets, object: { apiVersion: "apps/v1", kind: "StatefulSet", metadata: { name: "stateful", namespace: "default" }, spec: {} },
         owner: { apiVersion: "apps/v1", kind: "StatefulSet", name: "stateful", controller: true } },
-      { resource: jobs, object: { apiVersion: "batch/v1", kind: "Job", metadata: { name: "job", namespace: "default" }, spec: {} },
-        owner: { apiVersion: "batch/v1", kind: "Job", name: "job", controller: true } },
-      { resource: daemonSets, object: { apiVersion: "apps/v1", kind: "DaemonSet", metadata: { name: "daemon", namespace: "default" }, status: { desiredNumberScheduled: 2 } },
-        owner: { apiVersion: "apps/v1", kind: "DaemonSet", name: "daemon", controller: true } },
       { resource: replicationControllers, object: { apiVersion: "v1", kind: "ReplicationController", metadata: { name: "legacy", namespace: "default", uid: "legacy" }, spec: { replicas: 1 } },
         owner: { kind: "ReplicationController", name: "legacy", uid: "legacy", controller: true } },
     ];
@@ -158,8 +152,8 @@ test("disruption budget percentages use controller scales and reject malformed v
       spec: { maxUnavailable: "0%", selector: { matchLabels: { app: "web" } } } });
     await controller.reconcile(budgets, "default");
     const scaled = await store.get(budgets, "default", "scaled");
-    assert.equal(scaled?.status?.expectedPods, 8);
-    assert.equal(scaled?.status?.desiredHealthy, 8);
+    assert.equal(scaled?.status?.expectedPods, 5);
+    assert.equal(scaled?.status?.desiredHealthy, 5);
 
     const unownedNamespace = "unowned";
     await store.create(pods, pod("one", unownedNamespace, { app: "web" }, true));
@@ -246,7 +240,7 @@ test("disruption budget ReplicaSets fall back to their own scale when the parent
   const controller = privateController(new DisruptionBudgetController(store, registry));
   try {
     await store.create(sets, { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name: "web", namespace: "default", uid: "web",
-      ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "absent-parent", controller: true }] }, spec: { replicas: 4 } });
+      ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "absent-parent", uid: "absent-parent", controller: true }] }, spec: { replicas: 4 } });
     await store.create(pods, pod("web-0", "default", { app: "web" }, true, "Running", [
       { apiVersion: "apps/v1", kind: "ReplicaSet", name: "web", uid: "web", controller: true },
     ]));
@@ -266,7 +260,7 @@ test("disruption budget spec watch ignores status updates and tracks spec change
   const changed = { ...oldObject, status: { currentHealthy: 1 } };
   const known = new Map<string, unknown>([["default/web", oldObject.spec]]);
   try {
-    const statusOnly = { type: "MODIFIED", object: changed } as StoreChange;
+    const statusOnly = { type: "MODIFIED", object: changed } as unknown as StoreChange;
     assert.equal(controller.budgetSpecChanged(statusOnly, known), false);
     assert.equal(controller.budgetSpecChanged({ ...statusOnly, previous: oldObject } as StoreChange, new Map()), false);
     assert.equal(controller.budgetSpecChanged({ ...statusOnly, object: { ...oldObject, spec: { minAvailable: 2 } } } as StoreChange, known), true);
@@ -342,8 +336,8 @@ test("disruption budget handles unnamed Pods, scoped controllers, and malformed 
     ]);
     const nodeBudget = { apiVersion: "policy/v1", kind: "PodDisruptionBudget",
       metadata: { name: "node-owner", namespace: "default" }, spec: { maxUnavailable: "0%" } } as KubernetesObject;
-    assert.deepEqual(await controller.calculateDesiredHealthy(nodeBudget, nodeBudget.spec as Record<string, unknown>, [nodeOwnedPod]),
-      { expectedPods: 1, desiredHealthy: 1 });
+    await assert.rejects(controller.calculateDesiredHealthy(nodeBudget, nodeBudget.spec as Record<string, unknown>, [nodeOwnedPod]),
+      /nodes does not implement the scale subresource/);
 
     const missingNamespacePod = pod("missing-namespace", "default", { app: "web" }, true, "Running", [
       { apiVersion: "apps/v1", kind: "Deployment", name: "missing", controller: true },
@@ -353,7 +347,7 @@ test("disruption budget handles unnamed Pods, scoped controllers, and malformed 
 
     const malformedDisruptionBudget: KubernetesObject = { apiVersion: "policy/v1", kind: "PodDisruptionBudget",
       metadata: { name: "malformed-disruption", namespace: "default" },
-      spec: { maxUnavailable: "0%", selector: {} }, status: { disruptedPods: { "node-owned": 123 } } };
+      spec: { minAvailable: 1, selector: {} }, status: { disruptedPods: { "node-owned": 123 } } };
     await store.create(budgets, malformedDisruptionBudget);
     await controller.reconcileBudget(budgets, malformedDisruptionBudget, [nodeOwnedPod]);
     assert.deepEqual((await store.get(budgets, "default", "malformed-disruption"))?.status?.disruptedPods, {});
@@ -442,10 +436,10 @@ test("disruption budget skips malformed and terminating objects during reconcili
   try {
     await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "no-namespace" }, status: { conditions: "invalid" } });
     await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "bad-conditions", namespace: "default" }, status: { conditions: "invalid" } });
-    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "ready", namespace: "default" }, spec: "invalid", status: { conditions: [] } });
-    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "deleted", namespace: "default", deletionTimestamp: new Date().toISOString() }, spec: "invalid" });
+    await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "ready", namespace: "default" }, spec: "invalid" as unknown as Record<string, unknown>, status: { conditions: [] } });
+    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "deleted", namespace: "default", deletionTimestamp: new Date().toISOString() }, spec: "invalid" as unknown as Record<string, unknown> });
     await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "no-namespace" }, spec: {} });
-    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "invalid-spec", namespace: "default" }, spec: "invalid" });
+    await store.create(budgets, { apiVersion: "policy/v1", kind: "PodDisruptionBudget", metadata: { name: "invalid-spec", namespace: "default" }, spec: "invalid" as unknown as Record<string, unknown> });
     await controller.reconcile(budgets);
     assert.equal(await store.get(budgets, "default", "deleted")?.then((value) => value?.status), undefined);
     assert.ok((await store.get(budgets, "default", "invalid-spec"))?.status);

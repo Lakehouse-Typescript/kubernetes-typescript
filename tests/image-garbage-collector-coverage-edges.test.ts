@@ -32,7 +32,7 @@ function pod(spec: unknown, phase?: string): KubernetesObject {
     kind: "Pod",
     metadata: { name: "work" },
     ...(phase === undefined ? {} : { status: { phase } }),
-    spec,
+    spec: spec as Record<string, unknown> | undefined,
   };
 }
 
@@ -51,11 +51,11 @@ test("image collector validates option bounds and shares concurrent inventory re
   let imageCalls = 0;
   let releaseImages: ((value: { images: unknown[] }) => void) | undefined;
   const pending = client();
-  pending.cri.listImages = async () => {
+  pending.cri.listImages = (async () => {
     imageCalls++;
     if (imageCalls > 1) return { images: [] };
     return await new Promise<{ images: unknown[] }>((resolve) => { releaseImages = resolve; });
-  };
+  }) as unknown as CriV1Client["listImages"];
   const collector = new ImageGarbageCollector(pending.cri, { minimumAgeMs: 0 }, undefined, () => now);
   const first = collector.collectIfNeeded([], undefined);
   const second = collector.collectIfNeeded([], undefined);
@@ -129,7 +129,7 @@ test("image references cover digests, default registries, terminal Pods and malf
 test("image collection prunes old IDs and clamps capacity availability", async () => {
   let images: unknown[] = [{ id: "tracked", repo_tags: ["busybox:latest"], size: 1 }];
   const { cri } = client();
-  cri.listImages = async () => ({ images });
+  cri.listImages = (async () => ({ images })) as unknown as CriV1Client["listImages"];
   const collector = new ImageGarbageCollector(cri, {}, undefined, () => 500_000);
   await collector.collectIfNeeded([pod({ containers: [{ image: "busybox" }] })], undefined);
   images = [];

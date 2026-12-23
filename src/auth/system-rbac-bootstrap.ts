@@ -1,3 +1,4 @@
+import { parallelBatch } from "../cluster/slow-start-batch.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
@@ -213,6 +214,6 @@ export async function bootstrapSystemRbac(store: ObjectStore, registry: Resource
   for (const kind of ["clusterRoles", "roles", "clusterRoleBindings", "roleBindings"] as const) {
     const resource = registry.getByPlural(resources[kind].plural, rbacGroup, "v1");
     if (resource === undefined) continue;
-    for (const entry of entries[kind]) await reconcileEntry(store, resource, entry);
+    await parallelBatch(entries[kind].length, (index) => reconcileEntry(store, resource, entries[kind][index]!));
   }
 }

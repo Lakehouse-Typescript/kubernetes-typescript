@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiError, namespaceTerminating } from "../src/api/errors.js";
-import { ResourceRegistry } from "../src/api/resources.js";
+import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { DaemonSetController } from "../src/cluster/daemon-set-controller.js";
 import { controllerPodTemplateHash } from "../src/cluster/workload-hash.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
+type Resources = Record<"daemonSets" | "pods" | "nodes" | "revisions", ResourceDefinition>;
+
 function fixture() {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
-  const resources = { daemonSets: registry.getByPlural("daemonsets", "apps", "v1")!, pods: registry.getByPlural("pods")!,
+  const resources: Resources = { daemonSets: registry.getByPlural("daemonsets", "apps", "v1")!, pods: registry.getByPlural("pods")!,
     nodes: registry.getByPlural("nodes")!, revisions: registry.getByPlural("controllerrevisions", "apps", "v1")! };
   const errors: unknown[] = [];
   const controller = new DaemonSetController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
-    reconcile(resources: typeof resources, namespace?: string): Promise<void>;
+    reconcile(resources: Resources, namespace?: string): Promise<void>;
     reconcileDaemonSet(set: KubernetesObject, pods: KubernetesObject[], nodes: KubernetesObject[], revisions: KubernetesObject[],
-      resources: typeof resources): Promise<void>;
+      resources: Resources): Promise<void>;
   };
   const getSet = async () => { const set = await store.get(resources.daemonSets, "default", "agent"); assert.ok(set); return set; };
   const listPods = async () => (await store.list(resources.pods, "default")).items;
@@ -293,7 +295,7 @@ test("DaemonSet resolves concurrent revision creation and adopts matching revisi
   for (const outcome of ["owned", "orphan", "conflict"] as const) {
     const f = fixture(), create = f.store.create.bind(f.store);
     let raced = false;
-    context.mock.method(f.store, "create", async (resource, object) => {
+    context.mock.method(f.store, "create", async (resource: ResourceDefinition, object: KubernetesObject) => {
       if (resource.kind !== "ControllerRevision" || raced) return create(resource, object);
       raced = true;
       const concurrent = structuredClone(object);

@@ -87,9 +87,14 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
   }) as unknown as {
     writeNodeStatus(signal: AbortSignal): Promise<void>;
     nodeStatusReportIntervalMs: number;
+    nodeStatusReportDelayMs: number;
     lastNodeStatusReportAt?: number;
     nodeShuttingDown: boolean;
-    cri: typeof cri;
+    cri: {
+      ensureCompatible(): Promise<Record<string, unknown>>;
+      runtimeStatus(): Promise<Record<string, unknown>>;
+      listImages(): Promise<Record<string, unknown>>;
+    };
     podRuntime: { flexVolumesInUse(): Promise<string[]> };
   };
 

@@ -44,7 +44,7 @@ test("nftables renders the shared policy plan for both address families", () => 
   assert.equal(renderNftNetworkPolicy({ family: 4, chains: new Map() }, true),
     "delete table ip kubernetes_typescript_policy\n");
   const parsed = spawnSync("nft", ["--check", "--file", "-"], { input: v4 + v6, encoding: "utf8" });
-  if (parsed.error?.code !== "ENOENT") {
+  if ((parsed.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
     assert.doesNotMatch(parsed.stderr, /syntax error/);
     if (parsed.status !== 0) assert.match(parsed.stderr, /Operation not permitted|Permission denied/);
   }

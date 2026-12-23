@@ -28,7 +28,7 @@ function fixture(options: { resyncIntervalMs?: number; onError?: (error: unknown
     revisions: registry.getByPlural("controllerrevisions", "apps", "v1")!,
   };
   const controller = new DaemonSetController(store, registry, options) as unknown as ControllerProbe;
-  const daemonSet = (name = "agent", uid = name + "-uid", rollingUpdate: Record<string, unknown> = { maxUnavailable: 1 }, extra: Record<string, unknown> = {}) => ({
+  const daemonSet = (name = "agent", uid = name + "-uid", rollingUpdate: Record<string, unknown> = { maxUnavailable: 1 }, extra: Record<string, unknown> = {}): KubernetesObject => ({
     apiVersion: "apps/v1", kind: "DaemonSet", metadata: { name, namespace: "default", uid, generation: 1 },
     spec: {
       selector: { matchLabels: { app: name } }, updateStrategy: { type: "RollingUpdate", rollingUpdate },
@@ -39,7 +39,7 @@ function fixture(options: { resyncIntervalMs?: number; onError?: (error: unknown
       ] }, spec: { containers: [{ name: "agent", image: "agent:v1" }] } },
       ...extra,
     },
-  } satisfies KubernetesObject);
+  });
   const pod = (name: string, ownerName: string, ownerUid: string, options: {
     nodeName?: string; revision?: string; phase?: string; finalizers?: string[];
   } = {}): KubernetesObject => ({
@@ -54,7 +54,22 @@ function fixture(options: { resyncIntervalMs?: number; onError?: (error: unknown
   return { registry, store, resources, controller, daemonSet, pod, node };
 }
 
-test("top-level reconciliation removes orphan dependents and orders live DaemonSets", async () => {
+test("the default DaemonSet error handler reports reconciliation errors", async () => {
+  const f = fixture();
+  const original = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...values: unknown[]) => { logged.push(values); };
+  try {
+    const failure = new Error("reconciliation failed");
+    f.controller.onError(failure);
+    assert.deepEqual(logged, [["daemon set controller reconciliation failed", failure]]);
+  } finally {
+    console.error = original;
+    await f.store.close();
+  }
+});
+
+test("top-level reconciliation leaves dependents of missing DaemonSets to the garbage collector", async () => {
   const f = fixture();
   try {
     await f.store.create(f.resources.daemonSets, f.daemonSet("z-agent"));
@@ -67,15 +82,15 @@ test("top-level reconciliation removes orphan dependents and orders live DaemonS
 
     await f.controller.reconcile(f.resources, "default");
 
-    assert.equal(await f.store.get(f.resources.pods, "default", "orphan-pod"), undefined);
-    assert.equal(await f.store.get(f.resources.revisions, "default", "orphan-revision"), undefined);
+    assert.equal((await f.store.get(f.resources.pods, "default", "orphan-pod"))?.metadata.deletionTimestamp, undefined);
+    assert.ok(await f.store.get(f.resources.revisions, "default", "orphan-revision"));
     assert.equal((await f.store.list(f.resources.daemonSets, "default")).items.length, 2);
   } finally {
     await f.store.close();
   }
 });
 
-test("terminating DaemonSets delete owned dependents and wait on Pod finalizers", async () => {
+test("terminating DaemonSets keep their dependents and Pod deletion waits for finalizers", async () => {
   const f = fixture();
   try {
     const set = { ...f.daemonSet(), metadata: { ...f.daemonSet().metadata,
@@ -89,11 +104,12 @@ test("terminating DaemonSets delete owned dependents and wait on Pod finalizers"
 
     await f.controller.reconcileDaemonSet(current, [heldPod], [], (await f.store.list(f.resources.revisions, "default")).items, f.resources);
 
-    assert.ok((await f.store.get(f.resources.pods, "default", "held"))?.metadata.deletionTimestamp);
-    assert.equal(await f.store.get(f.resources.revisions, "default", "owned-revision"), undefined);
+    assert.equal((await f.store.get(f.resources.pods, "default", "held"))?.metadata.deletionTimestamp, undefined);
+    assert.ok(await f.store.get(f.resources.revisions, "default", "owned-revision"));
+    await f.controller.deleteObject(heldPod, f.resources.pods);
     const deletingPod = (await f.store.get(f.resources.pods, "default", "held"))!;
-    const deletingSet = (await f.store.get(f.resources.daemonSets, "default", "agent"))!;
-    await f.controller.reconcileDaemonSet(deletingSet, [deletingPod], [], [], f.resources);
+    assert.ok(deletingPod.metadata.deletionTimestamp);
+    await f.controller.deleteObject(deletingPod, f.resources.pods);
     assert.ok(await f.store.get(f.resources.pods, "default", "held"));
   } finally {
     await f.store.close();
@@ -124,7 +140,7 @@ test("DaemonSet ownership checks leave orphan dependents untouched after a delet
       metadata: { name: "orphan-revision", namespace: "default", labels: { app: "agent" } }, data: {}, revision: 1 });
     const get = f.store.get.bind(f.store);
     let daemonSetReads = 0;
-    context.mock.method(f.store, "get", async (resource, namespace, name) => {
+    context.mock.method(f.store, "get", async (resource: ResourceDefinition, namespace: string | undefined, name: string) => {
       if (resource.kind === "DaemonSet" && ++daemonSetReads > 1) return undefined;
       return get(resource, namespace, name);
     });
@@ -621,18 +637,14 @@ test("DaemonSet deletion respects custom handlers and replacement Pod identities
   try {
     let delegated = 0;
     const custom = new DaemonSetController(f.store, f.registry, { deletePod: async () => { delegated++; } }) as unknown as ControllerProbe;
-    const first = f.daemonSet();
-    first.metadata.deletionTimestamp = "2026-12-01T00:00:00Z";
-    const current = await f.store.create(f.resources.daemonSets, first);
-    const held = await f.store.create(f.resources.pods, f.pod("held", "agent", "agent-uid"));
+    const current = await f.store.create(f.resources.daemonSets, f.daemonSet());
+    const held = await f.store.create(f.resources.pods, f.pod("held", "agent", "agent-uid", { nodeName: "gone" }));
     await custom.reconcileDaemonSet(current, [held], [], [], f.resources);
     assert.equal(delegated, 1);
     assert.ok(await f.store.get(f.resources.pods, "default", "held"));
 
-    const second = f.daemonSet("stale", "stale-set-uid");
-    second.metadata.deletionTimestamp = "2026-12-01T00:00:00Z";
-    const staleSet = await f.store.create(f.resources.daemonSets, second);
-    const replacement = await f.store.create(f.resources.pods, f.pod("same-name", "stale", "stale-set-uid"));
+    const staleSet = await f.store.create(f.resources.daemonSets, f.daemonSet("stale", "stale-set-uid"));
+    const replacement = await f.store.create(f.resources.pods, f.pod("same-name", "stale", "stale-set-uid", { nodeName: "gone" }));
     const oldIdentity = { ...replacement, metadata: { ...replacement.metadata, uid: "old-pod-uid" } };
     await f.controller.reconcileDaemonSet(staleSet, [oldIdentity], [], [], f.resources);
     assert.equal((await f.store.get(f.resources.pods, "default", "same-name"))?.metadata.uid, replacement.metadata.uid);

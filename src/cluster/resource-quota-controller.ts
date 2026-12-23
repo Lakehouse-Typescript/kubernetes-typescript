@@ -211,8 +211,7 @@ function verifiedExtendedResourceClaimPod(
     isCoreResource(resource, "pods") && object.metadata.namespace === owner.namespace &&
     object.metadata.name === owner.name && object.metadata.uid === owner.uid)?.object;
   if (pod === undefined) return undefined;
-  const claimName = claim.metadata.name;
-  if (typeof claimName !== "string") return undefined;
+  const claimName = claim.metadata.name!;
   const status = record(record(pod.status)?.extendedResourceClaimStatus);
   if (status !== undefined) {
     return status.resourceClaimName === claimName ? pod : undefined;
@@ -340,9 +339,7 @@ function claimVolumeAttributesClassNames(claim: KubernetesObject): Set<string> {
   ].filter((name): name is string => typeof name === "string" && name !== ""));
 }
 
-function claimMatchesVolumeAttributesClassScope(claim: KubernetesObject, rawSelector: unknown): boolean {
-  const selector = record(rawSelector);
-  if (selector === undefined) return false;
+function claimMatchesVolumeAttributesClassScope(claim: KubernetesObject, selector: RecordValue): boolean {
   const names = claimVolumeAttributesClassNames(claim);
   const operator = selector.operator;
   const values = Array.isArray(selector.values)
@@ -599,7 +596,6 @@ function podUsageForResource(
   options: PodQuotaResourceOptions = defaultPodQuotaResourceOptions,
   cache?: PodQuotaVectorCache,
 ): bigint {
-  if (quotaResource === "count/pods") return resourceQuantityScale;
   const countsAgainstQuota = podCountsAgainstQuota(object);
   if (quotaResource === "pods") return countsAgainstQuota ? resourceQuantityScale : 0n;
   if (!countsAgainstQuota) return 0n;
@@ -845,7 +841,13 @@ export interface ResourceQuotaControllerOptions {
   useStatusResources?: boolean;
 }
 
+interface PendingWrite {
+  run(): Promise<void>;
+  reject(error: unknown): void;
+}
+
 export class ResourceQuotaController {
+  private readonly pendingWrites = new Map<string, PendingWrite[]>();
   private readonly resyncIntervalMs: number;
   private readonly onError: (error: unknown) => void;
   private readonly podResourceOptions: PodQuotaResourceOptions;
@@ -866,8 +868,46 @@ export class ResourceQuotaController {
     };
   }
 
+  async withWriteLock<T>(resource: ResourceDefinition, namespace: string | undefined, operation: () => Promise<T>): Promise<T> {
+    if (!namespace) return operation();
+    const quotas = this.registry.getByPlural("resourcequotas");
+    if (!quotas) return operation();
+    if (storageKey(resource) === storageKey(quotas)) return this.withNamespaceLock(namespace, operation);
+
+    return new Promise<T>((resolve, reject) => {
+      const write: PendingWrite = {
+        async run() {
+          try { resolve(await operation()); } catch (error) { reject(error); }
+        },
+        reject,
+      };
+      const pending = this.pendingWrites.get(namespace);
+      if (pending && pending.length < 32) {
+        pending.push(write);
+        return;
+      }
+
+      const batch = [write];
+      // Hold the namespace lock until every write settles so a new quota sees the entire batch.
+      const completed = this.withNamespaceLock(namespace, async () => {
+        if (this.pendingWrites.get(namespace) === batch) this.pendingWrites.delete(namespace);
+        if (batch.length > 1 && (await this.store.list(quotas, namespace)).items.length === 0) {
+          await Promise.all(batch.map((item) => item.run()));
+        } else {
+          for (const item of batch) await item.run();
+        }
+      });
+      this.pendingWrites.set(namespace, batch);
+      void completed.catch((error) => {
+        for (const item of batch) item.reject(error);
+      });
+    });
+  }
+
   async withNamespaceLock<T>(namespace: string | undefined, operation: () => Promise<T>): Promise<T> {
     if (namespace === undefined || namespace === "") return operation();
+    // Later writes must queue behind this exclusive operation.
+    this.pendingWrites.delete(namespace);
     const previous = this.namespaceLocks.get(namespace) ?? Promise.resolve();
     let release = (): void => undefined;
     const current = new Promise<void>((resolve) => { release = resolve; });
@@ -936,6 +976,9 @@ export class ResourceQuotaController {
           }
         }
       }
+      // Other Pod updates, such as kubelet status reports, change the recorded usage but are never rejected.
+      const enforceLimits = namespaceMutations.some((mutation) => mutation.operation !== "update" ||
+        !isCoreResource(mutation.resource, "pods") || shouldValidatePodQuotaConstraints(mutation));
       let currentObjects: StoredResourceObject[] | undefined;
       let projectedObjects: StoredResourceObject[] | undefined;
       let defaultStorageClassLoaded = false;
@@ -1011,7 +1054,7 @@ export class ResourceQuotaController {
           used = projectedUsage;
         }
         let usageIncreased = false;
-        for (const [quotaResource, limit] of hard) {
+        for (const [quotaResource, limit] of enforceLimits ? hard : []) {
           const newUsage = used.get(quotaResource) ?? 0n;
           const before = currentUsage.get(quotaResource) ?? 0n;
           const delta = newUsage - before;

@@ -1,12 +1,12 @@
 import { record, records } from "../api/json.js";
 import { parseLegacyIpNetwork } from "../api/ip-network.js";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
-import { isIP } from "node:net";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
 import { projectNetworkPolicyPod } from "./network-policy-pod.js";
 import { shareNetworkPolicyChains } from "./network-policy-chains.js";
+import { assertNetfilterRules, hostAddress } from "./host-address.js";
+import { runCommand } from "./service-proxy.js";
 
 type JsonRecord = Record<string, unknown>;
 type IpFamily = 4 | 6;
@@ -99,9 +99,11 @@ function podAddresses(pod: KubernetesObject): string[] {
   return [...new Set(addresses)];
 }
 
-function addressFamily(address: string): IpFamily | undefined {
-  const family = isIP(address.split("%")[0] ?? "");
-  return family === 4 || family === 6 ? family : undefined;
+function familyAddresses(addresses: readonly string[], family: IpFamily): string[] {
+  return [...new Set(addresses.flatMap((value) => {
+    const parsed = hostAddress(value);
+    return parsed?.family === family ? [parsed.address] : [];
+  }))];
 }
 
 function parseCidr(value: string): ParsedCidr {
@@ -206,8 +208,8 @@ function selectorMatches(selectorValue: unknown, labels: JsonRecord): boolean {
     if (key === undefined || operator === undefined) throw new Error("NetworkPolicy selector expressions require a key and operator");
     const value = Object.hasOwn(labels, key) ? labels[key] : undefined;
     const exists = typeof value === "string";
-    if (operator === "In" && (!exists || !values.includes(value ?? ""))) return false;
-    if (operator === "NotIn" && exists && values.includes(value ?? "")) return false;
+    if (operator === "In" && (typeof value !== "string" || !values.includes(value))) return false;
+    if (operator === "NotIn" && typeof value === "string" && values.includes(value)) return false;
     if (operator === "Exists" && !exists) return false;
     if (operator === "DoesNotExist" && exists) return false;
     if (operator !== "In" && operator !== "NotIn" && operator !== "Exists" && operator !== "DoesNotExist") {
@@ -261,18 +263,15 @@ function numericPortMatch(port: JsonRecord, protocol: string): PortMatch[] {
     }
     return [{ args: ["-p", protocol, "--dport", `${configured}:${endPort}`], protocol }];
   }
-  if (typeof configured !== "string" || endPort !== undefined) throw new Error("NetworkPolicy named ports cannot have endPort");
-  return [{ args: ["-p", protocol, "--dport", configured], protocol }];
+  throw new Error("NetworkPolicy port must be a number or string");
 }
 
 function portMatches(
-  portValue: unknown,
+  port: JsonRecord,
   direction: Direction,
   target: KubernetesObject,
   peer: PeerMatch | undefined,
 ): PortMatch[] {
-  const port = record(portValue);
-  if (port === undefined) throw new Error("NetworkPolicy port must be an object");
   const configuredProtocol = stringValue(port.protocol) ?? "TCP";
   const protocol = configuredProtocol.toLowerCase();
   if (protocol !== "tcp" && protocol !== "udp" && protocol !== "sctp") {
@@ -289,13 +288,6 @@ function portMatches(
   }));
 }
 
-function allPodPeerMatches(pods: KubernetesObject[], family: IpFamily, direction: Direction): PeerMatch[] {
-  const flag = direction === "Ingress" ? "-s" : "-d";
-  return pods.flatMap((pod) => {
-    if (record(pod.spec)?.hostNetwork === true) return [];
-    return podAddresses(pod).flatMap((address) => addressFamily(address) === family ? [{ args: [flag, address], pod }] : []);
-  });
-}
 
 function resolvePeerMatches(
   peerValue: unknown,
@@ -342,7 +334,7 @@ function resolvePeerMatches(
     const namespace = stringValue(pod.metadata.namespace) ?? "default";
     if (!namespaceNames.has(namespace)) continue;
     if (podSelector !== undefined && !selectorMatches(podSelector, selectorLabels(pod))) continue;
-    for (const address of podAddresses(pod)) if (addressFamily(address) === family) matches.push({ args: [flag, address], pod });
+    for (const address of inputs.addresses(pod)) matches.push({ args: [flag, address], pod });
   }
   return matches;
 }
@@ -362,6 +354,7 @@ interface ResolvedPolicyRule {
 class NetworkPolicyPlanInputs {
   private namespacePods: Map<string, KubernetesObject[]> | undefined;
   private egressPeers: PeerMatch[] | undefined;
+  private readonly podAddresses = new Map<KubernetesObject, string[]>();
   private readonly rules = new Map<NetworkPolicyPolicyState, Record<Direction, Map<unknown, ResolvedPolicyRule>>>();
   private cachedRules = 0;
   private cachedItems = 0;
@@ -382,8 +375,18 @@ class NetworkPolicyPlanInputs {
     return this.namespacePods.get(namespace) ?? [];
   }
 
+  addresses(pod: KubernetesObject): string[] {
+    let addresses = this.podAddresses.get(pod);
+    if (addresses === undefined) {
+      addresses = familyAddresses(podAddresses(pod), this.family);
+      this.podAddresses.set(pod, addresses);
+    }
+    return addresses;
+  }
+
   allEgressPeers(): PeerMatch[] {
-    return this.egressPeers ??= allPodPeerMatches(this.pods, this.family, "Egress");
+    return this.egressPeers ??= this.pods.flatMap((pod) => record(pod.spec)?.hostNetwork === true ? [] :
+      this.addresses(pod).map((address) => ({ args: ["-d", address], pod })));
   }
 
   rule(value: unknown, direction: Direction, policy: NetworkPolicyPolicyState): ResolvedPolicyRule {
@@ -450,8 +453,9 @@ function policyRuleMatches(
 
   if (direction === "Ingress" && !rule.independent) {
     const ports = rule.ports.map((value) => {
-      if (record(value) === undefined) throw new Error("NetworkPolicy port must be an object");
-      return rule.peers.length === 0 ? [] : portMatches(value, direction, target, undefined);
+      const port = record(value);
+      if (port === undefined) throw new Error("NetworkPolicy port must be an object");
+      return rule.peers.length === 0 ? [] : portMatches(port, direction, target, undefined);
     });
     const key = rule.cached ? JSON.stringify(ports.map((matches) => matches.map((port) => port.args))) : undefined;
     const cached = key === undefined ? undefined : rule.targetMatches?.get(key);
@@ -472,9 +476,9 @@ function policyRuleMatches(
     if (portRecord === undefined) throw new Error("NetworkPolicy port must be an object");
     const isNamed = typeof portRecord.port === "string";
     const candidates = direction === "Egress" && isNamed && rule.peerless ? inputs.allEgressPeers() : rule.peers;
-    const targetPorts = direction === "Ingress" && candidates.length > 0 ? portMatches(portValue, direction, target, undefined) : undefined;
+    const targetPorts = direction === "Ingress" && candidates.length > 0 ? portMatches(portRecord, direction, target, undefined) : undefined;
     for (const peer of candidates) {
-      for (const port of targetPorts ?? portMatches(portValue, direction, target, peer)) {
+      for (const port of targetPorts ?? portMatches(portRecord, direction, target, peer)) {
         result.push(returnRule([...peer.args, ...port.args].join(" ")));
       }
     }
@@ -484,7 +488,6 @@ function policyRuleMatches(
 }
 
 function podSelectedByPolicy(pod: KubernetesObject, policy: NetworkPolicyPolicyState): boolean {
-  if ((stringValue(pod.metadata.namespace) ?? "default") !== policy.namespace) return false;
   const selector = policy.spec.podSelector;
   if (selector === undefined) throw new Error(`NetworkPolicy ${stringValue(policy.object.metadata.name) ?? ""} requires spec.podSelector`);
   return selectorMatches(selector, selectorLabels(pod));
@@ -500,9 +503,9 @@ export function buildNetworkPolicyPlan(
 ): NetfilterPlan {
   const chains = new Map<string, string[]>();
   const centralIn: string[] = [];
-  const centralOut: string[] = [];
   const centralForward: string[] = [];
   const inputs = new NetworkPolicyPlanInputs(family, pods, namespaces);
+  const localAddresses = familyAddresses(nodeAddresses, family);
   const policiesByNamespace = new Map<string, NetworkPolicyPolicyState[]>();
   for (const policy of policies) {
     let group = policiesByNamespace.get(policy.namespace);
@@ -514,7 +517,7 @@ export function buildNetworkPolicyPlan(
     if (stringValue(spec.nodeName) !== nodeName || spec.hostNetwork === true) continue;
     const uid = uidOf(pod);
     if (uid === undefined) continue;
-    const targetAddresses = podAddresses(pod).filter((address) => addressFamily(address) === family);
+    const targetAddresses = inputs.addresses(pod);
     if (targetAddresses.length === 0) continue;
     const selected = (policiesByNamespace.get(stringValue(pod.metadata.namespace) ?? "default") ?? [])
       .filter((policy) => podSelectedByPolicy(pod, policy));
@@ -525,9 +528,7 @@ export function buildNetworkPolicyPlan(
     const egressChain = policyChain(uid, "Egress");
     if (ingressIsolated) {
       const rules = ["-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"];
-      for (const address of nodeAddresses) {
-        if (addressFamily(address) === family) rules.push(`-s ${address} -j RETURN`);
-      }
+      for (const address of localAddresses) rules.push(`-s ${address} -j RETURN`);
       for (const policy of selected.filter((candidate) => candidate.policyTypes.has("Ingress"))) {
         const ingress = policy.spec.ingress;
         if (ingress !== undefined && !Array.isArray(ingress)) throw new Error("NetworkPolicy ingress must be an array");
@@ -540,9 +541,7 @@ export function buildNetworkPolicyPlan(
     }
     if (egressIsolated) {
       const rules = ["-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"];
-      for (const address of nodeAddresses) {
-        if (addressFamily(address) === family) rules.push(`-d ${address} -j RETURN`);
-      }
+      for (const address of localAddresses) rules.push(`-d ${address} -j RETURN`);
       for (const policy of selected.filter((candidate) => candidate.policyTypes.has("Egress"))) {
         const egress = policy.spec.egress;
         if (egress !== undefined && !Array.isArray(egress)) throw new Error("NetworkPolicy egress must be an array");
@@ -562,10 +561,12 @@ export function buildNetworkPolicyPlan(
     }
   }
   if (chains.size > 0) {
-    chains.set("KNP-IN", centralIn);
-    chains.set("KNP-OUT", centralOut);
-    chains.set("KNP-FWD", centralForward);
-    chains.get("KNP-OUT")?.push(...centralIn);
+    // Conntrack never tracks IPv6 neighbor discovery. Without these rules an
+    // isolated Pod loses its gateway as soon as the neighbor entry expires.
+    const discovery = family === 6 ? ["135", "136"].map((type) => `-p ipv6-icmp -m icmp6 --icmpv6-type ${type} -j RETURN`) : [];
+    chains.set("KNP-IN", [...discovery, ...centralIn]);
+    chains.set("KNP-OUT", [...discovery, ...centralIn]);
+    chains.set("KNP-FWD", [...discovery, ...centralForward]);
   }
   return { family, chains };
 }
@@ -578,24 +579,12 @@ class MissingNetworkBinaryError extends Error {
 }
 
 async function runHostCommand(command: string, args: string[], input?: string): Promise<string> {
-  return new Promise<string>((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      rejectPromise(error.code === "ENOENT" ? new MissingNetworkBinaryError(command, error) : error);
-    });
-    child.once("close", (code, signal) => {
-      if (code !== 0) rejectPromise(new Error(`${command} exited with ${code ?? signal}: ${stderr.trim()}`));
-      else resolvePromise(stdout);
-    });
-    child.stdin.end(input);
-  });
+  try {
+    return await runCommand(command, args, { input });
+  } catch (error) {
+    if (error instanceof Error && error.name === "MissingBinaryError") throw new MissingNetworkBinaryError(command, error.cause);
+    throw error;
+  }
 }
 
 function savedChains(output: string): Set<string> {
@@ -623,7 +612,11 @@ function restoreScript(desired: Map<string, string[]>, existingOutput: string): 
   const hookRules = hooked
     ? hooks.map((hook) => `-I ${hook.chain} 1 -m comment --comment ${hook.comment} -j ${hook.target}`)
     : [];
-  const rules = desiredNames.flatMap((chain) => (desired.get(chain) ?? []).map((rule) => `-A ${chain} ${rule}`));
+  const rules = desiredNames.flatMap((chain) => {
+    const chainRules = desired.get(chain)!;
+    assertNetfilterRules(chain, chainRules);
+    return chainRules.map((rule) => `-A ${chain} ${rule}`);
+  });
   return [
     "*filter",
     ...declarations,
@@ -758,6 +751,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     signal?.throwIfAborted();
     const uid = uidOf(pod);
     if (uid === undefined) throw new Error("NetworkPolicy protection requires a Pod UID");
+    addresses = addresses.flatMap((value) => hostAddress(value)?.address ?? []);
     const source = this.projectPod(pod);
     const status = record(source.status) ?? {};
     const overlay: KubernetesObject = {
@@ -902,7 +896,11 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
           }
           if (event.type === "BOOKMARK") continue;
           try {
-            if (this.applyEvent(kind, event)) this.requestWatchSync(signal);
+            const change = event as KubernetesWatchEvent & {
+              type: "ADDED" | "MODIFIED" | "DELETED";
+              object: KubernetesObject;
+            };
+            if (this.applyEvent(kind, change)) this.requestWatchSync(signal);
           } catch (error) {
             if (signal.aborted) return;
             console.error("NetworkPolicy state update failed", error);
@@ -924,11 +922,12 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     }
   }
 
-  private applyEvent(kind: "policies" | "namespaces" | "pods", event: KubernetesWatchEvent): boolean {
-    if (!isKubernetesObject(event.object)) return false;
+  private applyEvent(
+    kind: "policies" | "namespaces" | "pods",
+    event: { type: "ADDED" | "MODIFIED" | "DELETED"; object: KubernetesObject },
+  ): boolean {
     const object = kind === "pods" ? this.projectPod(event.object) : event.object;
-    const key = objectKey(object);
-    if (key === undefined) return false;
+    const key = objectKey(object)!;
     const collection = kind === "policies" ? this.policies : kind === "namespaces" ? this.namespaces : this.pods;
     const previous = collection.get(key);
     if (kind === "pods") this.refreshOverlay(object);
@@ -939,18 +938,16 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
         if (uid !== undefined) this.releasedUids.delete(uid);
       }
       return previous !== undefined;
-    } else if (event.type === "ADDED" || event.type === "MODIFIED") {
-      collection.set(key, object);
-      return previous === undefined || this.collectionFingerprint(kind, previous) !== this.collectionFingerprint(kind, object);
     }
-    return false;
+    collection.set(key, object);
+    return previous === undefined || this.collectionFingerprint(kind, previous) !== this.collectionFingerprint(kind, object);
   }
 
   private refreshOverlay(pod: KubernetesObject): void {
     const uid = uidOf(pod);
     const overlay = uid === undefined ? undefined : this.overlays.get(uid);
     if (uid === undefined || overlay === undefined) return;
-    const status = record(overlay.status) ?? {};
+    const status = overlay.status!;
     const refreshed: KubernetesObject = {
       ...pod,
       status: { ...record(pod.status), podIP: status.podIP, podIPs: status.podIPs },
@@ -1039,9 +1036,8 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     });
     this.watchSyncTask = task;
     const finish = (): void => {
-      if (this.watchSyncTask !== task) return;
       this.watchSyncTask = undefined;
-      if (this.watchSyncDirty && !signal.aborted) this.requestWatchSync(signal);
+      if (this.watchSyncDirty) this.requestWatchSync(signal);
     };
     void task.then(finish, (error: unknown) => {
       if (!signal.aborted) {

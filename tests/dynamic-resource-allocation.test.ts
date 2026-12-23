@@ -35,7 +35,7 @@ test("DRA reserves matching devices, respects taints and excludes existing alloc
   const createPod = (name: string) => store.create(pods, pod(name, { resourceClaims: [{ name: "device", resourceClaimName: name }] }));
   const first = await createPod("first"), second = await createPod("second"), third = await createPod("third");
   for (const [workload, expected] of [[first, "gpu-0"], [second, "gpu-1"], [third, "gpu-2"]] as const) {
-    const state = await allocator.listState([node]);
+    const state = await allocator.listState();
     const plans = allocator.planForNode(workload, node, state);
     assert.ok(plans?.[0]?.allocation);
     const results = ((plans[0].allocation.devices as { results: Array<{ device: string }> }).results);
@@ -43,13 +43,13 @@ test("DRA reserves matching devices, respects taints and excludes existing alloc
     await allocator.reserve(workload, plans, state);
     const claim = await store.get(claims, "default", workload.metadata.name!);
     assert.deepEqual(claim?.status?.reservedFor, [{ resource: "pods", name: workload.metadata.name, uid: workload.metadata.uid }]);
-    const again = allocator.planForNode(workload, node, await allocator.listState([node]));
+    const again = allocator.planForNode(workload, node, await allocator.listState());
     assert.ok(again);
-    await allocator.reserve(workload, again, await allocator.listState([node]));
+    await allocator.reserve(workload, again, await allocator.listState());
   }
   const fourth = await createClaim("fourth");
   assert.equal(allocator.planForNode(pod("fourth", { resourceClaims: [{ resourceClaimName: fourth.metadata.name }] }),
-    node, await allocator.listState([node])), undefined);
+    node, await allocator.listState()), undefined);
   await store.close();
 });
 
@@ -72,7 +72,7 @@ test("DRA shares device capacity using request-policy rounding and tracks existi
       return store.create(pods, pod(name, { resourceClaims: [{ name: "device", resourceClaimName: name }] }));
     };
     for (const name of ["first", "second"]) {
-      const workload = await create(name), state = await allocator.listState([node]);
+      const workload = await create(name), state = await allocator.listState();
       const plans = allocator.planForNode(workload, node, state);
       assert.ok(plans?.[0]?.allocation);
       const result = (plans[0].allocation.devices as { results: Array<{ shareID: string; consumedCapacity: Record<string, string> }> }).results[0];
@@ -81,7 +81,7 @@ test("DRA shares device capacity using request-policy rounding and tracks existi
       await allocator.reserve(workload, plans, state);
     }
     const third = await create("third");
-    assert.equal(allocator.planForNode(third, node, await allocator.listState([node])), undefined);
+    assert.equal(allocator.planForNode(third, node, await allocator.listState()), undefined);
   } finally { await store.close(); }
 });
 
@@ -104,12 +104,12 @@ test("DRA respects shared counter limits across otherwise distinct devices", asy
         ] } } });
       return store.create(pods, pod(name, { resourceClaims: [{ name: "device", resourceClaimName: name }] }));
     };
-    const first = await create("first"), state = await allocator.listState([node]);
+    const first = await create("first"), state = await allocator.listState();
     const plans = allocator.planForNode(first, node, state);
     assert.ok(plans);
     await allocator.reserve(first, plans, state);
     const second = await create("second");
-    assert.equal(allocator.planForNode(second, node, await allocator.listState([node])), undefined);
+    assert.equal(allocator.planForNode(second, node, await allocator.listState()), undefined);
   } finally { await store.close(); }
 });
 
@@ -126,7 +126,7 @@ test("extended resources create and clean up a Pod-owned claim with init-contain
   const workload = await store.create(pods, pod("web", { initContainers: [
     { name: "setup", resources: resources("2") }, { name: "sidecar", restartPolicy: "Always", resources: resources("1") },
   ], containers: [{ name: "app", resources: resources("1") }] }));
-  const state = await allocator.listState([node]);
+  const state = await allocator.listState();
   const plans = allocator.planForNode(workload, node, state);
   assert.ok(plans?.[0]?.generatedExtendedResourceClaim);
   await allocator.reserve(workload, plans, state);
@@ -164,7 +164,7 @@ test("extended resource claims reuse the largest sequential init allocation", as
       { name: "small", resources: resources("1") },
       { name: "sidecar", restartPolicy: "Always", resources: resources("1") },
     ], containers: [{ name: "app", resources: resources("1") }] }));
-    const state = await allocator.listState([node, advertised]);
+    const state = await allocator.listState();
     assert.deepEqual(allocator.planForNode(workload, advertised, state), []);
     const plans = allocator.planForNode(workload, node, state);
     assert.ok(plans?.[0]?.generatedExtendedResourceClaim);

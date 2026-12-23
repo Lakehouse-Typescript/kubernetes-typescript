@@ -27,7 +27,7 @@ test("ephemeral claim names follow Pod and volume identity", () => {
   assert.equal(podVolumeClaimName(pod, { name: "data", persistentVolumeClaim: { claimName: "existing" } }), "existing");
   assert.equal(podVolumeClaimName(pod, { name: "plain" }), undefined);
   assert.equal(ephemeralClaimIsForPod({ apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
-    namespace: "ns", ownerReferences: [{ controller: true, uid: "pod-uid" }],
+    namespace: "ns", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "app", controller: true, uid: "pod-uid" }],
   } }, pod), true);
 });
 
@@ -41,7 +41,7 @@ test("ephemeral volume templates validate claim fields in Pod and Deployment spe
     error.details.causes?.some((cause) => cause.field === field) === true;
   const pods = registry.getByPlural("pods", "", "v1")!;
   assert.throws(() => normalizeObject({ metadata: { name: "app" }, spec }, pods, "ns"),
-    invalidAt("spec.volumes[0].ephemeral.volumeClaimTemplate.spec.resources.requests.storage"));
+    invalidAt("spec.volumes[0].ephemeral.volumeClaimTemplate.spec.resources[storage]"));
   const deployments = registry.getByPlural("deployments", "apps", "v1")!;
   assert.throws(() => normalizeObject({ metadata: { name: "app" }, spec: {
     selector: { matchLabels: { app: "app" } }, template: { metadata: { labels: { app: "app" } }, spec },
@@ -76,10 +76,10 @@ test("ephemeral reconciliation creates annotated claims and reports ownership co
     await store.create(pods, pod("ordinary", "ordinary-uid", [{ name: "data" }, { name: "incomplete", ephemeral: {} },
       { ephemeral: { volumeClaimTemplate: { spec: {} } } }]));
     await store.create(claims, { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
-      name: "owned-scratch", namespace: "ns", ownerReferences: [{ uid: "owned-uid", controller: true }],
+      name: "owned-scratch", namespace: "ns", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "owned", uid: "owned-uid", controller: true }],
     }, spec: { accessModes: ["ReadWriteOnce"], resources: { requests: { storage: "1Gi" } } } });
     await store.create(claims, { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {
-      name: "collision-scratch", namespace: "ns", ownerReferences: [{ uid: "other-pod", controller: true }],
+      name: "collision-scratch", namespace: "ns", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "other", uid: "other-pod", controller: true }],
     }, spec: { accessModes: ["ReadWriteOnce"], resources: { requests: { storage: "1Gi" } } } });
 
     await internal.reconcile(pods, claims, "ns");

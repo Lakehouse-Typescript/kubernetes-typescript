@@ -79,8 +79,8 @@ test("NodeRestriction covers Node identity, lifecycle and label boundaries", asy
     name: "worker", labels: { "example.k8s.io/private": "true" },
   } }), original), ApiError);
   await assert.rejects(restriction.write(nodeUser, nodes, nodeObject({ metadata: {
-    name: "worker", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "changed" }],
-  } }), nodeObject({ metadata: { name: "worker", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "old" }] } })), ApiError);
+    name: "worker", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "changed", uid: "owner-uid" }],
+  } }), nodeObject({ metadata: { name: "worker", ownerReferences: [{ apiVersion: "v1", kind: "Pod", name: "old", uid: "owner-uid" }] } })), ApiError);
 });
 
 test("NodeRestriction rejects kubelet CSRs with a mismatched node common name", { skip: !opensslAvailable }, async () => {
@@ -240,14 +240,14 @@ test("NodeRestriction enforces token bindings, audience rules, and CSI audience 
   const missingClaimsRegistry = { getByPlural(plural: string, group?: string, version?: string) {
     return plural === "persistentvolumeclaims" ? undefined : registry.getByPlural(plural, group, version);
   } } as unknown as ResourceRegistry;
-  await new NodeRestriction(store, missingClaimsRegistry).token(nodeUser, "ns", "default",
-    request("token-pod", "unreferenced"), allowed);
+  await assert.rejects(new NodeRestriction(store, missingClaimsRegistry).token(nodeUser, "ns", "default",
+    request("token-pod", "unreferenced"), allowed), /persistentvolumeclaims claim not found/);
 
   await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name: "direct-csi", namespace: "ns", uid: "csi-pod-uid" },
     spec: { nodeName: "worker", volumes: [{ name: "direct", csi: { driver: "missing.csi" } }] } });
   const missingDriversRegistry = { getByPlural(plural: string, group?: string, version?: string) {
     return plural === "csidrivers" ? undefined : registry.getByPlural(plural, group, version);
   } } as unknown as ResourceRegistry;
-  await new NodeRestriction(store, missingDriversRegistry).token(nodeUser, "ns", "default",
-    request("direct-csi", "unreferenced", "csi-pod-uid"), allowed);
+  await assert.rejects(new NodeRestriction(store, missingDriversRegistry).token(nodeUser, "ns", "default",
+    request("direct-csi", "unreferenced", "csi-pod-uid"), allowed), /csidrivers missing.csi not found/);
 });

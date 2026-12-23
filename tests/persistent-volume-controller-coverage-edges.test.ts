@@ -66,7 +66,7 @@ test("VolumeAttributesClass protection tracks references and completes deleting 
       ["unused", [finalizer, "example.test/keep"]], ["deleting", [finalizer]], ["stale", [finalizer]],
     ] as const) {
       referenced.push(await store.create(classes, { apiVersion: classes.apiVersion, kind: classes.kind, metadata: {
-        name, uid: name === "stale" ? "current" : name + "-uid", ...(finalizers.length === 0 ? {} : { finalizers }),
+        name, uid: name === "stale" ? "current" : name + "-uid", ...(finalizers.length === 0 ? {} : { finalizers: [...finalizers] }),
         ...(name === "deleting" ? { deletionTimestamp: "2026-12-01T00:00:00Z" } : {}),
       } }));
     }
@@ -227,7 +227,7 @@ test("PV finalizer cleanup preserves unrelated annotations when unbinding a disp
 
     const oldVolume = await store.get(volumes, undefined, "old-volume");
     assert.deepEqual(oldVolume?.metadata.annotations, { "example.test/keep": "yes" });
-    assert.equal(oldVolume?.spec?.claimRef?.uid, undefined);
+    assert.equal((oldVolume?.spec?.claimRef as { uid?: string } | undefined)?.uid, undefined);
   } finally {
     await store.close();
   }
@@ -236,7 +236,7 @@ test("PV finalizer cleanup preserves unrelated annotations when unbinding a disp
 test("missing volume deletion is ignored only for NotFound errors", async () => {
   const registry = new ResourceRegistry(), volume = registry.getByPlural("persistentvolumes")!;
   const store = new class extends MemoryObjectStore {
-    override async delete() {
+    override async delete(..._args: Parameters<MemoryObjectStore["delete"]>): Promise<never> {
       throw new ApiError("Conflict", "changed");
     }
   }();

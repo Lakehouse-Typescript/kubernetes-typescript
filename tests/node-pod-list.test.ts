@@ -6,7 +6,7 @@ test("node Pod lists preserve desired specs and report only owned runtime Pods",
   const desired = { apiVersion: "v1", kind: "Pod", metadata: { uid: "desired", name: "pending", namespace: "ns" },
     spec: { containers: [{ name: "app", image: "app" }] } };
   const owner = { "kubernetes-typescript.io/node-name": "node" };
-  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as PodRuntimeReconciler, {
+  const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     nodeName: "node", activePods: new Map([["desired", desired]]), cri: {
       listPodSandboxes: async () => ({ items: [
         { id: "ready", state: "SANDBOX_READY", labels: owner, metadata: { uid: "ready", name: "ready", namespace: "ns", attempt: 1 } },
@@ -21,7 +21,7 @@ test("node Pod lists preserve desired specs and report only owned runtime Pods",
         { pod_sandbox_id: "ready", state: "CONTAINER_EXITED", metadata: { name: "finished" } },
       ] }),
     },
-  });
+  }) as unknown as PodRuntimeReconciler;
   const copies = runtime.desiredPods();
   copies[0]!.metadata.name = "changed";
   assert.equal(runtime.desiredPods()[0]?.metadata.name, "pending");

@@ -1,7 +1,11 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ObjectReconciler } from "./reconcile-each.js";
+import { slowStartBatch } from "./slow-start-batch.js";
 import { record } from "../api/json.js";
-import { ApiError, isNamespaceTerminating } from "../api/errors.js";
+import { isNamespaceTerminating } from "../api/errors.js";
+import { foregroundDeletionFinalizer, orphanDependentsFinalizer } from "../api/finalizers.js";
+import { updateResourceGeneration } from "../api/resource-generation.js";
 import { randomInt } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -10,7 +14,9 @@ import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import { compareListObjects, type ObjectStore } from "../storage/object-store.js";
 import { requestPodDeletion, type PodDeletionHandler } from "./pod-deletion.js";
 import { IndexIntervals } from "./index-intervals.js";
+import { isOwnerKind } from "./controller-object-index.js";
 import { PodLabelIndex } from "./pod-label-index.js";
+import { sortPodsForDeletion } from "./replica-controller.js";
 
 type RecordValue = Record<string, unknown>;
 
@@ -57,6 +63,12 @@ interface JobEvaluation {
   succeededCount: number;
   countedFailures: number;
   failedJobMessage?: string;
+}
+
+interface PodCreation {
+  index?: number;
+  failedAttempts: number;
+  ignoredAttempts: number;
 }
 
 interface JobBackoff {
@@ -161,13 +173,13 @@ class JobPodIndex {
       const namespace = objectNamespace(pod);
       if (namespace === undefined) continue;
       const owner = controllerReference(pod);
-      if (owner !== undefined && (owner.kind !== "Job" || typeof owner.uid !== "string")) continue;
+      if (owner !== undefined && (!isOwnerKind(owner, "batch", "Job") || typeof owner.uid !== "string")) continue;
       this.order.set(pod, position);
       if (owner === undefined) {
         let group = this.orphans.get(namespace);
         if (group === undefined) { group = []; this.orphans.set(namespace, group); }
         group.push(pod);
-      } else if (owner.kind === "Job" && typeof owner.uid === "string") {
+      } else if (typeof owner.uid === "string") {
         let namespaceOwners = this.owned.get(namespace);
         if (namespaceOwners === undefined) { namespaceOwners = new Map(); this.owned.set(namespace, namespaceOwners); }
         let group = namespaceOwners.get(owner.uid);
@@ -266,6 +278,11 @@ function podIndex(pod: KubernetesObject): number | undefined {
   if (value === undefined || !/^\d+$/.test(value)) return undefined;
   const index = Number(value);
   return Number.isSafeInteger(index) ? index : undefined;
+}
+
+function validPodIndex(context: JobContext, pod: KubernetesObject): number | undefined {
+  const index = podIndex(pod);
+  return index !== undefined && index < (context.completions ?? 0) ? index : undefined;
 }
 
 function terminalPhase(pod: KubernetesObject): "Succeeded" | "Failed" | undefined {
@@ -398,8 +415,7 @@ function evaluateJob(context: JobContext, pods: KubernetesObject[]): JobEvaluati
     const uid = stringValue(pod.metadata.uid);
     const tracked = uid !== undefined && trackingFinalizer(pod);
     const alreadyPending = uid !== undefined && (pending.succeeded.has(uid) || pending.failed.has(uid));
-    const index = podIndex(pod);
-    const validIndex = index !== undefined && index < (context.completions ?? 0) ? index : undefined;
+    const validIndex = validPodIndex(context, pod);
     if (phase === "Succeeded") {
       succeededPods.push(pod);
       if (tracked && !alreadyPending && context.completionMode === "NonIndexed") newlySucceeded += 1;
@@ -431,6 +447,39 @@ function evaluateJob(context: JobContext, pods: KubernetesObject[]): JobEvaluati
     ? completedIndexes.size
     : (numberValue(status.succeeded) ?? 0) + pending.succeeded.size + newlySucceeded;
   return { succeededPods, failedPods, activePods, completedIndexes, failedIndexes, failedByIndex, ignoredByIndex, succeededCount, countedFailures, failedJobMessage };
+}
+
+// Mirrors upstream manageJob/activePodsForRemoval: Indexed Jobs always drop duplicate and out-of-range
+// indexes, then the least valuable Pods go until no more than the wanted number remain active.
+function activePodsForRemoval(context: JobContext, evaluation: JobEvaluation, active: KubernetesObject[]): KubernetesObject[] {
+  const wantActive = context.completions === undefined
+    ? evaluation.succeededCount > 0 ? active.length : context.parallelism
+    : Math.min(context.parallelism, Math.max(0, context.completions - evaluation.succeededCount));
+  const removeAtLeast = Math.max(0, active.length - wantActive);
+  const remove: KubernetesObject[] = [];
+  let remaining = active;
+  if (context.completionMode === "Indexed") {
+    const byIndex = new Map<number, KubernetesObject[]>();
+    for (const pod of active) {
+      const index = validPodIndex(context, pod);
+      if (index === undefined) remove.push(pod);
+      else {
+        const group = byIndex.get(index);
+        if (group === undefined) byIndex.set(index, [pod]);
+        else group.push(pod);
+      }
+    }
+    remaining = [];
+    for (const group of byIndex.values()) {
+      const ordered = sortPodsForDeletion(group, [], Date.now(), false);
+      remaining.push(ordered.pop() as KubernetesObject);
+      remove.push(...ordered);
+    }
+  }
+  if (remove.length < removeAtLeast) {
+    remove.push(...sortPodsForDeletion(remaining, [], Date.now(), false).slice(0, removeAtLeast - remove.length));
+  }
+  return remove.slice(0, maxPodCreationsPerSync);
 }
 
 function trackedUids(pods: KubernetesObject[]): Set<string> {
@@ -496,8 +545,7 @@ function prepareTracking(
       continue;
     }
     remove.push(pod);
-    const index = podIndex(pod);
-    const validIndex = index !== undefined && index < (context.completions ?? 0) ? index : undefined;
+    const validIndex = validPodIndex(context, pod);
     if (jobPodPhase(pod, context) === "Succeeded") {
       if (context.completionMode === "Indexed") {
         if (validIndex !== undefined) completed.add(validIndex);
@@ -588,15 +636,13 @@ function backoffUntil(backoff: JobBackoff, now: number): number {
   return backoff.lastFailure === undefined ? now : backoff.lastFailure + retryDelay(backoff.failures);
 }
 
-function backoffUntilForIndex(evaluation: JobEvaluation, index: number, now: number): number {
-  const failures = (evaluation.failedByIndex.get(index) ?? 0) + (evaluation.ignoredByIndex.get(index) ?? 0);
-  if (failures === 0) return now;
-  const delay = retryDelay(failures);
-  const timestamps = evaluation.failedPods
-    .filter((pod) => podIndex(pod) === index)
-    .map(finishedAt)
-    .filter((value): value is number => value !== undefined && Number.isFinite(value));
-  return timestamps.length === 0 ? now : Math.max(...timestamps) + delay;
+function lastFailureByIndex(evaluation: JobEvaluation): Map<number, number> {
+  const latest = new Map<number, number>();
+  for (const pod of evaluation.failedPods) {
+    const index = podIndex(pod), time = finishedAt(pod);
+    if (index !== undefined && time !== undefined && Number.isFinite(time)) latest.set(index, Math.max(latest.get(index) ?? time, time));
+  }
+  return latest;
 }
 
 function conditionFor(
@@ -651,6 +697,7 @@ export interface JobControllerOptions {
 
 export class JobController {
   private readonly onError: (error: unknown) => void;
+  private readonly objects: ObjectReconciler;
   private readonly resyncIntervalMs: number;
   private readonly deletePodRequest: PodDeletionHandler | undefined;
   private readonly backoffs = new Map<string, JobBackoff>();
@@ -661,7 +708,8 @@ export class JobController {
     options: JobControllerOptions = {},
   ) {
     this.onError = options.onError ?? ((error) => console.error("Job reconciliation failed", error));
-    this.resyncIntervalMs = options.resyncIntervalMs ?? 5_000;
+    this.objects = new ObjectReconciler((error) => this.onError(error));
+    this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
     this.deletePodRequest = options.deletePod;
   }
 
@@ -670,6 +718,7 @@ export class JobController {
     const pods = this.registry.getByPlural("pods", "", "v1");
     if (jobs === undefined || pods === undefined) return;
     const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(jobs, pods, namespace), this.onError);
+    this.objects.queue = queue;
     const resync = setInterval(() => void queue.request(), this.resyncIntervalMs);
     try {
       const watchers = [jobs, pods].map((resource) => this.watchResource(resource, queue, signal));
@@ -730,14 +779,8 @@ export class JobController {
     for (const [uid, backoff] of this.backoffs) {
       if ((namespace === undefined || backoff.namespace === namespace) && !liveUids.has(uid)) this.backoffs.delete(uid);
     }
-    for (const listed of jobs) {
-      try {
-        await this.reconcileJob(listed, podSnapshot.items, jobsResource, podResource, podIndex);
-      } catch (error) {
-        if (error instanceof ApiError && error.reason === "Conflict") throw error;
-        this.onError(error);
-      }
-    }
+    await this.objects.each(jobs, (job) => job,
+      (listed) => this.reconcileJob(listed, podSnapshot.items, jobsResource, podResource, podIndex));
     const jobsByName = new Map(jobs.map((job) => [(objectNamespace(job) ?? "") + "/" + String(job.metadata.name), job]));
     for (const pod of podSnapshot.items) {
       if (!Array.isArray(pod.metadata.finalizers) || !pod.metadata.finalizers.includes(jobTrackingFinalizer)) continue;
@@ -782,7 +825,11 @@ export class JobController {
     if (name === undefined || namespace === undefined) return;
     let current = await this.store.get(jobsResource, namespace, name);
     if (current === undefined || current.metadata.uid !== listed.metadata.uid) return;
-    if (externallyManaged(current)) return;
+    if (externallyManaged(current)) {
+      // The TTL applies whichever controller finished the Job.
+      await this.expireIfNeeded(current, jobsResource, Date.now());
+      return;
+    }
     if (current.metadata.deletionTimestamp !== undefined) {
       await this.removeJobControllerFinalizer(namespace, name, String(current.metadata.uid), jobsResource);
       return;
@@ -830,7 +877,7 @@ export class JobController {
     for (const pod of allPods) {
       if (objectNamespace(pod) !== context.namespace) continue;
       const owner = controllerReference(pod);
-      const owned = owner?.kind === "Job" && owner.name === context.name && owner.uid === context.uid;
+      const owned = isOwnerKind(owner, "batch", "Job") && owner.name === context.name && owner.uid === context.uid;
       const matches = context.selectorMatches(stringMap(pod.metadata.labels));
       if (owned && !matches && context.object.metadata.deletionTimestamp === undefined) {
         const name = objectName(pod);
@@ -871,7 +918,7 @@ export class JobController {
         ? await this.setPodTrackingFinalizer(claimed, resource, true)
         : claimed;
       const currentOwner = controllerReference(tracked);
-      if (currentOwner?.kind === "Job" && currentOwner.name === context.name && currentOwner.uid === context.uid) result.push(tracked);
+      if (isOwnerKind(currentOwner, "batch", "Job") && currentOwner.name === context.name && currentOwner.uid === context.uid) result.push(tracked);
     }
     return result;
   }
@@ -895,14 +942,8 @@ export class JobController {
       return;
     }
 
-    if (context.suspend) {
-      for (const pod of evaluation.activePods) await this.deleteActivePod(pod, podResource);
-      await this.updateStatus(context, pods, evaluation, undefined, "Suspended", jobsResource);
-      return;
-    }
-
     let startTime = stringValue(oldStatus.startTime);
-    if (startTime === undefined) {
+    if (startTime === undefined && !context.suspend) {
       startTime = new Date(now).toISOString();
       const updatedStatus = { ...oldStatus, startTime };
       await this.writeStatus(context, updatedStatus, jobsResource);
@@ -914,6 +955,8 @@ export class JobController {
       }
     }
 
+    const deadline = context.suspend || startTime === undefined || context.activeDeadlineSeconds === undefined
+      ? undefined : Date.parse(startTime) + context.activeDeadlineSeconds * 1000;
     let failureReason: string | undefined;
     let failureMessage: string | undefined;
     const existingFailureTarget = trueCondition(context.object, "FailureTarget");
@@ -924,13 +967,13 @@ export class JobController {
     } else if (existingSuccessTarget === undefined && evaluation.failedJobMessage !== undefined) {
       failureReason = "PodFailurePolicy";
       failureMessage = evaluation.failedJobMessage;
-    } else if (existingSuccessTarget === undefined && context.activeDeadlineSeconds !== undefined && Date.parse(startTime) + context.activeDeadlineSeconds * 1000 <= now) {
-      failureReason = "DeadlineExceeded";
-      failureMessage = "Job was active longer than its specified deadline";
     } else if (existingSuccessTarget === undefined &&
         (evaluation.countedFailures > context.backoffLimit || pastBackoffLimitOnFailure(context, pods))) {
       failureReason = "BackoffLimitExceeded";
       failureMessage = "Job has reached the specified backoff limit";
+    } else if (existingSuccessTarget === undefined && deadline !== undefined && deadline <= now) {
+      failureReason = "DeadlineExceeded";
+      failureMessage = "Job was active longer than its specified deadline";
     } else if (existingSuccessTarget === undefined && context.maxFailedIndexes !== undefined && evaluation.failedIndexes.size > context.maxFailedIndexes) {
       failureReason = "MaxFailedIndexesExceeded";
       failureMessage = "Job has exceeded the maximum number of failed indexes";
@@ -965,7 +1008,7 @@ export class JobController {
         const latestSnapshot = await this.store.list(podResource, context.namespace);
         pods = latestSnapshot.items.filter((pod) => {
           const owner = controllerReference(pod);
-          return owner?.kind === "Job" && owner.name === context.name && owner.uid === context.uid;
+          return isOwnerKind(owner, "batch", "Job") && owner.name === context.name && owner.uid === context.uid;
         });
         evaluation = evaluateJob(context, pods);
       }
@@ -986,71 +1029,112 @@ export class JobController {
       return;
     }
 
+    if (context.suspend) {
+      for (const pod of evaluation.activePods) await this.deleteActivePod(pod, podResource);
+      await this.updateStatus(context, pods, evaluation, undefined, "Suspended", jobsResource);
+      return;
+    }
+    if (deadline !== undefined) this.objects.queue?.requestAfter(context.namespace, deadline - now);
+
     const activeNonTerminating = evaluation.activePods.filter((pod) => pod.metadata.deletionTimestamp === undefined);
+    const excess = activePodsForRemoval(context, evaluation, activeNonTerminating);
+    if (excess.length > 0) {
+      // Deletions take precedence over creations within one sync, as in upstream manageJob.
+      for (const pod of excess) await this.deleteActivePod(pod, podResource);
+      const latestSnapshot = await this.store.list(podResource, context.namespace);
+      pods = latestSnapshot.items.filter((pod) => {
+        const owner = controllerReference(pod);
+        return isOwnerKind(owner, "batch", "Job") && owner.name === context.name && owner.uid === context.uid;
+      });
+      await this.updateStatus(context, pods, evaluateJob(context, pods), undefined, undefined, jobsResource);
+      return;
+    }
     const terminating = evaluation.activePods.filter((pod) => pod.metadata.deletionTimestamp !== undefined);
     const canRetryAt = backoffUntil(this.nextBackoff(context, pods), now);
-    const createdPods: KubernetesObject[] = [];
-    if (context.completionMode === "Indexed") {
-      if (context.backoffLimitPerIndex !== undefined || now >= canRetryAt) {
-        const result = await this.createIndexedPods(context, evaluation, activeNonTerminating, podResource);
-        if (!result.proceed) return;
-        createdPods.push(...result.created);
-      }
-    } else if (now >= canRetryAt) {
+    let missing: PodCreation[] = [];
+    if (context.completionMode === "Indexed" && context.backoffLimitPerIndex !== undefined) {
+      missing = this.missingIndexes(context, evaluation, activeNonTerminating);
+    } else if (now < canRetryAt) {
+      this.objects.queue?.requestAfter(context.namespace, canRetryAt - now);
+    } else if (context.completionMode === "Indexed") {
+      missing = this.missingIndexes(context, evaluation, activeNonTerminating);
+    } else {
       const occupying = activeNonTerminating.length + (context.podReplacementPolicy === "Failed" ? terminating.length : 0);
       const capacity = Math.max(0, context.parallelism - occupying);
       const remaining = context.completions === undefined
         ? evaluation.succeededCount > 0 ? 0 : capacity
         : Math.max(0, desiredCompletions - evaluation.succeededCount - occupying);
-      const createCount = Math.min(capacity, remaining, maxPodCreationsPerSync);
-      for (let index = 0; index < createCount; index += 1) {
-        const created = await this.createPod(context, undefined, 0, podResource);
-        if (created === undefined) break;
-        createdPods.push(created);
-        if ((index + 1) % podCreationBatchSize === 0 && index + 1 < createCount &&
-          !(await this.continuePodCreation(context))) return;
-      }
+      missing = Array.from({ length: Math.min(capacity, remaining, maxPodCreationsPerSync) }, () => ({ failedAttempts: 0, ignoredAttempts: 0 }));
     }
+    const { proceed, created: createdPods, failure } = await this.createPods(context, missing, podResource);
+    if (!proceed) return;
 
     // Claimed and created Pods contain the controller's changes from this pass.
     if (createdPods.length > 0) {
       const names = new Set(createdPods.map(objectName));
       const owned = createdPods.filter((pod) => {
         const owner = controllerReference(pod);
-        return owner?.kind === "Job" && owner.name === context.name && owner.uid === context.uid;
+        return isOwnerKind(owner, "batch", "Job") && owner.name === context.name && owner.uid === context.uid;
       });
       pods = [...pods.filter((pod) => !names.has(objectName(pod))), ...owned].sort(compareListObjects);
       evaluation = evaluateJob(context, pods);
     }
     await this.updateStatus(context, pods, evaluation, undefined, undefined, jobsResource);
+    if (failure !== undefined) throw failure.error;
   }
 
-  private async createIndexedPods(
-    context: JobContext,
-    evaluation: JobEvaluation,
-    activePods: KubernetesObject[],
-    resource: ResourceDefinition,
-  ): Promise<{ proceed: boolean; created: KubernetesObject[] }> {
+  private missingIndexes(context: JobContext, evaluation: JobEvaluation, activePods: KubernetesObject[]): PodCreation[] {
     const completions = context.completions ?? 0;
-    let activeCount = context.podReplacementPolicy === "Failed" ? evaluation.activePods.length : activePods.length;
-    const created: KubernetesObject[] = [];
     const excluded = evaluation.completedIndexes.clone();
     excluded.addAll(evaluation.failedIndexes);
     const occupied = context.podReplacementPolicy === "Failed" ? evaluation.activePods : activePods;
     excluded.addAll(IndexIntervals.fromIndexes(occupied.map(podIndex).filter((index): index is number => index !== undefined)));
+    const limit = Math.min(maxPodCreationsPerSync, context.parallelism - occupied.length);
+    const missing: PodCreation[] = [];
+    const lastFailures = context.backoffLimitPerIndex === undefined ? undefined : lastFailureByIndex(evaluation);
+    const now = Date.now();
     for (let index = excluded.nextMissing(0, completions);
-      index !== undefined && activeCount < context.parallelism && created.length < maxPodCreationsPerSync;
+      index !== undefined && missing.length < limit;
       index = excluded.nextMissing(index + 1, completions)) {
-      const attempts = evaluation.failedByIndex.get(index) ?? 0;
-      const now = Date.now();
-      if (context.backoffLimitPerIndex !== undefined && now < backoffUntilForIndex(evaluation, index, now)) continue;
-      const pod = await this.createPod(context, index, attempts, resource, evaluation.ignoredByIndex.get(index) ?? 0);
-      if (pod === undefined) return { proceed: true, created };
-      activeCount += 1;
-      created.push(pod);
-      if (created.length % podCreationBatchSize === 0 && !(await this.continuePodCreation(context))) return { proceed: false, created };
+      const failedAttempts = evaluation.failedByIndex.get(index) ?? 0;
+      const ignoredAttempts = evaluation.ignoredByIndex.get(index) ?? 0;
+      const lastFailure = lastFailures?.get(index);
+      if (lastFailure !== undefined && failedAttempts + ignoredAttempts > 0) {
+        const wait = lastFailure + retryDelay(failedAttempts + ignoredAttempts) - now;
+        if (wait > 0) {
+          this.objects.queue?.requestAfter(context.namespace, wait);
+          continue;
+        }
+      }
+      missing.push({ index, failedAttempts, ignoredAttempts });
     }
-    return { proceed: true, created };
+    return missing;
+  }
+
+  // A failure is returned with the Pods created before it, so that status can count them.
+  private async createPods(
+    context: JobContext,
+    missing: PodCreation[],
+    resource: ResourceDefinition,
+  ): Promise<{ proceed: boolean; created: KubernetesObject[]; failure?: { error: unknown } }> {
+    const created: KubernetesObject[] = [];
+    let namespaceTerminating = false, checked = 0;
+    try {
+      const completed = await slowStartBatch(missing.length, async (position) => {
+        const { index, failedAttempts, ignoredAttempts } = missing[position]!;
+        const pod = await this.createPod(context, index, failedAttempts, resource, ignoredAttempts);
+        if (pod === undefined) namespaceTerminating = true;
+        else created.push(pod);
+      }, async () => {
+        if (namespaceTerminating) return false;
+        if (created.length - checked < podCreationBatchSize) return true;
+        checked = created.length;
+        return this.continuePodCreation(context);
+      });
+      return { proceed: completed || namespaceTerminating, created };
+    } catch (error) {
+      return { proceed: true, created, failure: { error } };
+    }
   }
 
   private async continuePodCreation(context: JobContext): Promise<boolean> {
@@ -1224,7 +1308,7 @@ export class JobController {
     }
     const updated = await this.writeStatus({ ...context, object: saved }, folded, jobResource);
     if (terminal !== undefined && updated !== undefined && terminalCondition(updated) !== undefined) {
-      await this.expireIfNeeded({ ...context, object: updated }, jobResource, Date.now());
+      await this.expireIfNeeded(updated, jobResource, Date.now());
     }
   }
 
@@ -1240,17 +1324,29 @@ export class JobController {
     return this.store.update(resource, updated, current.metadata.resourceVersion);
   }
 
-  private async expireIfNeeded(context: JobContext, resource: ResourceDefinition, now: number): Promise<void> {
-    const seconds = context.ttlSecondsAfterFinished;
+  private async expireIfNeeded(job: KubernetesObject, resource: ResourceDefinition, now: number): Promise<void> {
+    const seconds = numberValue(record(job.spec)?.ttlSecondsAfterFinished);
     if (seconds === undefined) return;
-    const status = record(context.object.status) ?? {};
-    const finished = stringValue(status.completionTime) ?? stringValue(
-      Array.isArray(status.conditions)
-        ? status.conditions.map(record).find((condition) => condition?.type === "Complete" || condition?.type === "Failed")?.lastTransitionTime
-        : undefined,
-    );
-    if (finished === undefined || !Number.isFinite(Date.parse(finished)) || Date.parse(finished) + seconds * 1000 > now) return;
-    await this.deleteObject(context.object, resource);
+    const terminal = terminalCondition(job);
+    if (terminal === undefined || job.metadata.deletionTimestamp !== undefined) return;
+    const finished = stringValue(trueCondition(job, terminal)?.lastTransitionTime);
+    const expiresAt = finished === undefined ? Number.NaN : Date.parse(finished) + seconds * 1000;
+    if (!Number.isFinite(expiresAt)) return;
+    if (expiresAt > now) {
+      this.objects.queue?.requestAfter(objectNamespace(job) ?? "", expiresAt - now);
+      return;
+    }
+    // Foreground deletion keeps the Job until the garbage collector has removed its Pods.
+    const deleting = structuredClone(job);
+    deleting.metadata.deletionTimestamp = new Date(now).toISOString();
+    deleting.metadata.deletionGracePeriodSeconds = 0;
+    deleting.metadata.finalizers = [
+      ...(deleting.metadata.finalizers ?? []).filter((finalizer) =>
+        finalizer !== orphanDependentsFinalizer && finalizer !== foregroundDeletionFinalizer),
+      foregroundDeletionFinalizer,
+    ];
+    updateResourceGeneration(resource, deleting, job);
+    await this.store.update(resource, deleting, job.metadata.resourceVersion);
   }
 
   private async setPodTrackingFinalizer(
@@ -1262,6 +1358,7 @@ export class JobController {
     const name = objectName(pod);
     const namespace = objectNamespace(pod);
     if (name === undefined || namespace === undefined) return pod;
+    if (enabled && (trackingFinalizer(pod) || pod.metadata.deletionTimestamp !== undefined)) return pod;
     const current = await this.store.get(resource, namespace, name);
     if (current === undefined || current.metadata.uid !== pod.metadata.uid) return pod;
     if (expectedVersion !== undefined && current.metadata.resourceVersion !== expectedVersion) return current;

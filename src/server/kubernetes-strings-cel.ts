@@ -1,11 +1,30 @@
 import type { ASTNode, Environment } from "@marcbachmann/cel-js";
 import { Duration, UnsignedInt } from "@marcbachmann/cel-js/evaluator";
 import { goQuote } from "../util/go-string.js";
+import { countCelVisits } from "./kubernetes-cel-cost.js";
+import { celEquals, type Evaluator } from "./kubernetes-values-cel.js";
 
 const methods = new Set(["charAt", "indexOf", "lastIndexOf", "lowerAscii", "upperAscii", "replace", "split", "substring", "trim", "format"]);
 const maxOutput = 4 * 1024 * 1024;
 // eslint-disable-next-line no-control-regex
-const spaces = /^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+const space = /[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+const surrogate = /[\ud800-\udbff]/;
+
+/** The characters of a text. Most texts can be used as they are, because each of their characters takes a single unit. */
+function characters(value: string): string | string[] {
+  return surrogate.test(value) ? [...value] : value;
+}
+
+function text(value: string | string[]): string {
+  return typeof value === "string" ? value : value.join("");
+}
+
+function trim(value: string): string {
+  let start = 0, end = value.length;
+  while (start < end && space.test(value[start]!)) start++;
+  while (end > start && space.test(value[end - 1]!)) end--;
+  return value.slice(start, end);
+}
 
 function checked(value: string): string {
   if (value.length > maxOutput) throw new Error("string result exceeds the size limit");
@@ -18,14 +37,15 @@ function offset(value: bigint, length: number): number {
 }
 
 function search(input: string, needle: string, start: bigint | undefined, last: boolean): bigint {
-  const chars = [...input], target = [...needle];
+  const chars = characters(input), target = characters(needle);
   if (start !== undefined && start < 0n) throw new Error("index out of range");
   const pos = start === undefined ? (last && target.length !== 0 ? chars.length - 1 : last ? chars.length : 0) : Number(start > BigInt(chars.length) ? BigInt(chars.length) + 1n : start);
   if (target.length === 0) return BigInt(Math.min(pos < 0 ? chars.length : pos, chars.length));
   if (last && pos >= chars.length) return -1n;
+  if (typeof chars === "string" && typeof target === "string") return BigInt(last ? chars.lastIndexOf(target, pos) : chars.indexOf(target, pos));
   const from = last ? Math.min(pos, chars.length - target.length) : pos;
   for (let i = from; last ? i >= 0 : i <= chars.length - target.length; i += last ? -1 : 1) {
-    if (target.every((c, j) => chars[i + j] === c)) return BigInt(i);
+    if ([...target].every((c, j) => chars[i + j] === c)) return BigInt(i);
   }
   return -1n;
 }
@@ -107,6 +127,7 @@ function doubleText(value: number): string {
 }
 
 function stringValue(value: unknown, nested = false): string {
+  countCelVisits(3);
   if (value === null) return "null";
   if (typeof value === "string") return nested ? goQuote(value) : value;
   if (typeof value === "boolean" || typeof value === "bigint") return String(value);
@@ -176,30 +197,29 @@ function format(pattern: string, args: unknown[]): string {
 
 export function registerKubernetesStringsCel(environment: Environment): void {
   environment.registerFunction("string.kubernetesCharAt(int): string", (s: string, i: bigint) => {
-    const chars = [...s]; return chars[offset(i, chars.length)] ?? "";
+    const chars = characters(s); return chars[offset(i, chars.length)] ?? "";
   });
   for (const [name, last] of [["IndexOf", false], ["LastIndexOf", true]] as const) {
     environment.registerFunction(`string.kubernetes${name}(string): int`, (s: string, sub: string) => search(s, sub, undefined, last))
       .registerFunction(`string.kubernetes${name}(string, int): int`, (s: string, sub: string, i: bigint) => search(s, sub, i, last));
-    const equal = environment.parse("left == right");
-    environment.registerFunction(`list<T>.kubernetes${name}(T): int`, (values: unknown[], item: unknown) => {
-      const matches = (v: unknown): boolean => { try { return equal({ left: v, right: item }) === true; } catch { return false; } };
+    environment.registerFunction(`list<T>.kubernetes${name}(T): int`, function (this: Evaluator, values: unknown[], item: unknown) {
+      const matches = (value: unknown): boolean => celEquals(value, item, this);
       return BigInt(last ? values.findLastIndex(matches) : values.findIndex(matches));
     });
   }
   environment.registerFunction("string.kubernetesLowerAscii(): string", (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase()))
     .registerFunction("string.kubernetesUpperAscii(): string", (s: string) => s.replace(/[a-z]/g, (c) => c.toUpperCase()))
-    .registerFunction("string.kubernetesTrim(): string", (s: string) => s.replace(spaces, ""))
+    .registerFunction("string.kubernetesTrim(): string", trim)
     .registerFunction("string.kubernetesReplace(string, string): string", (s: string, a: string, b: string) => replace(s, a, b))
     .registerFunction("string.kubernetesReplace(string, string, int): string", replace)
     .registerFunction("string.kubernetesSplit(string): list<string>", (s: string, sep: string) => split(s, sep))
     .registerFunction("string.kubernetesSplit(string, int): list<string>", split)
     .registerFunction("string.kubernetesSubstring(int): string", (s: string, start: bigint) => {
-      const chars = [...s]; return chars.slice(offset(start, chars.length)).join("");
+      const chars = characters(s); return text(chars.slice(offset(start, chars.length)));
     })
     .registerFunction("string.kubernetesSubstring(int, int): string", (s: string, start: bigint, end: bigint) => {
-      const chars = [...s]; if (start > end) throw new Error("invalid substring range");
-      return chars.slice(offset(start, chars.length), offset(end, chars.length)).join("");
+      const chars = characters(s); if (start > end) throw new Error("invalid substring range");
+      return text(chars.slice(offset(start, chars.length), offset(end, chars.length)));
     })
     .registerFunction("string.kubernetesFormat(list<dyn>): string", format);
   class StringsNamespace {}
@@ -208,7 +228,25 @@ export function registerKubernetesStringsCel(environment: Environment): void {
     .registerFunction("KubernetesStringsNamespace.quote(string): string", (_ns: unknown, s: string) => quote(s));
 }
 
+interface SizeNode {
+  handle: (values: unknown[], ...rest: unknown[]) => unknown;
+  meta: { check(checker: unknown, node: SizeNode, context: unknown): unknown };
+}
+
+/** Counts the characters of a long text far faster than the library does. */
+function adaptSize(node: ASTNode): void {
+  if ((node.op !== "call" && node.op !== "rcall") || node.args[0] !== "size") return;
+  const { meta } = node as unknown as SizeNode, check = meta.check;
+  meta.check = (checker, target, context) => {
+    const type = check(checker, target, context), handle = target.handle;
+    target.handle = (values, ...rest) => Array.isArray(values) && typeof values[0] === "string" && !surrogate.test(values[0])
+      ? BigInt(values[0].length) : handle(values, ...rest);
+    return type;
+  };
+}
+
 export function useKubernetesStrings(node: ASTNode): void {
+  adaptSize(node);
   if (node.op === "rcall" && typeof node.args[0] === "string" && methods.has(node.args[0])) {
     const name = node.args[0];
     node.args[0] = "kubernetes" + name[0]?.toUpperCase() + name.slice(1);

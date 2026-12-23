@@ -42,6 +42,10 @@ test("preemption ranks nodes by budget violations, priority, victim count and st
       { name: "newer", node: "b", cpu: "4", priority: 10, start: "2025-02-01T00:00:00Z" },
     ], selected: "b" },
     { victims: [
+      { name: "invalid-start", node: "a", cpu: "4", priority: 10, start: "not-a-timestamp" },
+      { name: "past-start", node: "b", cpu: "4", priority: 10, start: "1970-01-02T00:00:00Z" },
+    ], selected: "a" },
+    { victims: [
       { name: "protected", node: "a", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
       { name: "already-disrupted", node: "b", cpu: "4", priority: 10, start: "2025-01-01T00:00:00Z" },
     ], selector: { matchExpressions: [{ key: "app", operator: "In", values: ["protected", "already-disrupted"] }] },

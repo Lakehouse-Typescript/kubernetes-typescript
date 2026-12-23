@@ -263,6 +263,7 @@ export class DRANodePluginManager {
   private readonly preparedClaims = new Map<string, PreparedClaim>();
   private readonly claimsByPod = new Map<string, Set<string>>();
   private readonly health?: DRAHealthMonitor;
+  private readonly preparingPods = new Set<string>();
   private operationTail: Promise<void> = Promise.resolve();
 
   constructor(
@@ -317,15 +318,22 @@ export class DRANodePluginManager {
     this.ignoredSockets.clear();
   }
 
+  // Pods without claims skip the queue, or one driver that hangs would hold up every Pod of the node.
   async preparePod(pod: KubernetesObject, signal?: AbortSignal): Promise<void> {
-    await this.serialized(() => this.preparePodSerially(pod, signal));
+    if (resolvePodClaims(pod).length === 0) return;
+    const podUid = stringValue(pod.metadata.uid) ?? "";
+    this.preparingPods.add(podUid);
+    try { await this.serialized(() => this.preparePodSerially(pod, signal)); }
+    finally { this.preparingPods.delete(podUid); }
   }
 
   async unpreparePod(podUid: string, signal?: AbortSignal): Promise<void> {
+    if (!this.claimsByPod.has(podUid) && !this.preparingPods.has(podUid)) return;
     await this.serialized(() => this.unpreparePodSerially(podUid, signal));
   }
 
   async reconcileActivePods(activePodUids: Set<string>, signal?: AbortSignal): Promise<void> {
+    if ([...this.claimsByPod.keys()].every((podUid) => activePodUids.has(podUid))) return;
     await this.serialized(async () => {
       const inactive = [...this.claimsByPod.keys()].filter((podUid) => !activePodUids.has(podUid));
       for (const podUid of inactive) {

@@ -4,6 +4,7 @@ import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { hasStreams } from "./child-streams.js";
 
 const execFileAsync = promisify(execFile);
 const loginService = "org.freedesktop.login1";
@@ -194,14 +195,15 @@ async function acquireInhibitor(
   ], { stdio: ["pipe", "pipe", "pipe"] });
   let diagnostic = "";
   const ready = new Promise<void>((resolve, reject) => {
+    child.on("error", reject);
+    if (!hasStreams(child)) return;
     child.stdout.on("data", (chunk: Buffer) => {
       if (chunk.toString().includes("ready")) resolve();
     });
     child.stderr.on("data", (chunk: Buffer) => { diagnostic = (diagnostic + chunk.toString()).slice(-4096); });
-    child.on("error", reject);
     child.once("close", () => reject(new Error(diagnostic.trim() || "systemd-inhibit exited before acquiring the lock")));
   });
-  child.stdin.on("error", () => {});
+  if (hasStreams(child)) child.stdin.on("error", () => {});
   child.once("close", () => { if (!releasedInhibitors.has(child) && !signal.aborted) onUnexpectedExit(); });
   try {
     await waitForReady(ready, signal, "systemd-inhibit");
@@ -260,6 +262,8 @@ export class GracefulNodeShutdown {
     let inhibitor: ChildProcessWithoutNullStreams | undefined;
     let diagnostic = "";
     let failure: unknown;
+    monitor.on("error", (error) => { failure = error; });
+    if (!hasStreams(monitor)) throw new Error("busctl could not be started");
     let initialized = false;
     const events: boolean[] = [];
     let queue = Promise.resolve();
@@ -272,11 +276,11 @@ export class GracefulNodeShutdown {
     signal.addEventListener("abort", stop, { once: true });
     if (signal.aborted) stop();
     const ready = new Promise<void>((resolve, reject) => {
+      monitor.on("error", reject);
       monitor.stderr.on("data", (chunk: Buffer) => {
         diagnostic = (diagnostic + chunk.toString()).slice(-4096);
         if (diagnostic.includes("Monitoring bus message stream.")) resolve();
       });
-      monitor.on("error", (error) => { failure = error; reject(error); });
       monitor.once("close", () => reject(new Error(diagnostic.trim() || "busctl exited before monitoring logind")));
     });
     const ended = new Promise<void>((resolve) => monitor.once("close", () => resolve()));

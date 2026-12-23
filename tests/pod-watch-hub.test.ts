@@ -74,18 +74,25 @@ test("shared Pod watches route moves, project metadata and isolate returned obje
   assert.equal(hub.signal.aborted, true);
 });
 
-test("shared Pod watches reject older snapshots and skip already observed revisions", async () => {
+test("shared Pod watches replay recent events and reject snapshots older than their history", async () => {
   const hub = new PodWatchHub(10n, () => {});
   const first = hub.subscribe(options("a"), 10n)!;
   hub.push({ type: "ADDED", revision: "12", object: pod("a") });
-  assert.equal(hub.subscribe(options("b"), 11n), undefined);
+  assert.equal(hub.subscribe(options("a"), 9n), undefined);
+  const recent = hub.subscribe(options("a"), 11n)!;
+  const otherNode = hub.subscribe(options("b", { allowBookmarks: true }), 11n)!;
   const same = hub.subscribe(options("a"), 12n)!;
   const future = hub.subscribe(options("a"), 14n)!;
   try {
     for (const revision of ["12", "13", "14", "15"]) hub.push({ type: "ADDED", revision, object: pod("a") });
+    const replayed = recent.events[Symbol.asyncIterator]();
+    assert.equal((await change(replayed)).revision, "12");
+    assert.equal((await change(replayed)).revision, "12");
+    hub.push({ type: "BOOKMARK", revision: "15" });
+    assert.deepEqual((await otherNode.events[Symbol.asyncIterator]().next()).value, { type: "BOOKMARK", revision: "15" });
     assert.equal((await change(same.events[Symbol.asyncIterator]())).revision, "13");
     assert.equal((await change(future.events[Symbol.asyncIterator]())).revision, "15");
-  } finally { first.close(); same.close(); future.close(); }
+  } finally { first.close(); same.close(); future.close(); recent.close(); otherNode.close(); }
 });
 
 test("Pod watch hubs skip older bookmarks and ignore pushes after closing", async () => {
@@ -145,7 +152,7 @@ test("a slow shared Pod subscriber fails independently", { timeout: 20_000 }, as
   } finally { slow.close(); fast.close(); hub.close(); }
 });
 
-test("etcd shares node watches, reconnects them and falls back for older revisions", { timeout: 30_000 }, async () => {
+test("etcd shares node watches, reconnects them and replays recent revisions", { timeout: 30_000 }, async () => {
   const gateway = new FakeEtcdGateway();
   const store = new EtcdV3ObjectStore({ endpoints: [await gateway.listen()], compactionIntervalMs: 0 });
   const watches: Array<Awaited<ReturnType<typeof store.watch>>> = [];
@@ -159,16 +166,16 @@ test("etcd shares node watches, reconnects them and falls back for older revisio
     assert.equal(first.object.metadata.resourceVersion, created.metadata.resourceVersion);
     assert.equal(gateway.watchCount, 1);
 
-    const old = await store.watch(options("b", { namespace: "default", resourceVersion: a.resourceVersion }));
+    const old = await store.watch(options("a", { namespace: "default", resourceVersion: a.resourceVersion }));
     watches.push(old);
-    await gateway.waitForWatchCount(2);
+    assert.equal((await change(old.events[Symbol.asyncIterator]())).revision, created.metadata.resourceVersion);
     old.close();
     gateway.closeWatches();
-    await gateway.waitForWatchCount(3);
+    await gateway.waitForWatchCount(2);
     const moved = await store.update(pods, { ...created, spec: { nodeName: "b" } }, created.metadata.resourceVersion);
     assert.equal((await change(a.events[Symbol.asyncIterator]())).revision, moved.metadata.resourceVersion);
     assert.equal((await change(b.events[Symbol.asyncIterator]())).revision, moved.metadata.resourceVersion);
-    assert.equal(gateway.watchCount, 3);
+    assert.equal(gateway.watchCount, 2);
     gateway.sendWatchMessage({ result: { header: { revision: moved.metadata.resourceVersion }, events: [] } });
     assert.equal((await b.events[Symbol.asyncIterator]().next()).value?.type, "BOOKMARK");
 

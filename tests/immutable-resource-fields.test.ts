@@ -26,7 +26,7 @@ test("network and quota updates preserve allocated fields", () => {
   check("networking.k8s.io", "ServiceCIDR", { spec: { cidrs: ["10.96.0.0/16"] } },
     { spec: { cidrs: ["10.96.0.0/16", "fd00::/112"] } });
   check("networking.k8s.io", "ServiceCIDR", { spec: { cidrs: ["10.96.0.0/16"] } },
-    { spec: { cidrs: ["10.97.0.0/16"] } }, "spec.cidrs");
+    { spec: { cidrs: ["10.97.0.0/16"] } }, "spec.cidrs[0]");
   check("", "ResourceQuota", { spec: { scopes: ["BestEffort", "NotTerminating"] } },
     { spec: { scopes: ["NotTerminating", "BestEffort"] } });
   check("", "ResourceQuota", { spec: { scopes: ["BestEffort"] } }, { spec: { scopes: [] } }, "spec.scopes");

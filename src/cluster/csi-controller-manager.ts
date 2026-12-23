@@ -1,6 +1,6 @@
 import { record, records } from "../api/json.js";
 import { persistentVolumeProtectionFinalizer, volumeGroupSnapshotContentFinalizer as groupSnapshotContentFinalizer } from "../api/finalizers.js";
-import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import { runWatchLoop } from "../storage/watch-loop.js";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { isDeepStrictEqual } from "node:util";
@@ -13,14 +13,19 @@ import {
   persistentVolumeClaimVolumeName,
   persistentVolumeMatchesClaim,
   persistentVolumeNodeAffinityMatches,
+  persistentVolumeSupportsAccessModes,
 } from "../storage/persistent-volume-matching.js";
-import type { ObjectStore } from "../storage/object-store.js";
+import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { allowsClaimReference } from "../storage/reference-grant.js";
 import { ephemeralClaimIsForPod, podVolumeClaimName } from "../storage/ephemeral-volume.js";
 import { csiAttachmentName } from "../storage/csi-identifiers.js";
 import {
   csiDriverForProvisioner, inlineMigrationVolume, translatedPersistentVolume, translatedStorageClass,
 } from "../storage/csi-migration.js";
+import { ApiError } from "../api/errors.js";
+import { ControllerEventRecorder } from "./controller-event-recorder.js";
+import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { forEachConcurrently } from "./slow-start-batch.js";
 
 type RecordValue = Record<string, unknown>;
 type CsiClient = grpc.Client & Record<string, unknown>;
@@ -58,6 +63,8 @@ interface DesiredAttachment {
   inlineVolumeSpec?: RecordValue;
   volumeHandle: string;
   readOnly: boolean;
+  exclusive: boolean;
+  pod: KubernetesObject;
 }
 
 interface SnapshotVolumeSource {
@@ -129,6 +136,11 @@ const groupSnapshotSecretParameters = new Set([
 const controllerModifySecretNameAnnotation = "volume.kubernetes.io/controller-modify-secret-name";
 const controllerModifySecretNamespaceAnnotation = "volume.kubernetes.io/controller-modify-secret-namespace";
 const snapshotApiGroup = "snapshot.storage.k8s.io";
+const outOfServiceTaint = "node.kubernetes.io/out-of-service";
+const maximumUnmountWaitMs = 6 * 60_000;
+const concurrentVolumes = 32;
+// A pass goes on without the driver calls that take longer than this.
+const slowOperationMs = 1_000;
 const referenceGrantApiGroup = "gateway.networking.k8s.io";
 const protoOptions: protoLoader.Options = {
   keepCase: true,
@@ -179,6 +191,16 @@ function objectName(object: KubernetesObject): string {
 
 function namespacedName(namespace: string, name: string): string {
   return namespace + "/" + name;
+}
+
+function multiAttachAllowed(volume: KubernetesObject): boolean {
+  const modes = strings(record(volume.spec)?.accessModes);
+  return modes.length === 0 || modes.includes("ReadWriteMany") || modes.includes("ReadOnlyMany");
+}
+
+function podChangeMatters({ type, object, previous }: StoreChange): boolean {
+  return type !== "MODIFIED" || previous === undefined || record(object.status)?.phase !== record(previous.status)?.phase ||
+    record(object.spec)?.nodeName !== record(previous.spec)?.nodeName;
 }
 
 function finalizerName(driver: string): string {
@@ -365,8 +387,12 @@ export class CsiControllerManager {
   private readonly pluginCapabilities = new Map<CsiClient, Set<string>>();
   private readonly volumeExpansionTypes = new Map<CsiClient, string>();
   private readonly retryAfter = new Map<string, number>();
-  private reconcilePromise?: Promise<void>;
-  private dirty = false;
+  private readonly operations = new Map<string, Promise<void>>();
+  private readonly detachRequested = new Map<string, number>();
+  private readonly multiAttachReported = new Set<string>();
+  private readonly events: ControllerEventRecorder;
+  private queue: NamespacedReconcileQueue | undefined;
+  private conflict: ApiError | undefined;
   private retryTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
@@ -378,6 +404,7 @@ export class CsiControllerManager {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
     this.retryIntervalMs = options.retryIntervalMs ?? 5_000;
     this.volumeGroupSnapshots = options.volumeGroupSnapshots === true;
+    this.events = new ControllerEventRecorder(store, registry.getByPlural("events", "", "v1"), "attachdetach-controller");
     const configured = options.endpoints ?? new Map<string, string>();
     this.endpoints = configured instanceof Map ? new Map(configured) : new Map(Object.entries(configured));
     if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs <= 0) {
@@ -426,8 +453,10 @@ export class CsiControllerManager {
       this.registry.getByPlural("referencegrants", referenceGrantApiGroup, "v1");
     if (referenceGrantResource !== undefined) resources.push(referenceGrantResource);
 
+    const queue = new NamespacedReconcileQueue(signal, () => this.reconcile(signal), this.onError);
+    this.queue = queue;
     this.retryTimer = setInterval(() => {
-      void this.requestReconcile(signal);
+      void queue.request();
     }, this.retryIntervalMs);
     this.retryTimer.unref();
     const stopRetryTimer = (): void => {
@@ -447,42 +476,64 @@ export class CsiControllerManager {
     } finally {
       signal.removeEventListener("abort", stopRetryTimer);
       stopRetryTimer();
+      await queue.settled();
+      await Promise.all(this.operations.values());
     }
   }
 
   private async watchResource(resource: ResourceDefinition, signal: AbortSignal): Promise<void> {
     await runWatchLoop(this.store, { resource, includeInitialState: true }, signal, {
-      onInitial: (changes) => changes.length > 0 ? this.requestReconcile(signal) : undefined,
-      onChange: () => this.requestReconcile(signal),
-      onReconnect: () => this.requestReconcile(signal),
+      // The watch does not wait for the pass, so a burst of changes needs one pass instead of one for each change.
+      onInitial: (changes) => { if (changes.length > 0) void this.requestReconcile(signal); },
+      onChange: (change) => {
+        if (resource.kind !== "Pod" || podChangeMatters(change)) void this.requestReconcile(signal);
+      },
+      onReconnect: () => { void this.requestReconcile(signal); },
       onError: this.onError,
     });
   }
 
   private requestReconcile(signal: AbortSignal): Promise<void> {
-    this.dirty = true;
-    if (this.reconcilePromise !== undefined) return this.reconcilePromise;
-    this.reconcilePromise = (async () => {
-      let retryDelayMs = 250;
-      while (this.dirty && !signal.aborted) {
-        this.dirty = false;
-        try {
-          await this.reconcile(signal);
-          retryDelayMs = 250;
-        } catch (error) {
-          this.dirty = true;
-          this.onError(error);
-          await waitForAbort(signal, retryDelayMs);
-          retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
-        }
-      }
-    })().finally(() => {
-      this.reconcilePromise = undefined;
+    this.queue ??= new NamespacedReconcileQueue(signal, () => this.reconcile(signal), this.onError);
+    return this.queue.request();
+  }
+
+  // Handles volumes in parallel. A driver call that takes long goes on after the pass, so it holds up only
+  // its own volume, and a failure of one volume does not end the pass for the others.
+  private async forEachVolume<T>(
+    phase: string, items: Iterable<T>, keyOf: (item: T) => string, signal: AbortSignal, run: (item: T) => Promise<void>,
+  ): Promise<void> {
+    let passed = false;
+    const pass = forEachConcurrently(items, concurrentVolumes, async (item) => {
+      if (passed || signal.aborted) return;
+      const key = phase + ":" + keyOf(item);
+      if (this.operations.has(key)) return;
+      const operation = run(item).catch((error: unknown) => {
+        if (signal.aborted) return;
+        if (error instanceof ApiError && error.reason === "Conflict") this.conflict ??= error;
+        else this.onError(error);
+      }).finally(() => {
+        this.operations.delete(key);
+        if (passed) void this.queue?.request();
+      });
+      this.operations.set(key, operation);
+      await operation;
     });
-    return this.reconcilePromise;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([pass, new Promise<void>((resolve) => { timer = setTimeout(resolve, slowOperationMs); })]);
+    clearTimeout(timer);
+    passed = true;
   }
 
   private async reconcile(signal: AbortSignal): Promise<void> {
+    this.conflict = undefined;
+    await this.reconcileVolumes(signal);
+    // Another writer changed an object of this pass, so its new version is read right away.
+    const conflict = this.conflict as ApiError | undefined;
+    if (conflict !== undefined) throw conflict;
+  }
+
+  private async reconcileVolumes(signal: AbortSignal): Promise<void> {
     const podResource = this.requireResource("pods", "", "v1");
     const claimResource = this.requireResource("persistentvolumeclaims", "", "v1");
     const volumeResource = this.requireResource("persistentvolumes", "", "v1");
@@ -589,6 +640,8 @@ export class CsiControllerManager {
               ? { inlineVolumeSpec: record(volume.spec) ?? {} } : { persistentVolumeName }),
             volumeHandle,
             readOnly,
+            exclusive: persistentVolumeName !== undefined && !multiAttachAllowed(volume),
+            pod,
           });
         } else if (!readOnly) {
           existing.readOnly = false;
@@ -597,8 +650,8 @@ export class CsiControllerManager {
     }
 
     const existingByName = new Map(attachmentSnapshot.items.map((attachment) => [objectName(attachment), attachment]));
-    for (const attachment of desired.values()) {
-      if (signal.aborted) return;
+    const attachable = await this.attachableVolumes(desired, attachmentSnapshot.items);
+    await this.forEachVolume("attachment", attachable, (attachment) => attachment.name, signal, async (attachment) => {
       let current = existingByName.get(attachment.name);
       if (current === undefined) {
         const object: KubernetesObject = {
@@ -620,20 +673,25 @@ export class CsiControllerManager {
           current = await this.store.get(attachmentResource, undefined, attachment.name);
         }
       }
-      if (current === undefined || current.metadata.deletionTimestamp !== undefined) continue;
+      if (current === undefined || current.metadata.deletionTimestamp !== undefined) return;
       const client = this.clients.get(attachment.driver);
       if (client !== undefined) await this.attach(attachmentResource, volumeResource, csiNodeResource, current, attachment, client, signal);
-    }
+    });
 
-    for (const attachment of attachmentSnapshot.items) {
-      if (signal.aborted) return;
+    const attachments = attachmentSnapshot.items;
+    const nodes = new Map(nodeSnapshot.items.map((node) => [objectName(node), node]));
+    const attachmentNames = new Set(attachments.map(objectName));
+    for (const name of this.detachRequested.keys()) {
+      if (desired.has(name) || !attachmentNames.has(name)) this.detachRequested.delete(name);
+    }
+    await this.forEachVolume("attachment", attachments, (attachment) => objectName(attachment), signal, async (attachment) => {
       const name = objectName(attachment);
-      if (name === "") continue;
+      if (name === "") return;
       const current = await this.store.get(attachmentResource, undefined, name);
-      if (current === undefined || (desired.has(name) && current.metadata.deletionTimestamp === undefined)) continue;
+      if (current === undefined || (desired.has(name) && current.metadata.deletionTimestamp === undefined)) return;
       const spec = record(current.spec) ?? {};
       const driver = stringValue(spec.attacher);
-      if (driver === undefined || driver === "") continue;
+      if (driver === undefined || driver === "") return;
       const client = this.clients.get(driver);
       const resolved = await this.resolveAttachmentVolume(volumeResource, current);
       const handle = stringValue(record(resolved?.volume.spec?.csi)?.volumeHandle);
@@ -641,34 +699,35 @@ export class CsiControllerManager {
       const controllerAttachment = handle !== undefined && nodeName !== undefined &&
         name === csiAttachmentName(handle, driver, nodeName);
       if (current.metadata.deletionTimestamp === undefined && controllerAttachment) {
+        if (!this.safeToDetach(name, driver, handle, nodes.get(nodeName))) return;
         if (record(current.status)?.attached === true && !strings(current.metadata.finalizers).includes(finalizerName(driver))) {
           const protectedAttachment = await this.ensureAttachmentFinalizer(attachmentResource, current, driver);
           await this.requestAttachmentDeletion(attachmentResource, protectedAttachment);
         } else await this.requestAttachmentDeletion(attachmentResource, current);
-        continue;
+        return;
       }
       // Attachments can also be created by other controllers. Only the configured driver
       // handles them, and their deletion is driven by their own deletion timestamp.
-      if (client === undefined) continue;
+      if (client === undefined) return;
       if (current.metadata.deletionTimestamp === undefined) {
         if (resolved === undefined || handle === undefined || nodeName === undefined) {
           if (record(current.status)?.attached !== true) await this.saveAttachError(attachmentResource, current, "Volume source does not match the attachment");
-          continue;
+          return;
         }
         const csi = record(resolved.volume.spec?.csi);
         await this.attach(attachmentResource, volumeResource, csiNodeResource, current, {
           name, driver, nodeName, volumeHandle: handle, readOnly: csi?.readOnly === true,
         }, client, signal);
-        continue;
+        return;
       }
-      if (!strings(current.metadata.finalizers).includes(finalizerName(driver))) continue;
+      if (!strings(current.metadata.finalizers).includes(finalizerName(driver))) return;
       if (resolved === undefined) {
         await this.saveDetachError(attachmentResource, current, "Volume source is unavailable while the CSI volume remains attached");
-        continue;
+        return;
       }
-      if (!this.retryReady(name)) continue;
+      if (!this.retryReady(name)) return;
       await this.detach(attachmentResource, csiNodeResource, resolved.volume, current, client, signal);
-    }
+    });
     await this.reconcileProvisioning(
       claimResource,
       volumeResource,
@@ -720,6 +779,59 @@ export class CsiControllerManager {
     await this.reconcilePersistentVolumeFinalizers(volumeResource, attachmentResource, signal);
   }
 
+  // A volume for a single node must leave its old node before another node may use it.
+  private async attachableVolumes(
+    desired: ReadonlyMap<string, DesiredAttachment>, attachments: KubernetesObject[],
+  ): Promise<DesiredAttachment[]> {
+    const holders = new Map<string, Set<string>>();
+    const hold = (volume: string, nodeName: string): void => {
+      const nodes = holders.get(volume) ?? new Set();
+      holders.set(volume, nodes.add(nodeName));
+    };
+    for (const attachment of attachments) {
+      const spec = record(attachment.spec) ?? {};
+      const volume = stringValue(record(spec.source)?.persistentVolumeName), nodeName = stringValue(spec.nodeName);
+      // An attachment with the finalizer may have reached the driver even if it is not reported as attached.
+      if (volume !== undefined && nodeName !== undefined && (record(attachment.status)?.attached === true ||
+        strings(attachment.metadata.finalizers).includes(finalizerName(stringValue(spec.attacher) ?? "")))) hold(volume, nodeName);
+    }
+    const attachable: DesiredAttachment[] = [], blocked: DesiredAttachment[] = [];
+    for (const attachment of desired.values()) {
+      const volume = attachment.persistentVolumeName;
+      const nodes = volume === undefined ? undefined : holders.get(volume);
+      if (attachment.exclusive && nodes !== undefined && !nodes.has(attachment.nodeName)) {
+        blocked.push(attachment);
+        continue;
+      }
+      if (volume !== undefined) hold(volume, attachment.nodeName);
+      attachable.push(attachment);
+    }
+    const names = new Set(blocked.map(({ name }) => name));
+    for (const name of this.multiAttachReported) if (!names.has(name)) this.multiAttachReported.delete(name);
+    for (const { name, persistentVolumeName, pod } of blocked) {
+      if (this.multiAttachReported.has(name)) continue;
+      this.multiAttachReported.add(name);
+      try {
+        await this.events.record(pod, "Warning", "FailedAttachVolume", "Multi-Attach error for volume \"" + persistentVolumeName +
+          "\" Volume is already exclusively attached to one node and can't be attached to another");
+      } catch (error) {
+        this.onError(error);
+      }
+    }
+    return attachable;
+  }
+
+  // A volume that the kubelet still reports as mounted stays attached, except on a Node that is out of
+  // service or that has not been ready for the whole wait.
+  private safeToDetach(name: string, driver: string, handle: string, node: KubernetesObject | undefined): boolean {
+    if (!strings(node?.status?.volumesInUse).includes("kubernetes.io/csi/" + driver + "^" + handle)) return true;
+    if (records(node?.spec?.taints).some((taint) => taint.key === outOfServiceTaint)) return true;
+    const now = performance.now(), requested = this.detachRequested.get(name) ?? now;
+    this.detachRequested.set(name, requested);
+    const ready = records(node?.status?.conditions).some((condition) => condition.type === "Ready" && condition.status === "True");
+    return !ready && now - requested > maximumUnmountWaitMs;
+  }
+
   private async reconcileProvisioning(
     claimResource: ResourceDefinition,
     volumeResource: ResourceDefinition,
@@ -749,33 +861,32 @@ export class CsiControllerManager {
       return name === "" ? [] : [[name, node] as const];
     }));
 
-    for (const claim of claims) {
-      if (signal.aborted) return;
-      if (claim.metadata.deletionTimestamp !== undefined) continue;
+    await this.forEachVolume("provision", claims, (claim) => claim.metadata.uid ?? objectName(claim), signal, async (claim) => {
+      if (claim.metadata.deletionTimestamp !== undefined) return;
       const claimSpec = record(claim.spec) ?? {};
-      if (persistentVolumeClaimVolumeName(claim) !== undefined || stringValue(record(claim.status)?.phase) === "Bound") continue;
-      if (claimSpec.selector !== undefined) continue;
+      if (persistentVolumeClaimVolumeName(claim) !== undefined || stringValue(record(claim.status)?.phase) === "Bound") return;
+      if (claimSpec.selector !== undefined) return;
       const claimMetadata = record(claim.metadata) ?? {};
       const claimAnnotations = stringMap(claimMetadata.annotations);
       const storageClassName = stringValue(claimSpec.storageClassName) ??
         claimAnnotations["volume.beta.kubernetes.io/storage-class"] ?? "";
-      if (storageClassName === "") continue;
+      if (storageClassName === "") return;
       const storageClass = classes.get(storageClassName);
-      if (storageClass === undefined || storageClass.metadata.deletionTimestamp !== undefined) continue;
+      if (storageClass === undefined || storageClass.metadata.deletionTimestamp !== undefined) return;
       const storageClassSpec = record(storageClass) ?? {};
       const provisioner = stringValue(storageClassSpec.provisioner);
       const driver = provisioner === undefined ? undefined : csiDriverForProvisioner(provisioner);
       const client = driver === undefined ? undefined : this.clients.get(driver);
-      if (provisioner === undefined || driver === undefined || client === undefined) continue;
+      if (provisioner === undefined || driver === undefined || client === undefined) return;
       const annotatedProvisioner = claimAnnotations[storageProvisionerAnnotation] ?? claimAnnotations[betaStorageProvisionerAnnotation];
-      if (annotatedProvisioner !== undefined && annotatedProvisioner !== provisioner) continue;
+      if (annotatedProvisioner !== undefined && annotatedProvisioner !== provisioner && annotatedProvisioner !== driver) return;
       const uid = stringValue(claim.metadata.uid);
       const claimName = objectName(claim);
       const namespace = stringValue(claim.metadata.namespace);
-      if (uid === undefined || claimName === "" || namespace === undefined) continue;
+      if (uid === undefined || claimName === "" || namespace === undefined) return;
       const pvName = "pvc-" + uid;
       const retryKey = "pvc:" + namespace + "/" + claimName;
-      if (!this.retryReady(retryKey)) continue;
+      if (!this.retryReady(retryKey)) return;
       const volumeAttributesClassName = stringValue(claimSpec.volumeAttributesClassName) || undefined;
       const volumeAttributesClass = volumeAttributesClassName === undefined
         ? undefined
@@ -783,13 +894,13 @@ export class CsiControllerManager {
       if (volumeAttributesClassName !== undefined &&
           (volumeAttributesClass === undefined || volumeAttributesClass.metadata.deletionTimestamp !== undefined)) {
         this.deferRetry(retryKey);
-        continue;
+        return;
       }
       if (volumeAttributesClass !== undefined &&
           stringValue(volumeAttributesClass.driverName) !== driver) {
         this.deferRetry(retryKey);
         this.onError(new Error("VolumeAttributesClass " + volumeAttributesClassName + " uses a different CSI driver than StorageClass " + storageClassName));
-        continue;
+        return;
       }
       const existingVolume = await this.store.get(volumeResource, undefined, pvName);
       if (existingVolume !== undefined) {
@@ -804,28 +915,28 @@ export class CsiControllerManager {
           this.onError(new Error("PersistentVolume " + pvName + " already exists for a different claim or CSI driver"));
         }
         this.retryAfter.delete(retryKey);
-        continue;
+        return;
       }
       const selectedNodeName = stringValue(claimAnnotations["volume.kubernetes.io/selected-node"]);
-      if (stringValue(storageClassSpec.volumeBindingMode) === "WaitForFirstConsumer" && selectedNodeName === undefined) continue;
+      if (stringValue(storageClassSpec.volumeBindingMode) === "WaitForFirstConsumer" && selectedNodeName === undefined) return;
       const selectedNode = selectedNodeName === undefined ? undefined : nodeByName.get(selectedNodeName);
-      if (selectedNodeName !== undefined && selectedNode === undefined) continue;
+      if (selectedNodeName !== undefined && selectedNode === undefined) return;
       const matchingStaticVolume = currentVolumes.some((volume) =>
-        persistentVolumeMatchesClaim(volume, claim) &&
+        persistentVolumeMatchesClaim(volume, claim) && persistentVolumeSupportsAccessModes(volume, claim) &&
         (selectedNode === undefined || persistentVolumeNodeAffinityMatches(volume, selectedNode)));
-      if (matchingStaticVolume) continue;
+      if (matchingStaticVolume) return;
       try {
         const dataSource = this.claimDataSource(claimSpec, namespace);
-        if (dataSource?.kind === "unsupported") continue;
+        if (dataSource?.kind === "unsupported") return;
         const volumeSource = dataSource?.kind === "snapshot"
           ? await this.resolveSnapshotVolumeSource(claim, dataSource, driver)
           : dataSource?.kind === "clone" ? await this.resolveCloneVolumeSource(claim, dataSource, driver) : undefined;
         if (dataSource !== undefined && volumeSource === undefined) {
           this.deferRetry(retryKey);
-          continue;
+          return;
         }
         const currentClaim = await this.ensureStorageProvisionerAnnotation(claimResource, claim, provisioner, driver);
-        if (currentClaim === undefined) continue;
+        if (currentClaim === undefined) return;
         await this.provisionClaim(
           volumeResource,
           currentClaim,
@@ -846,7 +957,7 @@ export class CsiControllerManager {
         this.deferRetry(retryKey);
         this.onError(error);
       }
-    }
+    });
 
     await this.reconcileProvisionedVolumeDeletion(claimResource, volumeResource, attachmentResource, signal);
   }
@@ -870,37 +981,36 @@ export class CsiControllerManager {
       return name === "" ? [] : [[name, storageClass] as const];
     }));
 
-    for (const claim of claims) {
-      if (signal.aborted) return;
-      if (claim.metadata.deletionTimestamp !== undefined || stringValue(record(claim.status)?.phase) !== "Bound") continue;
+    await this.forEachVolume("resize", claims, (claim) => claim.metadata.uid ?? objectName(claim), signal, async (claim) => {
+      if (claim.metadata.deletionTimestamp !== undefined || stringValue(record(claim.status)?.phase) !== "Bound") return;
       const claimSpec = record(claim.spec) ?? {};
       const claimName = objectName(claim);
       const namespace = stringValue(claim.metadata.namespace);
       const volumeName = persistentVolumeClaimVolumeName(claim);
       const claimUID = stringValue(claim.metadata.uid);
-      if (claimName === "" || namespace === undefined || volumeName === undefined || claimUID === undefined) continue;
+      if (claimName === "" || namespace === undefined || volumeName === undefined || claimUID === undefined) return;
       const volume = volumeByName.get(volumeName);
-      if (volume === undefined || volume.metadata.deletionTimestamp !== undefined) continue;
+      if (volume === undefined || volume.metadata.deletionTimestamp !== undefined) return;
       const volumeSpec = record(volume.spec) ?? {};
       const claimRef = record(volumeSpec.claimRef);
       if (claimRef === undefined || stringValue(claimRef.name) !== claimName ||
         stringValue(claimRef.namespace) !== namespace ||
-        stringValue(claimRef.uid) !== undefined && stringValue(claimRef.uid) !== claimUID) continue;
+        stringValue(claimRef.uid) !== undefined && stringValue(claimRef.uid) !== claimUID) return;
       let translated: KubernetesObject | undefined;
       try {
         translated = translatedPersistentVolume(volume);
       } catch (error) {
         this.onError(error);
-        continue;
+        return;
       }
       const csi = record(translated?.spec?.csi);
       const driver = stringValue(csi?.driver);
       const volumeHandle = stringValue(csi?.volumeHandle);
       const client = driver === undefined ? undefined : this.clients.get(driver);
-      if (driver === undefined || volumeHandle === undefined || volumeHandle === "" || client === undefined) continue;
+      if (driver === undefined || volumeHandle === undefined || volumeHandle === "" || client === undefined) return;
       const storageClassName = persistentVolumeClaimStorageClass(claim);
       const storageClass = classByName.get(storageClassName);
-      if (storageClass === undefined || storageClass.allowVolumeExpansion !== true) continue;
+      if (storageClass === undefined || storageClass.allowVolumeExpansion !== true) return;
 
       const requests = record(record(claimSpec.resources)?.requests) ?? {};
       const requestedStorage = stringValue(requests.storage);
@@ -908,34 +1018,34 @@ export class CsiControllerManager {
       const pvCapacity = parseResourceQuantity(record(volumeSpec.capacity)?.storage, "storage");
       const pvcCapacity = parseResourceQuantity(record(record(claim.status)?.capacity)?.storage, "storage") ?? 0n;
       if (requestedStorage === undefined || requestedBytes === undefined || requestedBytes <= 0n ||
-        pvCapacity === undefined || pvCapacity <= 0n) continue;
+        pvCapacity === undefined || pvCapacity <= 0n) return;
 
       const claimStatus = record(claim.status) ?? {};
       const allocatedResources = record(claimStatus.allocatedResources) ?? {};
       const allocatedStatuses = record(claimStatus.allocatedResourceStatuses) ?? {};
       const currentResizeStatus = stringValue(allocatedStatuses.storage);
       const nodeResizeInfeasible = currentResizeStatus === "NodeResizeInfeasible" || currentResizeStatus === "NodeResizeFailed";
-      if (currentResizeStatus === "NodeResizePending" || currentResizeStatus === "NodeResizeInProgress") continue;
+      if (currentResizeStatus === "NodeResizePending" || currentResizeStatus === "NodeResizeInProgress") return;
       const allocatedBytes = parseResourceQuantity(allocatedResources.storage, "storage");
-      if (currentResizeStatus === "ControllerResizeInfeasible" && allocatedBytes === requestedBytes) continue;
-      if (nodeResizeInfeasible && (allocatedBytes === undefined || allocatedBytes === requestedBytes)) continue;
-      if (requestedBytes <= pvCapacity && requestedBytes <= pvcCapacity) continue;
+      if (currentResizeStatus === "ControllerResizeInfeasible" && allocatedBytes === requestedBytes) return;
+      if (nodeResizeInfeasible && (allocatedBytes === undefined || allocatedBytes === requestedBytes)) return;
+      if (requestedBytes <= pvCapacity && requestedBytes <= pvcCapacity) return;
 
       const retryKey = "resize:" + volumeName;
       if (currentResizeStatus === "ControllerResizeInfeasible" && allocatedBytes !== undefined && allocatedBytes !== requestedBytes) {
         this.retryAfter.delete(retryKey);
       }
-      if (!this.retryReady(retryKey)) continue;
+      if (!this.retryReady(retryKey)) return;
       try {
         const expansionType = await this.getVolumeExpansionType(driver, signal);
-        if (expansionType !== "ONLINE" && expansionType !== "OFFLINE") continue;
+        if (expansionType !== "ONLINE" && expansionType !== "OFFLINE") return;
         const controllerCapabilities = await this.getControllerCapabilities(client, signal);
         const controllerExpansionSupported = controllerCapabilities.has("EXPAND_VOLUME");
-        if (!controllerExpansionSupported && expansionType !== "ONLINE") continue;
-        if (nodeResizeInfeasible && controllerExpansionSupported && allocatedBytes !== undefined && requestedBytes < allocatedBytes) continue;
+        if (!controllerExpansionSupported && expansionType !== "ONLINE") return;
+        if (nodeResizeInfeasible && controllerExpansionSupported && allocatedBytes !== undefined && requestedBytes < allocatedBytes) return;
         if (expansionType === "OFFLINE" && this.volumeIsInUse(volumeName, namespace, claimName, pods, attachments)) {
           this.deferRetry(retryKey);
-          continue;
+          return;
         }
 
         const currentClaim = await this.updateClaimResizeState(claimResource, claim, {
@@ -950,7 +1060,7 @@ export class CsiControllerManager {
             message: "Controller volume expansion is in progress",
           },
         });
-        if (currentClaim === undefined) continue;
+        if (currentClaim === undefined) return;
 
         let expandedCapacity = requestedBytes > pvCapacity ? requestedBytes : pvCapacity;
         let nodeExpansionRequired = true;
@@ -981,7 +1091,7 @@ export class CsiControllerManager {
           volumeHandle,
           expandedCapacity,
         );
-        if (updatedVolume === undefined) continue;
+        if (updatedVolume === undefined) return;
         const filesystemResize = stringValue(claimSpec.volumeMode) !== "Block";
         if (nodeExpansionRequired) {
           await this.updateClaimResizeState(claimResource, currentClaim, {
@@ -1026,7 +1136,7 @@ export class CsiControllerManager {
         this.retryAfter.set(retryKey, Date.now() + (this.isTerminalResizeError(error) ? 60_000 : this.retryIntervalMs));
         this.onError(error);
       }
-    }
+    });
   }
 
   private async reconcileVolumeAttributesClassChanges(
@@ -1046,35 +1156,34 @@ export class CsiControllerManager {
       return name === "" ? [] : [[name, volumeAttributesClass] as const];
     }));
 
-    for (const claim of claims) {
-      if (signal.aborted) return;
-      if (claim.metadata.deletionTimestamp !== undefined || stringValue(record(claim.status)?.phase) !== "Bound") continue;
+    await this.forEachVolume("modify", claims, (claim) => claim.metadata.uid ?? objectName(claim), signal, async (claim) => {
+      if (claim.metadata.deletionTimestamp !== undefined || stringValue(record(claim.status)?.phase) !== "Bound") return;
       const claimName = objectName(claim);
       const namespace = stringValue(claim.metadata.namespace);
       const claimUID = stringValue(claim.metadata.uid);
       const claimSpec = record(claim.spec) ?? {};
       const claimStatus = record(claim.status) ?? {};
       const volumeName = persistentVolumeClaimVolumeName(claim);
-      if (claimName === "" || namespace === undefined || claimUID === undefined || volumeName === undefined) continue;
+      if (claimName === "" || namespace === undefined || claimUID === undefined || volumeName === undefined) return;
       const volume = volumeByName.get(volumeName);
-      if (volume === undefined || volume.metadata.deletionTimestamp !== undefined) continue;
+      if (volume === undefined || volume.metadata.deletionTimestamp !== undefined) return;
       const volumeSpec = record(volume.spec) ?? {};
       const claimRef = record(volumeSpec.claimRef);
       if (claimRef === undefined || stringValue(claimRef.name) !== claimName ||
         stringValue(claimRef.namespace) !== namespace ||
-        stringValue(claimRef.uid) !== undefined && stringValue(claimRef.uid) !== claimUID) continue;
+        stringValue(claimRef.uid) !== undefined && stringValue(claimRef.uid) !== claimUID) return;
       let translated: KubernetesObject | undefined;
       try {
         translated = translatedPersistentVolume(volume);
       } catch (error) {
         this.onError(error);
-        continue;
+        return;
       }
       const csi = record(translated?.spec?.csi);
       const driver = stringValue(csi?.driver);
       const volumeHandle = stringValue(csi?.volumeHandle);
       const client = driver === undefined ? undefined : this.clients.get(driver);
-      if (driver === undefined || volumeHandle === undefined || volumeHandle === "" || client === undefined) continue;
+      if (driver === undefined || volumeHandle === undefined || volumeHandle === "" || client === undefined) return;
 
       const desiredClassName = stringValue(claimSpec.volumeAttributesClassName) ?? "";
       const pvClassName = stringValue(volumeSpec.volumeAttributesClassName) ?? "";
@@ -1104,10 +1213,10 @@ export class CsiControllerManager {
           removeConditions: ["ModifyVolumeError", "ModifyingVolume"],
         });
         this.retryAfter.delete(retryKey);
-        continue;
+        return;
       }
-      if (modifyStatusName === "Infeasible" && targetClassName === desiredClassName) continue;
-      if (!this.retryReady(retryKey)) continue;
+      if (modifyStatusName === "Infeasible" && targetClassName === desiredClassName) return;
+      if (!this.retryReady(retryKey)) return;
 
       const volumeAttributesClass = desiredClassName === "" ? undefined : classByName.get(desiredClassName);
       if (desiredClassName !== "" &&
@@ -1124,13 +1233,13 @@ export class CsiControllerManager {
           },
         });
         this.deferRetry(retryKey);
-        continue;
+        return;
       }
       if (volumeAttributesClass !== undefined && stringValue(volumeAttributesClass.driverName) !== driver) {
         const error = new Error("VolumeAttributesClass " + desiredClassName + " uses a different CSI driver than PersistentVolume " + volumeName);
         await this.markVolumeAttributesClassInfeasible(claimResource, claim, desiredClassName, error);
         this.onError(error);
-        continue;
+        return;
       }
 
       try {
@@ -1139,7 +1248,7 @@ export class CsiControllerManager {
           const error = new Error("CSI driver " + driver + " does not advertise MODIFY_VOLUME");
           await this.markVolumeAttributesClassInfeasible(claimResource, claim, desiredClassName, error);
           this.onError(error);
-          continue;
+          return;
         }
         const inProgressClaim = await this.updateVolumeAttributesClassClaimState(claimResource, claim, {
           targetClassName: desiredClassName,
@@ -1152,7 +1261,7 @@ export class CsiControllerManager {
             message: "CSI volume attribute modification is in progress",
           },
         });
-        if (inProgressClaim === undefined) continue;
+        if (inProgressClaim === undefined) return;
 
         await controllerCall<RecordValue>(client, "controllerModifyVolume", {
           volume_id: volumeHandle,
@@ -1167,7 +1276,7 @@ export class CsiControllerManager {
           volumeHandle,
           desiredClassName,
         );
-        if (updatedVolume === undefined) continue;
+        if (updatedVolume === undefined) return;
         await this.updateVolumeAttributesClassClaimState(claimResource, inProgressClaim, {
           clearModifyStatus: true,
           ...(desiredClassName === ""
@@ -1186,7 +1295,7 @@ export class CsiControllerManager {
         }
         this.onError(error);
       }
-    }
+    });
   }
 
   private async markVolumeAttributesClassInfeasible(
@@ -1296,29 +1405,28 @@ export class CsiControllerManager {
     contents: KubernetesObject[],
     signal: AbortSignal,
   ): Promise<void> {
-    for (const snapshotContent of contents) {
-      if (signal.aborted) return;
+    await this.forEachVolume("snapshot", contents, (snapshotContent) => objectName(snapshotContent), signal, async (snapshotContent) => {
       const name = objectName(snapshotContent);
       const driver = stringValue(record(snapshotContent.spec)?.driver);
       const client = driver === undefined ? undefined : this.clients.get(driver);
-      if (name === "" || driver === undefined || client === undefined) continue;
+      if (name === "" || driver === undefined || client === undefined) return;
       const annotations = stringMap(snapshotContent.metadata.annotations);
       const status = record(snapshotContent.status) ?? {};
       const isGroupSnapshotMember = annotations[volumeGroupSnapshotHandleAnnotation] !== undefined ||
         stringValue(status.volumeGroupSnapshotHandle) !== undefined;
-      if (isGroupSnapshotMember && snapshotContent.metadata.deletionTimestamp === undefined) continue;
+      if (isGroupSnapshotMember && snapshotContent.metadata.deletionTimestamp === undefined) return;
       const retryKey = "snapshot:" + name;
-      if (!this.retryReady(retryKey)) continue;
+      if (!this.retryReady(retryKey)) return;
       try {
         const current = await this.store.get(resource, undefined, name);
         if (current === undefined) {
           this.retryAfter.delete(retryKey);
-          continue;
+          return;
         }
         if (current.metadata.deletionTimestamp !== undefined) {
           await this.deleteCsiSnapshotContent(resource, current, client, signal);
           this.retryAfter.delete(retryKey);
-          continue;
+          return;
         }
         const ready = await this.reconcileCsiSnapshotContent(resource, current, client, signal);
         if (ready) this.retryAfter.delete(retryKey);
@@ -1329,7 +1437,7 @@ export class CsiControllerManager {
         this.deferRetry(retryKey);
         this.onError(error);
       }
-    }
+    });
   }
 
   private async reconcileCsiVolumeGroupSnapshotContents(
@@ -1337,33 +1445,32 @@ export class CsiControllerManager {
     contents: KubernetesObject[],
     signal: AbortSignal,
   ): Promise<void> {
-    for (const content of contents) {
-      if (signal.aborted) return;
+    await this.forEachVolume("group-snapshot", contents, (content) => objectName(content), signal, async (content) => {
       const name = objectName(content);
       const driver = stringValue(record(content.spec)?.driver);
       const client = driver === undefined ? undefined : this.groupClients.get(driver);
-      if (name === "" || driver === undefined || client === undefined) continue;
+      if (name === "" || driver === undefined || client === undefined) return;
       const retryKey = "group-snapshot:" + name;
-      if (!this.retryReady(retryKey)) continue;
+      if (!this.retryReady(retryKey)) return;
       try {
         let current = await this.store.get(resource, undefined, name);
         if (current === undefined) {
           this.retryAfter.delete(retryKey);
-          continue;
+          return;
         }
         if (current.metadata.deletionTimestamp !== undefined) {
           const annotations = stringMap(current.metadata.annotations);
-          if (annotations[groupSnapshotBeingDeletedAnnotation] !== "yes") continue;
+          if (annotations[groupSnapshotBeingDeletedAnnotation] !== "yes") return;
           if (annotations[groupSnapshotBeingCreatedAnnotation] !== undefined) {
             await this.reconcileCsiVolumeGroupSnapshotContent(resource, current, client, signal);
             current = await this.store.get(resource, undefined, name);
             if (current === undefined || stringMap(current.metadata.annotations)[groupSnapshotBeingCreatedAnnotation] !== undefined) {
-              continue;
+              return;
             }
           }
           await this.deleteCsiVolumeGroupSnapshotContent(resource, current, client, signal);
           this.retryAfter.delete(retryKey);
-          continue;
+          return;
         }
         const ready = await this.reconcileCsiVolumeGroupSnapshotContent(resource, current, client, signal);
         if (ready) this.retryAfter.delete(retryKey);
@@ -1374,7 +1481,7 @@ export class CsiControllerManager {
         this.deferRetry(retryKey);
         this.onError(error);
       }
-    }
+    });
   }
 
   private async reconcileCsiVolumeGroupSnapshotContent(
@@ -1885,15 +1992,14 @@ export class CsiControllerManager {
         pending.add(namespacedName(source.namespace, source.name));
       }
     }
-    for (const claim of claims) {
-      if (signal.aborted) return;
-      if (!strings(claim.metadata.finalizers).includes(cloneSourceProtectionFinalizer)) continue;
+    const protectedClaims = claims.filter((claim) => strings(claim.metadata.finalizers).includes(cloneSourceProtectionFinalizer));
+    await this.forEachVolume("clone-source", protectedClaims, (claim) => claim.metadata.uid ?? objectName(claim), signal, async (claim) => {
       const namespace = stringValue(claim.metadata.namespace);
       const name = stringValue(claim.metadata.name);
       const uid = stringValue(claim.metadata.uid);
-      if (namespace === undefined || name === undefined || uid === undefined || pending.has(namespacedName(namespace, name))) continue;
+      if (namespace === undefined || name === undefined || uid === undefined || pending.has(namespacedName(namespace, name))) return;
       await this.removeSourceProtection(resource, namespace, name, uid, cloneSourceProtectionFinalizer);
-    }
+    });
   }
 
   private async reconcileSnapshotSourceProtections(
@@ -1902,14 +2008,13 @@ export class CsiControllerManager {
     claims: KubernetesObject[],
     signal: AbortSignal,
   ): Promise<void> {
-    for (const snapshot of snapshots) {
-      if (signal.aborted) return;
+    await this.forEachVolume("snapshot-source", snapshots, (snapshot) => snapshot.metadata.uid ?? objectName(snapshot), signal, async (snapshot) => {
       const finalizers = strings(snapshot.metadata.finalizers);
-      if (!finalizers.includes(snapshotSourceProtectionFinalizer)) continue;
+      if (!finalizers.includes(snapshotSourceProtectionFinalizer)) return;
       const namespace = stringValue(snapshot.metadata.namespace);
       const name = objectName(snapshot);
       const uid = stringValue(snapshot.metadata.uid);
-      if (namespace === undefined || name === "" || uid === undefined) continue;
+      if (namespace === undefined || name === "" || uid === undefined) return;
       let hasPendingRestore = false;
       for (const claim of claims) {
         if (claim.metadata.deletionTimestamp !== undefined) continue;
@@ -1926,7 +2031,7 @@ export class CsiControllerManager {
         }
       }
       if (!hasPendingRestore) await this.removeSourceProtection(resource, namespace, name, uid);
-    }
+    });
   }
 
   private async reconcileCsiSnapshotContent(
@@ -2352,11 +2457,13 @@ export class CsiControllerManager {
     if (current === undefined || current.metadata.deletionTimestamp !== undefined) return undefined;
     const annotations = stringMap(current.metadata.annotations);
     const existing = annotations[storageProvisionerAnnotation] ?? annotations[betaStorageProvisionerAnnotation];
-    if (existing !== undefined && existing !== provisioner) return undefined;
-    const migratedTo = provisioner === driver ? undefined : driver;
-    if (annotations[storageProvisionerAnnotation] === provisioner && annotations[migratedToAnnotation] === migratedTo) return current;
+    if (existing !== undefined && existing !== provisioner && existing !== driver) return undefined;
+    const assigned = existing ?? driver;
+    const migratedTo = assigned === driver ? undefined : driver;
+    if (annotations[storageProvisionerAnnotation] === assigned && annotations[migratedToAnnotation] === migratedTo) return current;
     const updated = structuredClone(current);
-    const nextAnnotations: Record<string, string> = { ...annotations, [storageProvisionerAnnotation]: provisioner };
+    const nextAnnotations: Record<string, string> = { ...annotations,
+      [storageProvisionerAnnotation]: assigned, [betaStorageProvisionerAnnotation]: assigned };
     if (migratedTo === undefined) delete nextAnnotations[migratedToAnnotation];
     else nextAnnotations[migratedToAnnotation] = migratedTo;
     updated.metadata.annotations = nextAnnotations;
@@ -2769,10 +2876,9 @@ export class CsiControllerManager {
       const volumeName = stringValue(record(record(attachment.spec)?.source)?.persistentVolumeName);
       return volumeName === undefined ? [] : [volumeName];
     }));
-    for (const volume of volumeSnapshot.items) {
-      if (signal.aborted) return;
+    await this.forEachVolume("delete", volumeSnapshot.items, (volume) => objectName(volume), signal, async (volume) => {
       const name = objectName(volume);
-      if (name === "") continue;
+      if (name === "") return;
       const finalizers = strings(volume.metadata.finalizers);
       const annotations = stringMap(volume.metadata.annotations);
       const spec = record(volume.spec) ?? {};
@@ -2781,7 +2887,7 @@ export class CsiControllerManager {
       const provisionedBy = annotations[provisionedByAnnotation];
       const client = driver === undefined ? undefined : this.clients.get(driver);
       if (client === undefined || driver === undefined ||
-        provisionedBy !== undefined && provisionedBy !== driver && migratedTo !== driver) continue;
+        provisionedBy !== undefined && provisionedBy !== driver && migratedTo !== driver) return;
       const policy = stringValue(spec.persistentVolumeReclaimPolicy);
       const phase = stringValue(volume.status?.phase);
       const protectedVolume = finalizers.includes(provisionerFinalizer);
@@ -2792,7 +2898,7 @@ export class CsiControllerManager {
         const current = await this.store.get(volumeResource, undefined, name);
         if (current === undefined || current.metadata.uid !== volume.metadata.uid ||
           addProtection && current.metadata.deletionTimestamp !== undefined ||
-          stringValue(current.spec?.persistentVolumeReclaimPolicy) !== policy) continue;
+          stringValue(current.spec?.persistentVolumeReclaimPolicy) !== policy) return;
         const updated = structuredClone(current);
         const currentFinalizers = strings(current.metadata.finalizers);
         const next = addProtection ? [...new Set([...currentFinalizers, provisionerFinalizer])]
@@ -2803,43 +2909,43 @@ export class CsiControllerManager {
         if (saved.metadata.deletionTimestamp !== undefined && next.length === 0) {
           await this.store.delete(volumeResource, undefined, name, saved.metadata.resourceVersion);
         }
-        continue;
+        return;
       }
-      if (!finalizers.includes(provisionerFinalizer)) continue;
-      if (phase !== "Released") continue;
-      if (attachedVolumes.has(name)) continue;
+      if (!finalizers.includes(provisionerFinalizer)) return;
+      if (phase !== "Released") return;
+      if (attachedVolumes.has(name)) return;
       if (volume.metadata.deletionTimestamp === undefined) {
-        if (phase !== "Released" || stringValue(spec.persistentVolumeReclaimPolicy) !== "Delete") continue;
+        if (phase !== "Released" || stringValue(spec.persistentVolumeReclaimPolicy) !== "Delete") return;
         const current = await this.store.get(volumeResource, undefined, name);
         if (current === undefined || current.metadata.uid !== volume.metadata.uid || current.metadata.deletionTimestamp !== undefined ||
-          stringValue(current.status?.phase) !== "Released" || stringValue(current.spec?.persistentVolumeReclaimPolicy) !== "Delete") continue;
+          stringValue(current.status?.phase) !== "Released" || stringValue(current.spec?.persistentVolumeReclaimPolicy) !== "Delete") return;
         const reference = record(current.spec?.claimRef);
         const claimName = stringValue(reference?.name), namespace = stringValue(reference?.namespace), uid = stringValue(reference?.uid);
-        if (claimName === undefined || namespace === undefined || uid === undefined || uid === "") continue;
+        if (claimName === undefined || namespace === undefined || uid === undefined || uid === "") return;
         const claim = await this.store.get(claimResource, namespace, claimName);
         const selected = stringValue(claim?.spec?.volumeName);
-        if (claim?.metadata.uid === uid && (selected === undefined || selected === "" || selected === name)) continue;
+        if (claim?.metadata.uid === uid && (selected === undefined || selected === "" || selected === name)) return;
         const updated = structuredClone(current);
         updated.metadata.deletionTimestamp = new Date().toISOString();
         await this.store.update(volumeResource, updated, current.metadata.resourceVersion);
-        continue;
+        return;
       }
       const retryKey = "pv:" + name;
-      if (!this.retryReady(retryKey)) continue;
+      if (!this.retryReady(retryKey)) return;
       try {
         const current = await this.store.get(volumeResource, undefined, name);
         if (current === undefined || current.metadata.uid !== volume.metadata.uid || current.metadata.deletionTimestamp === undefined ||
-          current.status?.phase !== "Released" || !strings(current.metadata.finalizers).includes(provisionerFinalizer)) continue;
+          current.status?.phase !== "Released" || !strings(current.metadata.finalizers).includes(provisionerFinalizer)) return;
         const currentSpec = record(current.spec) ?? {};
         const currentPolicy = stringValue(currentSpec.persistentVolumeReclaimPolicy);
-        if (currentPolicy !== "Delete" && currentPolicy !== "Retain" && currentPolicy !== "Recycle") continue;
+        if (currentPolicy !== "Delete" && currentPolicy !== "Retain" && currentPolicy !== "Recycle") return;
         if (currentPolicy === "Delete") {
           const reference = record(currentSpec.claimRef);
           const claimName = stringValue(reference?.name), namespace = stringValue(reference?.namespace), uid = stringValue(reference?.uid);
-          if (claimName === undefined || namespace === undefined || uid === undefined || uid === "") continue;
+          if (claimName === undefined || namespace === undefined || uid === undefined || uid === "") return;
           const claim = await this.store.get(claimResource, namespace, claimName);
           const selected = stringValue(claim?.spec?.volumeName);
-          if (claim?.metadata.uid === uid && (selected === undefined || selected === "" || selected === name)) continue;
+          if (claim?.metadata.uid === uid && (selected === undefined || selected === "" || selected === name)) return;
           const csi = record(translatedPersistentVolume(current)?.spec?.csi) ?? {};
           if (csi.driver !== driver) throw new Error("PersistentVolume " + name + " does not match CSI driver " + driver);
           const capabilities = await this.getControllerCapabilities(client, signal);
@@ -2864,10 +2970,10 @@ export class CsiControllerManager {
           }, this.requestTimeoutMs, signal);
         }
         const latest = await this.store.get(volumeResource, undefined, name);
-        if (latest === undefined || latest.metadata.uid !== current.metadata.uid || latest.metadata.deletionTimestamp === undefined) continue;
+        if (latest === undefined || latest.metadata.uid !== current.metadata.uid || latest.metadata.deletionTimestamp === undefined) return;
         const currentFinalizers = strings(latest.metadata.finalizers);
         const remaining = currentFinalizers.filter((finalizer) => finalizer !== provisionerFinalizer);
-        if (remaining.length === currentFinalizers.length) continue;
+        if (remaining.length === currentFinalizers.length) return;
         const updated = structuredClone(latest);
         if (remaining.length === 0) delete updated.metadata.finalizers;
         else updated.metadata.finalizers = remaining;
@@ -2881,7 +2987,7 @@ export class CsiControllerManager {
         this.deferRetry(retryKey);
         this.onError(error);
       }
-    }
+    });
   }
 
   private async resolveAttachmentVolume(
@@ -2917,7 +3023,7 @@ export class CsiControllerManager {
     volumeResource: ResourceDefinition,
     nodeResource: ResourceDefinition,
     attachment: KubernetesObject,
-    desired: DesiredAttachment,
+    desired: Omit<DesiredAttachment, "exclusive" | "pod">,
     client: CsiClient,
     signal: AbortSignal,
   ): Promise<void> {
@@ -3108,13 +3214,22 @@ export class CsiControllerManager {
     volume: KubernetesObject,
     driver: string,
   ): Promise<KubernetesObject | undefined> {
-    if (volume.metadata.deletionTimestamp !== undefined) return undefined;
-    const finalizers = strings(volume.metadata.finalizers);
     const finalizer = finalizerName(driver);
-    if (finalizers.includes(finalizer)) return volume;
-    const updated = structuredClone(volume);
-    updated.metadata.finalizers = [...finalizers, finalizer];
-    return this.store.update(resource, updated, volume.metadata.resourceVersion);
+    let current: KubernetesObject | undefined = volume;
+    for (let attempt = 0; current !== undefined && current.metadata.deletionTimestamp === undefined; attempt++) {
+      const finalizers = strings(current.metadata.finalizers);
+      if (finalizers.includes(finalizer)) return current;
+      const updated = structuredClone(current);
+      updated.metadata.finalizers = [...finalizers, finalizer];
+      try {
+        return await this.store.update(resource, updated, current.metadata.resourceVersion);
+      } catch (error) {
+        // The attachment of the same volume to another Node may add it at the same time.
+        if (!(error instanceof ApiError) || error.reason !== "Conflict" || attempt === 3) throw error;
+        current = await this.store.get(resource, undefined, objectName(volume));
+      }
+    }
+    return undefined;
   }
 
   private async reconcilePersistentVolumeFinalizers(
@@ -3130,8 +3245,7 @@ export class CsiControllerManager {
       const volumeName = stringValue(record(record(attachment.spec)?.source)?.persistentVolumeName);
       return volumeName === undefined ? [] : [volumeName];
     }));
-    for (const volume of volumeSnapshot.items) {
-      if (signal.aborted) return;
+    await this.forEachVolume("volume-finalizer", volumeSnapshot.items, (volume) => objectName(volume), signal, async (volume) => {
       const name = objectName(volume);
       let driver: string | undefined;
       try {
@@ -3140,12 +3254,12 @@ export class CsiControllerManager {
         this.onError(error);
       }
       if (name === "" || driver === undefined || !this.clients.has(driver) ||
-        volume.metadata.deletionTimestamp === undefined || attachedVolumes.has(name)) continue;
+        volume.metadata.deletionTimestamp === undefined || attachedVolumes.has(name)) return;
       const finalizer = finalizerName(driver);
       const current = await this.store.get(volumeResource, undefined, name);
-      if (current === undefined) continue;
+      if (current === undefined) return;
       const finalizers = strings(current.metadata.finalizers);
-      if (!finalizers.includes(finalizer)) continue;
+      if (!finalizers.includes(finalizer)) return;
       const remaining = finalizers.filter((candidate) => candidate !== finalizer);
       const updated = structuredClone(current);
       if (remaining.length === 0) delete updated.metadata.finalizers;
@@ -3154,7 +3268,7 @@ export class CsiControllerManager {
       if (saved.metadata.deletionTimestamp !== undefined && strings(saved.metadata.finalizers).length === 0) {
         await this.store.delete(volumeResource, undefined, name, saved.metadata.resourceVersion);
       }
-    }
+    });
   }
 
   private async saveAttachedStatus(

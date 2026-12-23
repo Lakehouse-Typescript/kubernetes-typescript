@@ -62,7 +62,7 @@ test("etcd HTTP transport rotates client credentials and reconnects watches", { 
     const second = await issue(directory, "client-b", false);
     const certFile = join(directory, "active.crt"), keyFile = join(directory, "active.key");
     await Promise.all([copyFile(first.cert, certFile), copyFile(first.key, keyFile)]);
-    const requests: Array<{ path?: string; name?: string }> = [];
+    const requests: Array<{ path?: string; name?: string | string[] }> = [];
     let heldResponse: ServerResponse | undefined;
     server = createServer({ key: await readFile(serving.key), cert: await readFile(serving.cert), ca: await readFile(ca.cert),
       requestCert: true, rejectUnauthorized: true }, (request, response) => {

@@ -1,13 +1,15 @@
 import { record } from "../api/json.js";
 import { randomUUID } from "node:crypto";
-import { Environment, type ParseResult } from "@marcbachmann/cel-js";
-import { registerKubernetesQuantityCel } from "../server/kubernetes-quantity-cel.js";
-import { registerKubernetesSemverCel } from "../server/kubernetes-semver-cel.js";
-import { registerKubernetesNetworkCel } from "../server/kubernetes-network-cel.js";
+import type { ParseResult } from "@marcbachmann/cel-js";
+import { kubernetesCELEnvironment } from "../server/kubernetes-cel-environment.js";
+import { parseKubernetesExpression } from "../server/kubernetes-cel-expression.js";
 import { ApiError } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore, StoreTransactionOperation } from "../storage/object-store.js";
+import { KubernetesSemver } from "../api/kubernetes-semver.js";
+import { KubernetesQuantity } from "../server/kubernetes-quantity-cel.js";
+import { selectorInteger } from "./node-scoring.js";
 import { parseQuantityRatio, parseResourceQuantity } from "./quantities.js";
 
 type RecordValue = Record<string, unknown>;
@@ -22,41 +24,28 @@ interface DeviceCounterConsumption {
   counters: Map<string, CounterQuantity>;
 }
 
-type CounterUsage = Map<string, Map<string, Map<string, CounterQuantity>>>;
-type DeviceCapacityUsage = Map<string, CounterQuantity>;
-type CapacityUsage = Map<string, DeviceCapacityUsage>;
+// Amounts by counterKey or capacityKey.
+type AmountUsage = Map<string, CounterQuantity>;
 
 interface AllocatableDeviceCapacity {
   value: CounterQuantity;
   requestPolicy?: RecordValue;
 }
 
-interface DeviceClaimAllocation {
-  allocation: RecordValue;
-  deviceIds: string[];
-  counterDeviceIds: string[];
+// Bounds the search per node, because the choice between many equal devices grows exponentially.
+const maxAllocationSteps = 100_000;
+// AllocationResultsMaxSize and ResourceClaimReservedForMaxSize of the API.
+const maxAllocationResults = 32;
+const maxReservations = 256;
+const bindingTimeoutSeconds = 600;
+
+// Where the devices of a slice can be used. Neither field is set for all nodes.
+interface DevicePlacement {
+  nodeName?: string;
+  nodeSelector?: unknown;
 }
 
-interface AllocationSearchBudget {
-  steps: number;
-  maxSteps: number;
-  exhausted: boolean;
-}
-
-const deviceCelEnvironment = new Environment({
-  unlistedVariablesAreDyn: true,
-  homogeneousAggregateLiterals: false,
-  limits: {
-    maxAstNodes: 4_096,
-    maxDepth: 128,
-    maxListElements: 1_000,
-    maxMapEntries: 1_000,
-    maxCallArguments: 32,
-  },
-});
-registerKubernetesQuantityCel(deviceCelEnvironment);
-registerKubernetesSemverCel(deviceCelEnvironment);
-registerKubernetesNetworkCel(deviceCelEnvironment);
+const deviceCelEnvironment = kubernetesCELEnvironment();
 const deviceCelExpressions = new Map<string, ParseResult>();
 
 interface AllocatableDevice {
@@ -65,7 +54,11 @@ interface AllocatableDevice {
   pool: string;
   name: string;
   object: RecordValue;
-  eligibleNodes: Set<string>;
+  placement: DevicePlacement;
+  // Position in the order in which devices are tried.
+  order: number;
+  selectorResults: Map<string, boolean>;
+  celObject?: RecordValue;
   taints: RecordValue[];
   consumesCounters: DeviceCounterConsumption[];
   capacities: Map<string, AllocatableDeviceCapacity>;
@@ -74,9 +67,11 @@ interface AllocatableDevice {
 export interface DynamicResourceAllocationState {
   claimsByKey: Map<string, KubernetesObject>;
   deviceClassesByName: Map<string, KubernetesObject>;
-  deviceClassesByExtendedResourceName: Map<string, KubernetesObject | null>;
+  deviceClassesByExtendedResourceName: Map<string, KubernetesObject>;
   devices: AllocatableDevice[];
   devicesById: Map<string, AllocatableDevice>;
+  // Pools that are being updated or are invalid. "All" cannot be answered while one covers the node.
+  incompletePools: DevicePlacement[];
   sharedCountersByPool: Map<string, Map<string, Map<string, CounterQuantity>>>;
 }
 
@@ -196,15 +191,6 @@ function isDraExtendedResourceName(name: string): boolean {
   return domain !== "kubernetes.io" && !domain.endsWith(".kubernetes.io");
 }
 
-function deviceClassExtendedResourceName(deviceClass: KubernetesObject): string | undefined {
-  const name = objectName(deviceClass);
-  if (name === undefined) return undefined;
-  const configuredName = record(deviceClass.spec)?.extendedResourceName;
-  return typeof configuredName === "string" && configuredName.length > 0
-    ? configuredName
-    : implicitDeviceClassResourcePrefix + name;
-}
-
 function stringMap(value: unknown): Record<string, string> {
   const source = record(value) ?? {};
   return Object.fromEntries(Object.entries(source).filter((entry): entry is [string, string] =>
@@ -225,8 +211,11 @@ function selectorExpressionMatches(rawExpression: unknown, values: Record<string
     case "NotIn": return actual === undefined || !expected.includes(actual);
     case "Exists": return actual !== undefined;
     case "DoesNotExist": return actual === undefined;
-    case "Gt": return actual !== undefined && expected.length === 1 && Number(actual) > Number(expected[0]);
-    case "Lt": return actual !== undefined && expected.length === 1 && Number(actual) < Number(expected[0]);
+    case "Gt":
+    case "Lt": {
+      const left = selectorInteger(actual), right = expected.length === 1 ? selectorInteger(expected[0]) : undefined;
+      return left !== undefined && right !== undefined && (expression.operator === "Gt" ? left > right : left < right);
+    }
     default: return false;
   }
 }
@@ -261,7 +250,7 @@ function celExpression(expression: string): ParseResult {
     return parsed;
   }
   if (expression.length > 8_192) throw new Error("device selector exceeds the expression size limit");
-  parsed = deviceCelEnvironment.parse(expression);
+  parsed = parseKubernetesExpression(deviceCelEnvironment, expression);
   deviceCelExpressions.set(expression, parsed);
   if (deviceCelExpressions.size > 512) {
     const oldest = deviceCelExpressions.keys().next().value;
@@ -270,74 +259,122 @@ function celExpression(expression: string): ParseResult {
   return parsed;
 }
 
-function attributeValues(value: unknown): unknown {
-  const values = record(value) ?? {};
-  for (const key of ["string", "int", "bool", "strings", "ints", "bools", "version", "versions"]) {
-    if (values[key] !== undefined) return values[key];
-  }
-  return values;
+function parsed<T>(value: T | undefined, kind: string): T {
+  if (value === undefined) throw new Error("invalid device " + kind);
+  return value;
 }
 
-function qualifiedValues(value: unknown): Record<string, Record<string, unknown>> {
-  const result: Record<string, Record<string, unknown>> = {};
-  for (const [qualifiedName, rawValue] of Object.entries(record(value) ?? {})) {
-    const separator = qualifiedName.lastIndexOf("/");
-    if (separator <= 0 || separator === qualifiedName.length - 1) continue;
-    const domain = qualifiedName.slice(0, separator);
-    const name = qualifiedName.slice(separator + 1);
-    const group = result[domain] ?? {};
-    group[name] = attributeValues(rawValue);
-    result[domain] = group;
+function attributeValue(raw: unknown): unknown {
+  const attribute = record(raw) ?? {};
+  const semver = (value: unknown): unknown =>
+    parsed(typeof value === "string" ? KubernetesSemver.parse(value) : undefined, "version");
+  const integer = (value: unknown): unknown => typeof value === "number" ? BigInt(value) : value;
+  if (attribute.string !== undefined) return attribute.string;
+  if (attribute.int !== undefined) return integer(attribute.int);
+  if (attribute.bool !== undefined) return attribute.bool;
+  if (attribute.version !== undefined) return semver(attribute.version);
+  if (Array.isArray(attribute.strings)) return attribute.strings;
+  if (Array.isArray(attribute.ints)) return attribute.ints.map(integer);
+  if (Array.isArray(attribute.bools)) return attribute.bools;
+  if (Array.isArray(attribute.versions)) return attribute.versions.map(semver);
+  throw new Error("unsupported device attribute");
+}
+
+function capacityValue(raw: unknown): unknown {
+  const value = record(raw)?.value;
+  return parsed(KubernetesQuantity.parse(typeof value === "number" ? String(value) : typeof value === "string" ? value : ""), "capacity");
+}
+
+// Names without a domain belong to the driver. An unknown domain gives an empty
+// map, so an expression can test for its attributes.
+function qualifiedValues(value: unknown, driver: string, convert: (raw: unknown) => unknown): Map<string, Map<string, unknown>> {
+  const result = new Map<string, Map<string, unknown>>();
+  for (const [qualifiedName, raw] of Object.entries(record(value) ?? {})) {
+    const separator = qualifiedName.indexOf("/");
+    const domain = separator < 0 ? driver : qualifiedName.slice(0, separator);
+    let group = result.get(domain);
+    if (group === undefined) { group = new Map(); result.set(domain, group); }
+    group.set(qualifiedName.slice(separator + 1), convert(raw));
   }
+  const empty = new Map<string, unknown>();
+  result.get = (domain) => Map.prototype.get.call(result, domain) as Map<string, unknown> | undefined ?? empty;
   return result;
 }
 
 function deviceCelObject(device: AllocatableDevice): RecordValue {
-  return {
+  return device.celObject ??= {
     driver: device.driver,
-    attributes: qualifiedValues(device.object.attributes),
-    capacity: qualifiedValues(device.object.capacity),
+    attributes: qualifiedValues(device.object.attributes, device.driver, attributeValue),
+    capacity: qualifiedValues(device.object.capacity, device.driver, capacityValue),
     allowMultipleAllocations: device.object.allowMultipleAllocations === true,
   };
 }
 
+// An expression that fails for a device rejects the node, as upstream does.
+class DeviceSelectorError extends Error {}
+
 function celSelectorsMatch(rawSelectors: unknown, device: AllocatableDevice): boolean {
-  const celDevice = deviceCelObject(device);
   for (const rawSelector of array(rawSelectors)) {
     const expression = record(record(rawSelector)?.cel)?.expression;
     if (typeof expression !== "string") return false;
-    try {
-      const result: unknown = celExpression(expression)({ device: celDevice });
-      if (result !== true) return false;
-    } catch {
-      return false;
+    let matches = device.selectorResults.get(expression);
+    if (matches === undefined) {
+      try {
+        const result: unknown = celExpression(expression)({ device: deviceCelObject(device) });
+        if (typeof result !== "boolean") throw new Error("the expression did not return a bool");
+        matches = result;
+      } catch (error) {
+        throw new DeviceSelectorError("device selector failed for " + device.id, { cause: error });
+      }
+      if (device.selectorResults.size >= 64) device.selectorResults.clear();
+      device.selectorResults.set(expression, matches);
     }
+    if (!matches) return false;
   }
   return true;
 }
 
-function deviceNodeNames(
-  sliceSpec: RecordValue,
-  device: RecordValue,
-  nodes: KubernetesObject[],
-): Set<string> {
-  const perDevice = sliceSpec.perDeviceNodeSelection === true;
-  const nodeName = perDevice ? device.nodeName : sliceSpec.nodeName;
-  if (typeof nodeName === "string") return new Set(nodes.flatMap((node) =>
-    objectName(node) === nodeName ? [nodeName] : []));
-  const selector = perDevice ? device.nodeSelector : sliceSpec.nodeSelector;
-  if (selector !== undefined) {
-    return new Set(nodes.flatMap((node) => {
-      const name = objectName(node);
-      return name !== undefined && nodeSelectorMatches(selector, node) ? [name] : [];
-    }));
+// Undefined when neither a node nor all nodes can use the devices.
+function devicePlacement(sliceSpec: RecordValue, device: RecordValue | undefined): DevicePlacement | undefined {
+  const source = sliceSpec.perDeviceNodeSelection === true ? device : sliceSpec;
+  if (typeof source?.nodeName === "string") return { nodeName: source.nodeName };
+  if (source?.nodeSelector !== undefined && source.nodeSelector !== null) return { nodeSelector: source.nodeSelector };
+  return source?.allNodes === true ? {} : undefined;
+}
+
+function placementMatches(placement: DevicePlacement, node: KubernetesObject): boolean {
+  return placement.nodeName === undefined ? nodeSelectorMatches(placement.nodeSelector, node) : placement.nodeName === objectName(node);
+}
+
+interface NodeDevices {
+  local: Map<string, AllocatableDevice[]>;
+  shared: AllocatableDevice[];
+  byNode: WeakMap<KubernetesObject, AllocatableDevice[]>;
+}
+
+const nodeDevices = new WeakMap<AllocatableDevice[], NodeDevices>();
+
+function devicesForNode(devices: AllocatableDevice[], node: KubernetesObject): AllocatableDevice[] {
+  let index = nodeDevices.get(devices);
+  if (index === undefined) {
+    index = { local: new Map(), shared: [], byNode: new WeakMap() };
+    for (const device of devices) {
+      const name = device.placement.nodeName;
+      if (name === undefined) { index.shared.push(device); continue; }
+      const group = index.local.get(name);
+      if (group === undefined) index.local.set(name, [device]);
+      else group.push(device);
+    }
+    nodeDevices.set(devices, index);
   }
-  const allNodes = perDevice ? device.allNodes : sliceSpec.allNodes;
-  if (allNodes === true) return new Set(nodes.flatMap((node) => {
-    const name = objectName(node);
-    return name === undefined ? [] : [name];
-  }));
-  return new Set();
+  let result = index.byNode.get(node);
+  if (result === undefined) {
+    const local = index.local.get(objectName(node) ?? "") ?? [];
+    const shared = index.shared.filter((device) => placementMatches(device.placement, node));
+    result = shared.length === 0 ? local : [...local, ...shared].sort((left, right) => left.order - right.order);
+    index.byNode.set(node, result);
+  }
+  return result;
 }
 
 function deviceTaintRuleMatches(
@@ -397,9 +434,9 @@ function parseDeviceCapacities(raw: unknown): Map<string, AllocatableDeviceCapac
 function allocatableDevices(
   slices: KubernetesObject[],
   deviceTaintRules: KubernetesObject[],
-  nodes: KubernetesObject[],
 ): {
   devices: AllocatableDevice[];
+  incompletePools: DevicePlacement[];
   sharedCountersByPool: Map<string, Map<string, Map<string, CounterQuantity>>>;
 } {
   const rules = deviceTaintRules.flatMap((rule) => {
@@ -410,7 +447,8 @@ function allocatableDevices(
       ? [{ selector, taint }]
       : [];
   });
-  const slicesByPool = new Map<string, Array<{ object: KubernetesObject; spec: RecordValue; pool: RecordValue }>>();
+  interface PoolSlice { object: KubernetesObject; spec: RecordValue; pool: RecordValue; driver: string; name: string }
+  const slicesByPool = new Map<string, PoolSlice[]>();
   for (const object of slices) {
     const spec = record(object.spec);
     const pool = record(spec?.pool);
@@ -424,17 +462,32 @@ function allocatableDevices(
     const highestGeneration = current[0]?.pool.generation;
     if (typeof highestGeneration === "number" && generation < highestGeneration) continue;
     if (typeof highestGeneration === "number" && generation > highestGeneration) current.length = 0;
-    current.push({ object, spec, pool });
+    current.push({ object, spec, pool, driver, name: poolName });
     slicesByPool.set(key, current);
   }
 
   const result: AllocatableDevice[] = [];
+  const incompletePools: DevicePlacement[] = [];
+  const skipPool = (poolSlices: PoolSlice[]): void => {
+    for (const { spec } of poolSlices) {
+      for (const device of spec.perDeviceNodeSelection === true ? array(spec.devices).map(record) : [undefined]) {
+        const placement = devicePlacement(spec, device);
+        if (placement !== undefined) incompletePools.push(placement);
+      }
+    }
+  };
   const sharedCountersByPool = new Map<string, Map<string, Map<string, CounterQuantity>>>();
   const seenDevices = new Set<string>();
-  for (const [poolKey, poolSlices] of slicesByPool) {
+  const byName = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
+  // Devices keep the order in which the driver lists them.
+  for (const [poolKey, poolSlices] of [...slicesByPool].sort(([left], [right]) => byName(left, right))) {
+    poolSlices.sort((left, right) => byName(objectName(left.object) ?? "", objectName(right.object) ?? ""));
     const expectedCount = poolSlices[0]?.pool.resourceSliceCount;
     if (typeof expectedCount !== "number" || !Number.isInteger(expectedCount) || expectedCount !== poolSlices.length ||
-      poolSlices.some((slice) => slice.pool.resourceSliceCount !== expectedCount)) continue;
+      poolSlices.some((slice) => slice.pool.resourceSliceCount !== expectedCount)) {
+      skipPool(poolSlices);
+      continue;
+    }
     const counterSets = new Map<string, Map<string, CounterQuantity>>();
     let invalidPool = false;
     for (const slice of poolSlices) {
@@ -466,9 +519,14 @@ function allocatableDevices(
       }
       if (invalidPool) break;
     }
-    if (invalidPool) continue;
+    if (invalidPool) {
+      skipPool(poolSlices);
+      continue;
+    }
     sharedCountersByPool.set(poolKey, counterSets);
-    const [driver = "", pool = ""] = poolKey.split("/");
+    const first = poolSlices[0];
+    if (first === undefined) continue;
+    const { driver, name: pool } = first;
     for (const slice of poolSlices) {
       for (const rawDevice of array(slice.spec.devices)) {
         const device = record(rawDevice);
@@ -482,7 +540,8 @@ function allocatableDevices(
             return available === undefined || [...consumption.counters.keys()].some((counterName) => !available.has(counterName));
           })) continue;
         const id = driver + "/" + pool + "/" + name;
-        if (seenDevices.has(id)) continue;
+        const placement = devicePlacement(slice.spec, device);
+        if (seenDevices.has(id) || placement === undefined) continue;
         seenDevices.add(id);
         const taints = [
           ...array(device.taints).map(record).filter((taint): taint is RecordValue => taint !== undefined),
@@ -494,7 +553,9 @@ function allocatableDevices(
           pool,
           name,
           object: device,
-          eligibleNodes: deviceNodeNames(slice.spec, device, nodes),
+          placement,
+          order: result.length,
+          selectorResults: new Map(),
           taints,
           consumesCounters,
           capacities,
@@ -502,11 +563,7 @@ function allocatableDevices(
       }
     }
   }
-  return {
-    devices: result.sort((left, right) => left.driver.localeCompare(right.driver) ||
-      left.pool.localeCompare(right.pool) || left.name.localeCompare(right.name)),
-    sharedCountersByPool,
-  };
+  return { devices: result, incompletePools, sharedCountersByPool };
 }
 
 function requestCapacityRequests(request: RecordValue): RecordValue | undefined {
@@ -589,141 +646,104 @@ function capacityConsumptionForRequest(
   return result;
 }
 
-function capacityUsageFits(
-  device: AllocatableDevice,
-  consumption: Map<string, CounterQuantity>,
-  usage: CapacityUsage,
-): boolean {
-  const current = usage.get(device.id);
-  for (const [name, amount] of consumption) {
-    const capacity = device.capacities.get(name);
-    if (capacity === undefined || amount.numerator < 0n) return false;
-    const total = addCounterQuantities(current?.get(name), amount);
-    if (counterQuantityExceeds(total, capacity.value)) return false;
-  }
-  return true;
+/** What allocated claims use. A search changes it in place and takes the changes back. */
+interface AllocationUsage {
+  // Devices of allocations that do not share them.
+  devices: Set<string>;
+  // Devices whose counters are part of the counter amounts.
+  counted: Set<string>;
+  counters: AmountUsage;
+  capacities: AmountUsage;
 }
 
-function addDeviceCapacityUsage(
-  usage: CapacityUsage,
-  device: AllocatableDevice,
-  consumption: Map<string, CounterQuantity>,
-): boolean {
-  const current = new Map(usage.get(device.id) ?? []);
-  for (const [name, amount] of consumption) {
-    const capacity = device.capacities.get(name);
-    if (capacity === undefined || amount.numerator < 0n) return false;
-    const total = addCounterQuantities(current.get(name), amount);
-    if (counterQuantityExceeds(total, capacity.value)) return false;
-    current.set(name, total);
-  }
-  if (current.size > 0) usage.set(device.id, current);
-  return true;
+function amountKey(...parts: string[]): string {
+  return parts.join("\n");
 }
 
-function cloneCapacityUsage(usage: CapacityUsage): CapacityUsage {
-  return new Map([...usage].map(([deviceId, capacities]) => [deviceId, new Map(capacities)]));
+function addAmount(usage: AmountUsage, key: string, amount: CounterQuantity): void {
+  usage.set(key, addCounterQuantities(usage.get(key), amount));
 }
 
-function addAllocationCapacityUsage(
-  state: DynamicResourceAllocationState,
-  usage: CapacityUsage,
-  allocation: RecordValue,
-): boolean {
-  const devices = record(allocation.devices);
-  for (const rawResult of array(devices?.results)) {
+// Only records: devices that are gone or used beyond their capacity must not block other devices.
+function recordAllocation(devicesById: Map<string, AllocatableDevice>, usage: AllocationUsage, allocation: RecordValue): void {
+  for (const rawResult of array(record(allocation.devices)?.results)) {
     const result = record(rawResult);
-    if (result === undefined || typeof result.driver !== "string" || typeof result.pool !== "string" ||
-      typeof result.device !== "string") continue;
-    const device = state.devicesById.get(result.driver + "/" + result.pool + "/" + result.device);
-    if (device?.object.allowMultipleAllocations !== true || typeof result.shareID !== "string" || result.shareID.length === 0) continue;
-    const rawConsumed = record(result.consumedCapacity);
-    const consumption = new Map<string, CounterQuantity>();
-    if (rawConsumed !== undefined) {
-      for (const name of Object.keys(rawConsumed)) {
-        if (!device.capacities.has(name)) return false;
+    if (result === undefined || result.adminAccess === true || typeof result.driver !== "string" ||
+      typeof result.pool !== "string" || typeof result.device !== "string") continue;
+    const id = result.driver + "/" + result.pool + "/" + result.device;
+    const device = devicesById.get(id);
+    const shared = device?.object.allowMultipleAllocations === true && typeof result.shareID === "string" && result.shareID !== "";
+    if (!shared) usage.devices.add(id);
+    if (device === undefined) continue;
+    if (!usage.counted.has(id)) {
+      usage.counted.add(id);
+      for (const { counterSet, counters } of device.consumesCounters) {
+        for (const [name, amount] of counters) addAmount(usage.counters, amountKey(device.driver, device.pool, counterSet, name), amount);
       }
     }
+    if (!shared) continue;
+    const consumed = record(result.consumedCapacity);
     for (const [name, capacity] of device.capacities) {
-      const amount = rawConsumed === undefined || rawConsumed[name] === undefined
-        ? capacity.value
-        : counterQuantity(rawConsumed[name]);
-      if (amount === undefined) return false;
-      consumption.set(name, amount);
+      addAmount(usage.capacities, amountKey(id, name), counterQuantity(consumed?.[name]) ?? capacity.value);
     }
-    if (!addDeviceCapacityUsage(usage, device, consumption)) return false;
   }
-  return true;
 }
 
-function addAllocationToPlanningState(
-  state: DynamicResourceAllocationState,
-  allocation: RecordValue,
-  usedDevices: Set<string>,
-  capacityUsage: CapacityUsage,
-  counterDeviceIds: string[],
-): boolean {
-  const devices = record(allocation.devices);
-  for (const rawResult of array(devices?.results)) {
-    const result = record(rawResult);
-    if (result === undefined || typeof result.driver !== "string" || typeof result.pool !== "string" ||
-      typeof result.device !== "string") continue;
-    const deviceId = result.driver + "/" + result.pool + "/" + result.device;
-    const device = state.devicesById.get(deviceId);
-    const sharedAllocation = device?.object.allowMultipleAllocations === true &&
-      typeof result.shareID === "string" && result.shareID.length > 0;
-    if (result.adminAccess !== true && !sharedAllocation) usedDevices.add(deviceId);
-    counterDeviceIds.push(deviceId);
-  }
-  return addAllocationCapacityUsage(state, capacityUsage, allocation);
-}
+/** The claims of a snapshot. It keeps their device usage up to date while claims are assumed. */
+class ClaimMap extends Map<string, KubernetesObject> {
+  private usage: AllocationUsage | undefined;
+  private devicesById: Map<string, AllocatableDevice> | undefined;
 
-function cloneCounterUsage(usage: CounterUsage): CounterUsage {
-  return new Map([...usage].map(([poolKey, counterSets]) => [
-    poolKey,
-    new Map([...counterSets].map(([counterSet, counters]) => [counterSet, new Map(counters)])),
-  ]));
-}
-
-function addDeviceCounterUsage(
-  state: DynamicResourceAllocationState,
-  usage: CounterUsage,
-  deviceId: string,
-): boolean {
-  const device = state.devicesById.get(deviceId);
-  if (device === undefined) {
-    const poolKey = deviceId.slice(0, deviceId.lastIndexOf("/"));
-    return (state.sharedCountersByPool.get(poolKey)?.size ?? 0) === 0;
-  }
-  const poolKey = device.driver + "/" + device.pool;
-  const availableCounterSets = state.sharedCountersByPool.get(poolKey);
-  for (const consumption of device.consumesCounters) {
-    const availableCounters = availableCounterSets?.get(consumption.counterSet);
-    if (availableCounters === undefined) return false;
-    const usedCounterSets = usage.get(poolKey) ?? new Map<string, Map<string, CounterQuantity>>();
-    const usedCounters = usedCounterSets.get(consumption.counterSet) ?? new Map<string, CounterQuantity>();
-    for (const [counterName, amount] of consumption.counters) {
-      const capacity = availableCounters.get(counterName);
-      if (capacity === undefined) return false;
-      const total = addCounterQuantities(usedCounters.get(counterName), amount);
-      usedCounters.set(counterName, total);
-      if (counterQuantityExceeds(total, capacity)) return false;
+  override set(key: string, claim: KubernetesObject): this {
+    const usage = this.usage;
+    if (usage !== undefined && this.devicesById !== undefined) {
+      const previous = claimAllocation(this.get(key)), next = claimAllocation(claim);
+      if (previous === undefined) {
+        if (next !== undefined) recordAllocation(this.devicesById, usage, next);
+      } else if (JSON.stringify(previous) !== JSON.stringify(next)) this.usage = undefined;
     }
-    usedCounterSets.set(consumption.counterSet, usedCounters);
-    usage.set(poolKey, usedCounterSets);
+    return super.set(key, claim);
   }
-  return true;
+
+  override delete(key: string): boolean {
+    if (claimAllocation(this.get(key)) !== undefined) this.usage = undefined;
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    this.usage = undefined;
+    super.clear();
+  }
+
+  usageOf(devicesById: Map<string, AllocatableDevice>): AllocationUsage {
+    if (this.usage === undefined || this.devicesById !== devicesById) {
+      this.usage = usageOfClaims(this, devicesById);
+      this.devicesById = devicesById;
+    }
+    return this.usage;
+  }
 }
 
-function counterUsageForDevices(
-  state: DynamicResourceAllocationState,
-  deviceIds: string[],
-): CounterUsage | undefined {
-  const usage: CounterUsage = new Map();
-  for (const deviceId of deviceIds) {
-    if (!addDeviceCounterUsage(state, usage, deviceId)) return undefined;
+function claimAllocation(claim: KubernetesObject | undefined): RecordValue | undefined {
+  return record(record(claim?.status)?.allocation);
+}
+
+function usageOfClaims(
+  claims: Map<string, KubernetesObject>, devicesById: Map<string, AllocatableDevice>, except?: string,
+): AllocationUsage {
+  const usage: AllocationUsage = { devices: new Set(), counted: new Set(), counters: new Map(), capacities: new Map() };
+  for (const [key, claim] of claims) {
+    const allocation = key === except ? undefined : claimAllocation(claim);
+    if (allocation !== undefined) recordAllocation(devicesById, usage, allocation);
   }
   return usage;
+}
+
+/** A copy whose claims can be changed without an effect on the original. */
+export function copyAllocationState(state: DynamicResourceAllocationState): DynamicResourceAllocationState {
+  const claimsByKey = new ClaimMap();
+  for (const [key, claim] of state.claimsByKey) claimsByKey.set(key, claim);
+  return { ...state, claimsByKey };
 }
 
 function requestAlternatives(rawRequest: unknown): Array<{ requestName: string; request: RecordValue }> {
@@ -745,18 +765,6 @@ function requestCount(request: RecordValue): number | undefined {
   if (mode !== "ExactCount") return undefined;
   const count = request.count ?? 1;
   return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : undefined;
-}
-
-function requestMatchesDevice(
-  request: RecordValue,
-  device: AllocatableDevice,
-  deviceClass: KubernetesObject,
-  nodeName: string,
-): boolean {
-  if (!device.eligibleNodes.has(nodeName)) return false;
-  if (!deviceTaintsTolerated(device.taints, request.tolerations)) return false;
-  const selectors = record(deviceClass.spec)?.selectors;
-  return celSelectorsMatch(selectors, device) && celSelectorsMatch(request.selectors, device);
 }
 
 function deviceTaintsTolerated(taints: RecordValue[], rawTolerations: unknown): boolean {
@@ -782,6 +790,8 @@ interface MatchAttributeConstraint {
   requestNames: Set<string>;
   attributeName: string;
   distinct: boolean;
+  // The values of the devices chosen so far.
+  values: string[];
 }
 
 function matchAttributeConstraints(rawConstraints: unknown): MatchAttributeConstraint[] | undefined {
@@ -801,7 +811,7 @@ function matchAttributeConstraints(rawConstraints: unknown): MatchAttributeConst
       if (typeof requestName !== "string") return undefined;
       requestNames.add(requestName);
     }
-    result.push({ requestNames, attributeName, distinct });
+    result.push({ requestNames, attributeName, distinct, values: [] });
   }
   return result;
 }
@@ -827,260 +837,237 @@ function matchAttributeValue(device: AllocatableDevice, attributeName: string): 
   return undefined;
 }
 
-function* deviceCombinations(devices: AllocatableDevice[], count: number): Generator<AllocatableDevice[]> {
-  if (count < 1 || count > devices.length) return;
-  const indices = Array.from({ length: count }, (_, index) => index);
-  while (true) {
-    yield indices.flatMap((index) => {
-      const device = devices[index];
-      return device === undefined ? [] : [device];
-    });
-    let index = count - 1;
-    while (index >= 0 && indices[index] === devices.length - count + index) index--;
-    if (index < 0) return;
-    indices[index] = (indices[index] ?? 0) + 1;
-    for (let next = index + 1; next < count; next++) indices[next] = (indices[next - 1] ?? 0) + 1;
-  }
+interface ChosenDevice {
+  device: AllocatableDevice;
+  requestName: string;
+  request: RecordValue;
+  consumed: Map<string, CounterQuantity>;
 }
 
-function* deviceSelectionsForRequest(
-  request: RecordValue,
-  deviceClass: KubernetesObject,
-  state: DynamicResourceAllocationState,
-  nodeName: string,
-  usedDevices: Set<string>,
-  usedInClaim: Set<string>,
-  capacityUsage: CapacityUsage,
-): Generator<AllocatableDevice[]> {
-  const adminAccess = request.adminAccess === true;
-  const modeCount = requestCount(request);
-  if (modeCount === undefined) return;
-  const matching = state.devices.filter((device) =>
-    requestMatchesDevice(request, device, deviceClass, nodeName));
-  const possible = matching.flatMap((device) => {
-    const consumption = capacityConsumptionForRequest(device, request);
-    return consumption === undefined ? [] : [{ device, consumption }];
-  });
-  if (modeCount === -1) {
-    const poolKeys = [...new Set(possible.map(({ device }) => device.driver + "/" + device.pool))].sort();
-    for (const poolKey of poolKeys) {
-      const poolDevices = possible.filter(({ device }) => device.driver + "/" + device.pool === poolKey);
-      if (poolDevices.length === 0 || poolDevices.some(({ device, consumption }) =>
-        device.object.allowMultipleAllocations !== true && usedInClaim.has(device.id) ||
-        !adminAccess && usedDevices.has(device.id) ||
-        !capacityUsageFits(device, consumption, capacityUsage))) continue;
-      yield poolDevices.map(({ device }) => device);
-    }
-    return;
-  }
-  const available = possible.filter(({ device, consumption }) =>
-    (device.object.allowMultipleAllocations === true || !usedInClaim.has(device.id)) &&
-    (adminAccess || !usedDevices.has(device.id)) &&
-    capacityUsageFits(device, consumption, capacityUsage));
-  if (available.length < modeCount) return;
-  yield* deviceCombinations(available.map(({ device }) => device), modeCount);
+interface ClaimSearch {
+  claim: KubernetesObject;
+  constraints: MatchAttributeConstraint[];
+  devices: Set<string>;
+  chosen: ChosenDevice[];
 }
 
-function allocateClaimWithBacktracking(
-  state: DynamicResourceAllocationState,
-  nodeName: string,
-  usedDevices: Set<string>,
-  usedCounterDeviceIds: string[],
-  initialCapacityUsage: CapacityUsage,
-  requests: unknown[],
-  constraints: MatchAttributeConstraint[],
-  budget: AllocationSearchBudget,
-  acceptAllocation: (allocation: DeviceClaimAllocation) => boolean,
-): boolean {
-  const initialCounterUsage = counterUsageForDevices(state, usedCounterDeviceIds);
-  if (initialCounterUsage === undefined) return false;
+interface DeviceChoice {
+  claim: ClaimSearch;
+  requestName: string;
+  request: RecordValue;
+  classSelectors: unknown;
+}
 
-  const allocateRequest = (
-    requestIndex: number,
-    selectedResults: RecordValue[],
-    blockingDeviceIds: string[],
-    selectedConstraintValues: Map<number, string>,
-    selectedDistinctAttributeValues: Map<number, Set<string>>,
-    selectedNodeNames: Set<string> | undefined,
-    used: Set<string>,
-    usedInClaim: Set<string>,
-    counterUsage: CounterUsage,
-    counterDeviceIds: string[],
-    capacityUsage: CapacityUsage,
-  ): boolean => {
-    if (requestIndex >= requests.length) {
-      if (selectedNodeNames !== undefined && !selectedNodeNames.has(nodeName)) return false;
-      const allocation: RecordValue = { devices: { results: selectedResults } };
-      const nodeSelector = nodeSelectorForNames(selectedNodeNames ?? new Set());
-      if (nodeSelector !== undefined) allocation.nodeSelector = nodeSelector;
-      return acceptAllocation({
-        allocation,
-        deviceIds: [...blockingDeviceIds],
-        counterDeviceIds: [...counterDeviceIds],
-      });
+/** Chooses the devices of a node one at a time and goes back when a later request cannot be met. */
+class DeviceSearch {
+  private readonly undo: Array<() => void> = [];
+  private readonly devices: AllocatableDevice[];
+  private readonly incomplete: boolean;
+  private steps = maxAllocationSteps;
+
+  constructor(
+    private readonly state: DynamicResourceAllocationState,
+    node: KubernetesObject,
+    private readonly usage: AllocationUsage,
+    private readonly requests: Array<{ claim: ClaimSearch; request: unknown }>,
+  ) {
+    this.devices = devicesForNode(state.devices, node);
+    this.incomplete = state.incompletePools.some((placement) => placementMatches(placement, node));
+  }
+
+  /** Restores the usage. The chosen devices stay in the claims. */
+  run(): boolean {
+    try {
+      const found = this.allocate(0);
+      const chosen = found ? this.requests.map(({ claim }) => [...claim.chosen]) : [];
+      this.back(0);
+      this.requests.forEach(({ claim }, index) => { claim.chosen = chosen[index] ?? []; });
+      return found;
+    } catch (error) {
+      this.back(0);
+      // The selector may work for the devices of other nodes.
+      if (error instanceof DeviceSelectorError) return false;
+      throw error;
     }
-    if (budget.exhausted) return false;
-    const alternatives = requestAlternatives(requests[requestIndex]);
-    if (alternatives.length === 0) return false;
-    for (const alternative of alternatives) {
-      const className = alternative.request.deviceClassName;
-      if (typeof className !== "string") continue;
-      const deviceClass = state.deviceClassesByName.get(className);
-      if (deviceClass === undefined) continue;
-      for (const selectedDevices of deviceSelectionsForRequest(
-        alternative.request,
-        deviceClass,
-        state,
-        nodeName,
-        used,
-        usedInClaim,
-        capacityUsage,
-      )) {
-        budget.steps++;
-        if (budget.steps > budget.maxSteps) {
-          budget.exhausted = true;
-          return false;
-        }
-        const nextConstraintValues = new Map(selectedConstraintValues);
-        const nextDistinctAttributeValues = new Map([...selectedDistinctAttributeValues].map(([index, values]) =>
-          [index, new Set(values)]));
-        let constraintsMatch = true;
-        for (const device of selectedDevices) {
-          for (let constraintIndex = 0; constraintIndex < constraints.length; constraintIndex++) {
-            const constraint = constraints[constraintIndex];
-            if (constraint === undefined || !constraintApplies(constraint, alternative.requestName)) continue;
-            const value = matchAttributeValue(device, constraint.attributeName);
-            if (value === undefined) {
-              constraintsMatch = false;
-              break;
-            }
-            if (constraint.distinct) {
-              const previousValues = nextDistinctAttributeValues.get(constraintIndex) ?? new Set<string>();
-              if (previousValues.has(value)) {
-                constraintsMatch = false;
-                break;
-              }
-              previousValues.add(value);
-              nextDistinctAttributeValues.set(constraintIndex, previousValues);
-            } else {
-              const previousValue = nextConstraintValues.get(constraintIndex);
-              if (previousValue !== undefined && previousValue !== value) {
-                constraintsMatch = false;
-                break;
-              }
-              nextConstraintValues.set(constraintIndex, value);
-            }
-          }
-          if (!constraintsMatch) break;
-        }
-        if (!constraintsMatch) continue;
+  }
 
-        const nextCounterUsage = cloneCounterUsage(counterUsage);
-        const nextCapacityUsage = cloneCapacityUsage(capacityUsage);
-        const selectedCounterDeviceIds = [...new Set(selectedDevices.map((device) => device.id))]
-          .filter((deviceId) => !usedCounterDeviceIds.includes(deviceId) && !counterDeviceIds.includes(deviceId));
-        if (selectedCounterDeviceIds.some((deviceId) => !addDeviceCounterUsage(state, nextCounterUsage, deviceId))) continue;
-        const consumedByDevice = new Map<string, Map<string, CounterQuantity>>();
-        let capacityMatches = true;
-        for (const device of selectedDevices) {
-          const consumption = capacityConsumptionForRequest(device, alternative.request);
-          if (consumption === undefined || device.object.allowMultipleAllocations === true &&
-            !addDeviceCapacityUsage(nextCapacityUsage, device, consumption)) {
-            capacityMatches = false;
-            break;
-          }
-          if (device.object.allowMultipleAllocations === true) consumedByDevice.set(device.id, consumption);
-        }
-        if (!capacityMatches) continue;
+  private back(length: number): void {
+    while (this.undo.length > length) this.undo.pop()?.();
+  }
 
-        const adminAccess = alternative.request.adminAccess === true;
-        const blocking = adminAccess ? [] : selectedDevices
-          .filter((device) => device.object.allowMultipleAllocations !== true)
-          .map((device) => device.id);
-        const nextUsed = new Set(used);
-        for (const deviceId of blocking) nextUsed.add(deviceId);
-        const nextUsedInClaim = new Set(usedInClaim);
-        for (const device of selectedDevices) nextUsedInClaim.add(device.id);
-        const nextNodeNames = selectedNodeNames === undefined
-          ? new Set(selectedDevices[0]?.eligibleNodes ?? [])
-          : new Set(selectedNodeNames);
-        for (const device of selectedDevices.slice(1)) {
-          for (const eligibleNode of [...nextNodeNames]) {
-            if (!device.eligibleNodes.has(eligibleNode)) nextNodeNames.delete(eligibleNode);
-          }
-        }
-        const previousResultsLength = selectedResults.length;
-        for (const device of selectedDevices) {
-          selectedResults.push({
-            request: alternative.requestName,
-            driver: device.driver,
-            pool: device.pool,
-            device: device.name,
-            ...(adminAccess ? { adminAccess: true } : {}),
-            ...(device.object.allowMultipleAllocations === true ? {
-              shareID: randomUUID(),
-              ...(consumedByDevice.get(device.id)?.size === 0 ? {} : {
-                consumedCapacity: Object.fromEntries([...(consumedByDevice.get(device.id) ?? new Map())]
-                  .flatMap(([name, amount]) => {
-                    const quantity = counterQuantityString(amount);
-                    return quantity === undefined ? [] : [[name, quantity]];
-                  })),
-              }),
-            } : {}),
-            ...(array(alternative.request.tolerations).length === 0 ? {} : {
-              tolerations: structuredClone(alternative.request.tolerations),
-            }),
-          });
-        }
-        const previousBlockingLength = blockingDeviceIds.length;
-        const previousCounterLength = counterDeviceIds.length;
-        blockingDeviceIds.push(...blocking);
-        counterDeviceIds.push(...selectedCounterDeviceIds);
-        if (allocateRequest(
-          requestIndex + 1,
-          selectedResults,
-          blockingDeviceIds,
-          nextConstraintValues,
-          nextDistinctAttributeValues,
-          nextNodeNames,
-          nextUsed,
-          nextUsedInClaim,
-          nextCounterUsage,
-          counterDeviceIds,
-          nextCapacityUsage,
-        )) return true;
-        selectedResults.length = previousResultsLength;
-        blockingDeviceIds.length = previousBlockingLength;
-        counterDeviceIds.length = previousCounterLength;
-        if (budget.exhausted) return false;
-      }
+  private allocate(index: number): boolean {
+    const entry = this.requests[index];
+    if (entry === undefined) return true;
+    for (const { requestName, request } of requestAlternatives(entry.request)) {
+      const deviceClass = this.state.deviceClassesByName.get(String(request.deviceClassName));
+      const count = requestCount(request);
+      if (deviceClass === undefined || count === undefined) continue;
+      const choice: DeviceChoice = {
+        claim: entry.claim, requestName, request, classSelectors: record(deviceClass.spec)?.selectors,
+      };
+      const all = count === -1;
+      if (all && this.incomplete) continue;
+      const devices = all ? this.devices.filter((device) => this.selected(choice, device))
+        : count === 1 ? this.devices : this.devices.filter((device) => this.maySelect(choice, device));
+      const needed = all ? devices.length : count;
+      if (needed === 0 || entry.claim.chosen.length + needed > maxAllocationResults) continue;
+      if (this.choose(index, choice, devices, 0, needed)) return true;
     }
     return false;
-  };
+  }
 
-  return allocateRequest(
-    0,
-    [],
-    [],
-    new Map(),
-    new Map(),
-    undefined,
-    new Set(usedDevices),
-    new Set(),
-    initialCounterUsage,
-    [],
-    initialCapacityUsage,
-  );
+  private choose(index: number, choice: DeviceChoice, devices: AllocatableDevice[], start: number, count: number): boolean {
+    if (count === 0) return this.allocate(index + 1);
+    for (let position = start; position <= devices.length - count; position++) {
+      if (--this.steps < 0) return false;
+      const device = devices[position], length = this.undo.length;
+      if (device === undefined || !this.free(choice, device) || !this.selected(choice, device)) continue;
+      if (this.take(choice, device) && this.choose(index, choice, devices, position + 1, count - 1)) return true;
+      this.back(length);
+    }
+    return false;
+  }
+
+  private selected(choice: DeviceChoice, device: AllocatableDevice): boolean {
+    return celSelectorsMatch(choice.classSelectors, device) && celSelectorsMatch(choice.request.selectors, device);
+  }
+
+  // Selector errors only count for devices that the search gets to.
+  private maySelect(choice: DeviceChoice, device: AllocatableDevice): boolean {
+    if (!this.free(choice, device)) return false;
+    try {
+      return this.selected(choice, device);
+    } catch (error) {
+      if (error instanceof DeviceSelectorError) return true;
+      throw error;
+    }
+  }
+
+  private free({ claim, request }: DeviceChoice, device: AllocatableDevice): boolean {
+    if (!deviceTaintsTolerated(device.taints, request.tolerations)) return false;
+    if (device.object.allowMultipleAllocations === true) return true;
+    return !claim.devices.has(device.id) && (request.adminAccess === true || !this.usage.devices.has(device.id));
+  }
+
+  private take({ claim, requestName, request }: DeviceChoice, device: AllocatableDevice): boolean {
+    const consumed = capacityConsumptionForRequest(device, request);
+    if (consumed === undefined) return false;
+    for (const constraint of claim.constraints) {
+      if (!constraintApplies(constraint, requestName)) continue;
+      const value = matchAttributeValue(device, constraint.attributeName);
+      if (value === undefined || constraint.values.length > 0 && constraint.values.includes(value) === constraint.distinct) return false;
+      constraint.values.push(value);
+      this.undo.push(() => constraint.values.pop());
+    }
+    // Admin access ignores the allocations of a device and does not count as one.
+    if (request.adminAccess !== true && !this.use(device, consumed)) return false;
+    this.add(claim.devices, device.id);
+    claim.chosen.push({ device, requestName, request, consumed });
+    this.undo.push(() => claim.chosen.pop());
+    return true;
+  }
+
+  private use(device: AllocatableDevice, consumed: Map<string, CounterQuantity>): boolean {
+    if (!this.usage.counted.has(device.id)) {
+      const available = this.state.sharedCountersByPool.get(device.driver + "/" + device.pool);
+      for (const { counterSet, counters } of device.consumesCounters) {
+        for (const [name, amount] of counters) {
+          const limit = available?.get(counterSet)?.get(name);
+          if (limit === undefined ||
+            !this.addWithin(this.usage.counters, amountKey(device.driver, device.pool, counterSet, name), amount, limit)) return false;
+        }
+      }
+      this.add(this.usage.counted, device.id);
+    }
+    if (device.object.allowMultipleAllocations !== true) {
+      this.add(this.usage.devices, device.id);
+      return true;
+    }
+    for (const [name, amount] of consumed) {
+      const limit = device.capacities.get(name)?.value;
+      if (limit === undefined || !this.addWithin(this.usage.capacities, amountKey(device.id, name), amount, limit)) return false;
+    }
+    return true;
+  }
+
+  private add(set: Set<string>, value: string): void {
+    if (set.has(value)) return;
+    set.add(value);
+    this.undo.push(() => set.delete(value));
+  }
+
+  private addWithin(usage: AmountUsage, key: string, amount: CounterQuantity, limit: CounterQuantity): boolean {
+    const previous = usage.get(key), total = addCounterQuantities(previous, amount);
+    if (counterQuantityExceeds(total, limit)) return false;
+    usage.set(key, total);
+    this.undo.push(() => { if (previous === undefined) usage.delete(key); else usage.set(key, previous); });
+    return true;
+  }
 }
 
-function nodeSelectorForNames(nodeNames: Set<string>): RecordValue | undefined {
-  const values = [...nodeNames].sort();
-  if (values.length === 0) return undefined;
+function consumedCapacity(consumed: Map<string, CounterQuantity>): RecordValue {
+  return Object.fromEntries([...consumed].flatMap(([name, amount]) => {
+    const quantity = counterQuantityString(amount);
+    return quantity === undefined ? [] : [[name, quantity]];
+  }));
+}
+
+function allocationResult({ device, requestName, request, consumed }: ChosenDevice): RecordValue {
+  const { bindingConditions, bindingFailureConditions } = device.object;
   return {
-    nodeSelectorTerms: [{
-      matchFields: [{ key: "metadata.name", operator: "In", values }],
-    }],
+    request: requestName,
+    driver: device.driver,
+    pool: device.pool,
+    device: device.name,
+    ...(request.adminAccess === true ? { adminAccess: true } : {}),
+    ...(device.object.allowMultipleAllocations === true ? {
+      shareID: randomUUID(),
+      ...(consumed.size === 0 ? {} : { consumedCapacity: consumedCapacity(consumed) }),
+    } : {}),
+    ...(array(request.tolerations).length === 0 ? {} : { tolerations: structuredClone(request.tolerations) }),
+    ...(array(bindingConditions).length === 0 ? {} : { bindingConditions: structuredClone(bindingConditions) }),
+    ...(array(bindingFailureConditions).length === 0 ? {} : { bindingFailureConditions: structuredClone(bindingFailureConditions) }),
   };
+}
+
+// The parameters for the drivers: those of the used classes first, then those of the claim.
+function allocationConfig({ claim, chosen }: ClaimSearch, state: DynamicResourceAllocationState): RecordValue[] {
+  const devices = record(record(claim.spec)?.devices);
+  const names = new Set(chosen.map(({ requestName }) => requestName));
+  const result: RecordValue[] = [];
+  for (const rawRequest of array(devices?.requests)) {
+    const used = requestAlternatives(rawRequest).find(({ requestName }) => names.has(requestName));
+    if (used === undefined) continue;
+    for (const config of array(record(state.deviceClassesByName.get(String(used.request.deviceClassName))?.spec)?.config)) {
+      result.push({ ...structuredClone(record(config)), source: "FromClass" });
+    }
+  }
+  for (const rawConfig of array(devices?.config)) {
+    const requests = array(record(rawConfig)?.requests);
+    if (requests.length > 0 && !requests.some((name) => typeof name === "string" && (!name.includes("/") || names.has(name)))) continue;
+    result.push({ ...structuredClone(record(rawConfig)), source: "FromClaim" });
+  }
+  return result;
+}
+
+function nodeNameSelector(name: string): RecordValue {
+  return { nodeSelectorTerms: [{ matchFields: [{ key: "metadata.name", operator: "In", values: [name] }] }] };
+}
+
+// Undefined when every node can use the devices.
+function allocationNodeSelector(chosen: ChosenDevice[], nodeName: string): RecordValue | undefined {
+  const term: { matchExpressions: unknown[]; matchFields: unknown[] } = { matchExpressions: [], matchFields: [] };
+  for (const { device } of chosen) {
+    if (device.placement.nodeName !== undefined || device.object.bindsToNode === true) return nodeNameSelector(nodeName);
+    const selected = record(array(record(device.placement.nodeSelector)?.nodeSelectorTerms)[0]);
+    for (const key of ["matchExpressions", "matchFields"] as const) {
+      for (const requirement of array(selected?.[key])) {
+        if (!term[key].some((other) => JSON.stringify(other) === JSON.stringify(requirement))) term[key].push(structuredClone(requirement));
+      }
+    }
+  }
+  const requirements = Object.entries(term).filter(([, entries]) => entries.length > 0);
+  return requirements.length === 0 ? undefined : { nodeSelectorTerms: [Object.fromEntries(requirements)] };
 }
 
 function claimReferenceName(pod: KubernetesObject, reference: RecordValue): string | undefined {
@@ -1091,16 +1078,50 @@ function claimReferenceName(pod: KubernetesObject, reference: RecordValue): stri
   return typeof status?.resourceClaimName === "string" ? status.resourceClaimName : undefined;
 }
 
-function podClaimKeys(pod: KubernetesObject): Set<string> {
-  const namespace = objectNamespace(pod);
-  const keys = new Set(array(record(pod.spec)?.resourceClaims).flatMap((rawReference) => {
-    const reference = record(rawReference);
-    const claimName = reference === undefined ? undefined : claimReferenceName(pod, reference);
-    return claimName === undefined ? [] : [objectKey(namespace, claimName)];
-  }));
-  const extendedClaimName = record(record(pod.status)?.extendedResourceClaimStatus)?.resourceClaimName;
-  if (typeof extendedClaimName === "string") keys.add(objectKey(namespace, extendedClaimName));
-  return keys;
+interface PlannedClaim {
+  claim: KubernetesObject;
+  search?: ClaimSearch;
+  generatedExtendedResourceClaim?: true;
+  requestMappings?: RecordValue[];
+}
+
+// Undefined when the claim cannot be allocated on any node.
+function claimSearch(claim: KubernetesObject, state: DynamicResourceAllocationState): ClaimSearch | undefined {
+  const devices = record(record(claim.spec)?.devices);
+  const constraints = matchAttributeConstraints(devices?.constraints);
+  if (constraints === undefined || array(devices?.requests).some((request) => {
+    const alternatives = requestAlternatives(request);
+    return alternatives.length === 0 || alternatives.some((alternative) =>
+      !state.deviceClassesByName.has(String(alternative.request.deviceClassName)));
+  })) return undefined;
+  return { claim, constraints, devices: new Set(), chosen: [] };
+}
+
+function claimReservations(claim: KubernetesObject): RecordValue[] {
+  return array(record(claim.status)?.reservedFor).map(record)
+    .filter((reservation): reservation is RecordValue => reservation !== undefined);
+}
+
+function bindingDeadline(claim: KubernetesObject): number {
+  const allocated = Date.parse(String(claimAllocation(claim)?.allocationTimestamp));
+  return Number.isNaN(allocated) ? Infinity : allocated + bindingTimeoutSeconds * 1_000;
+}
+
+// Devices with binding conditions, such as devices of a fabric, can be used after the driver has attached them.
+function bindingState(claim: KubernetesObject): "ready" | "waiting" | "failed" {
+  const statuses = array(record(claim.status)?.devices).map(record);
+  let ready = true;
+  for (const rawResult of array(record(claimAllocation(claim)?.devices)?.results)) {
+    const result = record(rawResult), wanted = array(result?.bindingConditions);
+    if (wanted.length === 0) continue;
+    const status = statuses.find((entry) => entry?.driver === result?.driver && entry?.pool === result?.pool &&
+      entry?.device === result?.device && entry?.shareID === result?.shareID);
+    const conditions = array(status?.conditions).map(record);
+    const met = (type: unknown): boolean => conditions.some((condition) => condition?.type === type && condition?.status === "True");
+    if (array(result?.bindingFailureConditions).some(met)) return "failed";
+    if (!wanted.every(met)) ready = false;
+  }
+  return ready ? "ready" : bindingDeadline(claim) < Date.now() ? "failed" : "waiting";
 }
 
 function podContainers(pod: KubernetesObject): Array<{ container: RecordValue; index: number; init: boolean }> {
@@ -1233,6 +1254,20 @@ function extendedResourceClaimRequests(
   return { requests, mappings };
 }
 
+// The newest class provides a name that several classes claim, then the first by name.
+function extendedResourceClasses(deviceClasses: Map<string, KubernetesObject>): Map<string, KubernetesObject> {
+  const result = new Map<string, KubernetesObject>();
+  const created = (deviceClass: KubernetesObject): number => Date.parse(String(deviceClass.metadata.creationTimestamp)) || 0;
+  for (const [name, deviceClass] of [...deviceClasses].sort(([left], [right]) => left < right ? -1 : 1)) {
+    result.set(implicitDeviceClassResourcePrefix + name, deviceClass);
+    const resourceName = record(deviceClass.spec)?.extendedResourceName;
+    if (typeof resourceName !== "string" || !isDraExtendedResourceName(resourceName)) continue;
+    const current = result.get(resourceName);
+    if (current === undefined || created(deviceClass) > created(current)) result.set(resourceName, deviceClass);
+  }
+  return result;
+}
+
 function nodeExtendedResourceClasses(
   pod: KubernetesObject,
   node: KubernetesObject,
@@ -1250,7 +1285,7 @@ function nodeExtendedResourceClasses(
   const result = new Map<string, KubernetesObject>();
   for (const resourceName of requestedNames) {
     const deviceClass = state.deviceClassesByExtendedResourceName.get(resourceName);
-    if (deviceClass === undefined || deviceClass === null) continue;
+    if (deviceClass === undefined) continue;
     const advertised = parseResourceQuantity(allocatable[resourceName], resourceName) ?? 0n;
     if (advertised > 0n) continue;
     result.set(resourceName, deviceClass);
@@ -1279,53 +1314,45 @@ export class DynamicResourceAllocator {
   }
 
   watchedResources(): ResourceDefinition[] {
-    return [
-      this.claimResource,
-      this.registry.getByPlural("deviceclasses", "resource.k8s.io", "v1"),
-      this.registry.getByPlural("resourceslices", "resource.k8s.io", "v1"),
-      this.registry.getByPlural("devicetaintrules", "resource.k8s.io", "v1"),
-    ].filter((resource): resource is ResourceDefinition => resource !== undefined);
+    return this.stateResources().filter((resource): resource is ResourceDefinition => resource !== undefined);
   }
 
-  async listState(nodes: KubernetesObject[]): Promise<DynamicResourceAllocationState> {
-    const claimResource = this.claimResource;
-    const classResource = this.registry.getByPlural("deviceclasses", "resource.k8s.io", "v1");
-    const sliceResource = this.registry.getByPlural("resourceslices", "resource.k8s.io", "v1");
-    const taintRuleResource = this.registry.getByPlural("devicetaintrules", "resource.k8s.io", "v1");
-    const [claimsResult, classesResult, slicesResult, taintRulesResult] = await Promise.all([
-      claimResource === undefined ? Promise.resolve(undefined) : this.store.list(claimResource),
-      classResource === undefined ? Promise.resolve(undefined) : this.store.list(classResource),
-      sliceResource === undefined ? Promise.resolve(undefined) : this.store.list(sliceResource),
-      taintRuleResource === undefined ? Promise.resolve(undefined) : this.store.list(taintRuleResource),
-    ]);
-    const claims = claimsResult?.items ?? [];
+  async listState(): Promise<DynamicResourceAllocationState> {
+    const [claims, classes, slices, taintRules] = await Promise.all(this.stateResources().map(async (resource) =>
+      resource === undefined ? [] : (await this.store.list(resource)).items));
+    return this.stateFrom(claims ?? [], classes ?? [], slices ?? [], taintRules ?? []);
+  }
+
+  /** The claims, device classes, slices and taint rules, in the order stateFrom takes them. */
+  stateResources(): Array<ResourceDefinition | undefined> {
+    return [this.claimResource, ...["deviceclasses", "resourceslices", "devicetaintrules"]
+      .map((plural) => this.registry.getByPlural(plural, "resource.k8s.io", "v1"))];
+  }
+
+  stateFrom(
+    claims: Iterable<KubernetesObject>, classes: KubernetesObject[], slices: KubernetesObject[], taintRules: KubernetesObject[],
+  ): DynamicResourceAllocationState {
     const deviceClassesByName = new Map<string, KubernetesObject>();
-    for (const deviceClass of classesResult?.items ?? []) {
+    for (const deviceClass of classes) {
       const name = objectName(deviceClass);
       if (name !== undefined && deviceClass.metadata.deletionTimestamp === undefined) {
         deviceClassesByName.set(name, deviceClass);
       }
     }
-    const deviceClassesByExtendedResourceName = new Map<string, KubernetesObject | null>();
-    for (const deviceClass of deviceClassesByName.values()) {
-      const resourceName = deviceClassExtendedResourceName(deviceClass);
-      if (resourceName === undefined || !isDraExtendedResourceName(resourceName)) continue;
-      if (deviceClassesByExtendedResourceName.has(resourceName)) {
-        deviceClassesByExtendedResourceName.set(resourceName, null);
-      } else {
-        deviceClassesByExtendedResourceName.set(resourceName, deviceClass);
-      }
+    const deviceClassesByExtendedResourceName = extendedResourceClasses(deviceClassesByName);
+    const allocatable = allocatableDevices(slices, taintRules);
+    const claimsByKey = new ClaimMap();
+    for (const claim of claims) {
+      const name = objectName(claim);
+      if (name !== undefined) claimsByKey.set(objectKey(objectNamespace(claim), name), claim);
     }
-    const allocatable = allocatableDevices(slicesResult?.items ?? [], taintRulesResult?.items ?? [], nodes);
     return {
-      claimsByKey: new Map(claims.flatMap((claim) => {
-        const name = objectName(claim);
-        return name === undefined ? [] : [[objectKey(objectNamespace(claim), name), claim] as const];
-      })),
+      claimsByKey,
       deviceClassesByName,
       deviceClassesByExtendedResourceName,
       devices: allocatable.devices,
       devicesById: new Map(allocatable.devices.map((device) => [device.id, device])),
+      incompletePools: allocatable.incompletePools,
       sharedCountersByPool: allocatable.sharedCountersByPool,
     };
   }
@@ -1347,11 +1374,8 @@ export class DynamicResourceAllocator {
     const nodeName = objectName(node);
     if (nodeName === undefined) return undefined;
 
-    const claimsToAllocate: Array<{
-      claim: KubernetesObject;
-      generatedExtendedResourceClaim?: true;
-      requestMappings?: RecordValue[];
-    }> = [];
+    const entries: PlannedClaim[] = [];
+    const podUid = pod.metadata.uid;
     const seenClaims = new Set<string>();
     for (const reference of references) {
       const claimName = claimReferenceName(pod, reference);
@@ -1361,7 +1385,16 @@ export class DynamicResourceAllocator {
       seenClaims.add(key);
       const claim = state.claimsByKey.get(key);
       if (claim === undefined || claim.metadata.deletionTimestamp !== undefined) return undefined;
-      claimsToAllocate.push({ claim });
+      const allocation = claimAllocation(claim), reservations = claimReservations(claim);
+      if (reservations.length >= maxReservations && !reservations.some((reservation) => reservation.uid === podUid)) return undefined;
+      if (allocation !== undefined) {
+        if (!nodeSelectorMatches(allocation.nodeSelector, node) || bindingState(claim) === "failed") return undefined;
+        entries.push({ claim });
+        continue;
+      }
+      const search = claimSearch(claim, state);
+      if (search === undefined) return undefined;
+      entries.push({ claim, search });
     }
 
     if (extendedClasses.size > 0) {
@@ -1378,102 +1411,102 @@ export class DynamicResourceAllocator {
           },
           spec: { devices: { requests: generated.requests } },
         };
-        claimsToAllocate.push({
-          claim,
-          generatedExtendedResourceClaim: true,
-          requestMappings: generated.mappings,
-        });
+        const search = claimSearch(claim, state);
+        if (search === undefined) return undefined;
+        entries.push({ claim, search, generatedExtendedResourceClaim: true, requestMappings: generated.mappings });
       }
     }
 
-    const ownClaimKeys = podClaimKeys(pod);
-    const usedDevices = new Set<string>();
-    const usedCounterDeviceIds: string[] = [];
-    const capacityUsage: CapacityUsage = new Map();
-    for (const [key, claim] of state.claimsByKey) {
-      if (ownClaimKeys.has(key)) continue;
-      const allocation = record(record(claim.status)?.allocation);
-      if (allocation !== undefined) {
-        if (!addAllocationToPlanningState(state, allocation, usedDevices, capacityUsage, usedCounterDeviceIds)) {
-          return undefined;
-        }
-      }
+    const requests = entries.flatMap(({ search }) => search === undefined ? [] :
+      array(record(record(search.claim.spec)?.devices)?.requests).map((request) => ({ claim: search, request })));
+    if (requests.length > 0) {
+      // An allocation for extended resources from an earlier attempt is replaced.
+      const ownName = record(record(pod.status)?.extendedResourceClaimStatus)?.resourceClaimName;
+      const ownKey = typeof ownName === "string" ? objectKey(namespace, ownName) : undefined;
+      const usage = state.claimsByKey instanceof ClaimMap && (ownKey === undefined || !state.claimsByKey.has(ownKey))
+        ? state.claimsByKey.usageOf(state.devicesById) : usageOfClaims(state.claimsByKey, state.devicesById, ownKey);
+      if (!new DeviceSearch(state, node, usage, requests).run()) return undefined;
     }
-    const uniqueUsedCounterDeviceIds = [...new Set(usedCounterDeviceIds)];
-
-    const budget: AllocationSearchBudget = { steps: 0, maxSteps: 100_000, exhausted: false };
-    const allocateNextClaim = (
-      claimIndex: number,
-      allocatedDevices: Set<string>,
-      allocatedCounterDeviceIds: string[],
-      allocatedCapacityUsage: CapacityUsage,
-      plans: DynamicResourceClaimPlan[],
-    ): DynamicResourceClaimPlan[] | undefined => {
-      if (claimIndex >= claimsToAllocate.length) return plans;
-      const entry = claimsToAllocate[claimIndex];
-      if (entry === undefined) return undefined;
-      const currentAllocation = record(record(entry.claim.status)?.allocation);
-      if (currentAllocation !== undefined) {
-        if (!nodeSelectorMatches(currentAllocation.nodeSelector, node)) return undefined;
-        const nextDevices = new Set(allocatedDevices);
-        const nextCapacityUsage = cloneCapacityUsage(allocatedCapacityUsage);
-        const nextCounterDeviceIds = [...allocatedCounterDeviceIds];
-        if (!addAllocationToPlanningState(state, currentAllocation, nextDevices, nextCapacityUsage, nextCounterDeviceIds)) {
-          return undefined;
-        }
-        return allocateNextClaim(
-          claimIndex + 1,
-          nextDevices,
-          [...new Set(nextCounterDeviceIds)],
-          nextCapacityUsage,
-          [...plans, { claim: entry.claim, nodeName }],
-        );
-      }
-
-      const deviceSpec = record(record(entry.claim.spec)?.devices) ?? {};
-      const constraints = matchAttributeConstraints(deviceSpec.constraints);
-      if (constraints === undefined) return undefined;
-      let completedPlans: DynamicResourceClaimPlan[] | undefined;
-      const found = allocateClaimWithBacktracking(
-        state,
+    return entries.map(({ search, ...plan }) => {
+      if (search === undefined) return { ...plan, nodeName };
+      const config = allocationConfig(search, state), nodeSelector = allocationNodeSelector(search.chosen, nodeName);
+      return {
+        ...plan,
         nodeName,
-        allocatedDevices,
-        allocatedCounterDeviceIds,
-        allocatedCapacityUsage,
-        array(deviceSpec.requests),
-        constraints,
-        budget,
-        (allocation) => {
-          const nextDevices = new Set(allocatedDevices);
-          for (const deviceId of allocation.deviceIds) nextDevices.add(deviceId);
-          const nextCounterDeviceIds = [...new Set([...allocatedCounterDeviceIds, ...allocation.counterDeviceIds])];
-          const nextCapacityUsage = cloneCapacityUsage(allocatedCapacityUsage);
-          if (!addAllocationCapacityUsage(state, nextCapacityUsage, allocation.allocation)) return false;
-          const plan: DynamicResourceClaimPlan = {
-            claim: entry.claim,
-            allocation: allocation.allocation,
-            nodeName,
-            ...(entry.generatedExtendedResourceClaim === true ? {
-              generatedExtendedResourceClaim: true,
-              requestMappings: entry.requestMappings ?? [],
-            } : {}),
-          };
-          const remainingPlans = allocateNextClaim(
-            claimIndex + 1,
-            nextDevices,
-            nextCounterDeviceIds,
-            nextCapacityUsage,
-            [...plans, plan],
-          );
-          if (remainingPlans === undefined) return false;
-          completedPlans = remainingPlans;
-          return true;
+        allocation: {
+          devices: { results: search.chosen.map(allocationResult), ...(config.length === 0 ? {} : { config }) },
+          ...(nodeSelector === undefined ? {} : { nodeSelector }),
         },
-      );
-      return found ? completedPlans : undefined;
-    };
+      };
+    });
+  }
 
-    return allocateNextClaim(0, usedDevices, uniqueUsedCounterDeviceIds, capacityUsage, []);
+  /** Whether the drivers have prepared the reserved devices as far as binding needs it. */
+  readyToBind(plans: DynamicResourceClaimPlan[], state: DynamicResourceAllocationState): { ready: boolean; seconds: number } {
+    let seconds = bindingTimeoutSeconds;
+    let ready = true;
+    for (const { claim, generatedExtendedResourceClaim } of plans) {
+      // Extended resources get a new claim for each attempt, which could never become ready.
+      if (generatedExtendedResourceClaim === true) continue;
+      const current = state.claimsByKey.get(objectKey(objectNamespace(claim), objectName(claim) ?? ""));
+      if (current === undefined || bindingState(current) === "ready") continue;
+      ready = false;
+      seconds = Math.min(seconds, Math.max(1, Math.ceil((bindingDeadline(current) - Date.now()) / 1_000)));
+    }
+    return { ready, seconds };
+  }
+
+  /** Gives back the claims that a Pod reserved before its binding failed. Their allocation stays, as upstream. */
+  async release(pod: KubernetesObject, plans: DynamicResourceClaimPlan[], state: DynamicResourceAllocationState): Promise<void> {
+    for (const { claim, generatedExtendedResourceClaim } of plans) {
+      if (generatedExtendedResourceClaim === true) await this.cleanupStaleExtendedResourceClaim(pod, state);
+      else await this.updateClaimStatus(claim, state, (status, reservations) => {
+        const remaining = reservations.filter((reservation) => reservation.uid !== pod.metadata.uid);
+        return remaining.length === reservations.length ? undefined : { ...status, reservedFor: remaining };
+      });
+    }
+  }
+
+  /**
+   * Drops the allocation of one claim that keeps the Pod off a node and that no other Pod uses.
+   * Otherwise a Pod whose binding failed could only ever run on the node of that attempt.
+   */
+  async deallocateUnavailable(pod: KubernetesObject, state: DynamicResourceAllocationState, nodes: KubernetesObject[]): Promise<boolean> {
+    for (const rawReference of array(record(pod.spec)?.resourceClaims)) {
+      const name = claimReferenceName(pod, record(rawReference) ?? {});
+      const claim = name === undefined ? undefined : state.claimsByKey.get(objectKey(objectNamespace(pod), name));
+      const allocation = claimAllocation(claim);
+      if (claim === undefined || allocation === undefined || bindingState(claim) !== "failed" &&
+        nodes.every((node) => nodeSelectorMatches(allocation.nodeSelector, node))) continue;
+      if (await this.updateClaimStatus(claim, state, (status, reservations) => {
+        if (status.allocation === undefined || reservations.some((reservation) => reservation.uid !== pod.metadata.uid)) return undefined;
+        const rest = { ...status };
+        for (const key of ["allocation", "reservedFor", "devices"]) delete rest[key];
+        return rest;
+      })) return true;
+    }
+    return false;
+  }
+
+  private async updateClaimStatus(
+    claim: KubernetesObject, state: DynamicResourceAllocationState,
+    change: (status: RecordValue, reservations: RecordValue[]) => RecordValue | undefined,
+  ): Promise<boolean> {
+    const claimResource = this.claimResource, name = objectName(claim), namespace = objectNamespace(claim);
+    if (claimResource === undefined || name === undefined) return false;
+    for (let attempt = 0; ; attempt++) {
+      const latest = await this.store.get(claimResource, namespace, name);
+      if (latest === undefined || latest.metadata.uid !== claim.metadata.uid) return false;
+      const status = change(record(latest.status) ?? {}, claimReservations(latest));
+      if (status === undefined) return false;
+      try {
+        const saved = await this.store.update(claimResource, { ...latest, status }, latest.metadata.resourceVersion);
+        state.claimsByKey.set(objectKey(namespace, name), saved);
+        return true;
+      } catch (error) {
+        if (attempt >= 4 || !(error instanceof ApiError) || error.reason !== "Conflict") throw error;
+      }
+    }
   }
 
   async cleanupStaleExtendedResourceClaim(
@@ -1537,6 +1570,7 @@ export class DynamicResourceAllocator {
     const operations: StoreTransactionOperation[] = [];
     const updatedClaims: Array<{ key: string; operationIndex: number }> = [];
     const generatedPlans = plans.filter((plan) => plan.generatedExtendedResourceClaim === true);
+    const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
     if (generatedPlans.length > 1) throw new Error("a Pod can have only one generated extended ResourceClaim");
 
     for (const plan of plans) {
@@ -1555,12 +1589,11 @@ export class DynamicResourceAllocator {
       if (existingAllocation === undefined && plan.allocation === undefined) {
         throw new ApiError("Conflict", `ResourceClaim ${claimName} lost its allocation before Pod binding`);
       }
-      const currentReservations = array(status.reservedFor).map(record)
-        .filter((reservation): reservation is RecordValue => reservation !== undefined);
+      const currentReservations = claimReservations(latest);
       const nextReservations = currentReservations.some((reservation) => reservation.uid === podUid)
         ? currentReservations
         : [...currentReservations, { resource: "pods", name: podName, uid: podUid }];
-      if (nextReservations.length > 256) {
+      if (nextReservations.length > maxReservations) {
         throw new ApiError("Invalid", `ResourceClaim ${claimName} has reached its reservation limit`);
       }
       if (existingAllocation !== undefined && nextReservations.length === currentReservations.length) {
@@ -1572,9 +1605,7 @@ export class DynamicResourceAllocator {
       const updated = structuredClone(latest);
       updated.status = {
         ...status,
-        ...(existingAllocation === undefined && plan.allocation === undefined ? {} : {
-          allocation: existingAllocation ?? plan.allocation,
-        }),
+        allocation: { allocationTimestamp: now, ...existingAllocation ?? plan.allocation },
         reservedFor: nextReservations,
       };
       updatedClaims.push({
@@ -1593,7 +1624,6 @@ export class DynamicResourceAllocator {
       const base = `${podName}-extended-resources`.slice(0, 240).replace(/[.-]+$/g, "");
       const prefix = base + "-";
       const claimName = prefix + randomUUID().replaceAll("-", "").slice(0, 10);
-      const now = new Date().toISOString();
       const claim: KubernetesObject = {
         apiVersion: claimResource.apiVersion,
         kind: claimResource.kind,
@@ -1613,7 +1643,7 @@ export class DynamicResourceAllocator {
         },
         spec: structuredClone(record(generatedPlan.claim.spec) ?? {}),
         status: {
-          allocation: structuredClone(generatedPlan.allocation),
+          allocation: { allocationTimestamp: now, ...structuredClone(generatedPlan.allocation) },
           reservedFor: [{ resource: "pods", name: podName, uid: podUid }],
         },
       };

@@ -4,6 +4,7 @@ import {
   buildFamilyPlan, parseIpCidr, runCommand, ServiceHealthCheckServer,
   type FamilyPlan, type IpCidr, type IpFamily,
 } from "./service-proxy.js";
+import { assertNetfilterRules } from "./host-address.js";
 
 const tableName = "kubernetes_typescript";
 const chainPattern = "KTS-[A-Z0-9-]+";
@@ -92,6 +93,7 @@ function nftPlan(plan: FamilyPlan): NftPlan {
   };
   for (const [prefix, source] of [["n-", plan.nat], ["f-", plan.filter]] as const) {
     for (const [name, rules] of source) {
+      assertNetfilterRules(name, rules);
       const result: string[] = [];
       const serviceEntries = new Map<string, string>();
       const nodePortEntries = new Map<string, string>();
@@ -203,7 +205,7 @@ export class LinuxNftablesServiceProxyBackend {
         }
         this.staleChains.set(family, stale);
         const script = renderNftablesUpdate(plan, state, retained);
-        if (script !== "") await runCommand(this.binary, ["--file", "-"], { input: script, signal });
+        if (script !== "") await runCommand(this.binary, ["--file", "-"], { input: script, inputFromFile: true, signal });
       }
       if (signal.aborted) return;
       await this.healthChecks.sync(services, endpointSlices, nodeName);

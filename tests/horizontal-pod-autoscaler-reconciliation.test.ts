@@ -5,6 +5,7 @@ import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.
 import type { KubernetesObject } from "../src/api/types.js";
 import { HorizontalPodAutoscalerController } from "../src/cluster/horizontal-pod-autoscaler-controller.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
+import type { ObjectStore } from "../src/storage/object-store.js";
 
 async function fixture(options: ConstructorParameters<typeof HorizontalPodAutoscalerController>[2] = {}) {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
@@ -77,7 +78,7 @@ async function fixture(options: ConstructorParameters<typeof HorizontalPodAutosc
 }
 
 function condition(object: KubernetesObject, type: string) {
-  return (object.status?.conditions as Array<{ type: string; status: string; reason: string }>).find((entry) => entry.type === type);
+  return (object.status?.conditions as Array<{ type: string; status: string; reason: string; message?: string }>).find((entry) => entry.type === type);
 }
 
 test("autoscaling updates the target and observes scale-up policy periods", async (context) => {
@@ -221,6 +222,91 @@ test("missing Pod metrics dampen scaling and missing requests are reported", asy
     const pod = (await f.store.get(f.pods, "test", "web-1"))!;
     await f.store.update(f.pods, { ...pod, spec: { containers: [{ name: "app" }] } });
     await assert.rejects(f.reconcile(), /missing cpu request/);
+  } finally { await f.store.close(); }
+});
+
+test("resource metrics skip terminal Pods and account for pending or missing samples", async () => {
+  const f = await fixture();
+  const tolerances = { up: { numerator: 0n, denominator: 1n }, down: { numerator: 0n, denominator: 1n } };
+  const pod = (name: string, phase: string, deletionTimestamp?: string): KubernetesObject => ({
+    apiVersion: "v1",
+    kind: "Pod",
+    metadata: { name, namespace: "test", ...(deletionTimestamp === undefined ? {} : { deletionTimestamp }) },
+    status: { phase },
+  });
+  const running = pod("running", "Running");
+  const metrics = new Map<string, KubernetesObject>([["test/running", {
+    apiVersion: "metrics.k8s.io/v1beta1",
+    kind: "PodMetrics",
+    metadata: { name: "running", namespace: "test" },
+    containers: [{ name: "app", usage: { memory: "200Mi" } }],
+  }]]);
+  try {
+    const pending = await f.internal.calculateMetric({ type: "Resource", resource: {
+      name: "memory", target: { averageValue: "100Mi" },
+    } }, [running, pod("failed", "Failed"), pod("deleting", "Running", "2025-01-01T00:00:00Z"), pod("pending", "Pending")],
+    metrics, 2, 2, "test", "", tolerances) as { desiredReplicas: number };
+    assert.equal(pending.desiredReplicas, 2);
+
+    const missing = await f.internal.calculateMetric({ type: "Resource", resource: {
+      name: "memory", target: { averageValue: "300Mi" },
+    } }, [running, pod("no-sample", "Running")], metrics, 2, 2, "test", "", tolerances) as { desiredReplicas: number };
+    assert.equal(missing.desiredReplicas, 2);
+
+    const cpuReady: KubernetesObject = {
+      apiVersion: "v1", kind: "Pod", metadata: { name: "cpu-ready", namespace: "test" },
+      status: { phase: "Running", startTime: "2020-01-01T00:00:00Z",
+        conditions: [{ type: "Ready", status: "True", lastTransitionTime: "2020-01-01T00:00:01Z" }] },
+    };
+    const cpuMissingStart: KubernetesObject = {
+      apiVersion: "v1", kind: "Pod", metadata: { name: "cpu-missing-start", namespace: "test" },
+      status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] },
+    };
+    const cpuMetrics = new Map<string, KubernetesObject>([
+      ["test/cpu-ready", {
+        apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: { name: "cpu-ready", namespace: "test" },
+        containers: [{ name: "app", usage: { cpu: "200m" } }], timestamp: "2025-01-01T00:00:00Z", window: "1m",
+      }],
+      ["test/cpu-missing-start", {
+        apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: { name: "cpu-missing-start", namespace: "test" },
+        containers: [{ name: "app", usage: { cpu: "200m" } }], timestamp: "2025-01-01T00:00:00Z", window: "1m",
+      }],
+    ]);
+    const cpu = await f.internal.calculateMetric({ type: "Resource", resource: {
+      name: "cpu", target: { averageValue: "100m" },
+    } }, [cpuReady, cpuMissingStart], cpuMetrics, 2, 2, "test", "", tolerances) as { desiredReplicas: number };
+    assert.equal(cpu.desiredReplicas, 2);
+
+    const withRestartableInit: KubernetesObject = {
+      apiVersion: "v1", kind: "Pod", metadata: { name: "restartable-init", namespace: "test" },
+      spec: {
+        containers: [{ name: "app", resources: { requests: { cpu: "500m" } } }],
+        initContainers: [{ name: "sidecar", restartPolicy: "Always", resources: { requests: { cpu: "100m" } } }],
+      },
+      status: { phase: "Running", startTime: "2020-01-01T00:00:00Z",
+        conditions: [{ type: "Ready", status: "True", lastTransitionTime: "2020-01-01T00:00:01Z" }] },
+    };
+    const initMetrics = new Map<string, KubernetesObject>([["test/restartable-init", {
+      apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: { name: "restartable-init", namespace: "test" },
+      containers: [{ name: "app", usage: { cpu: "300m" } }],
+    }]]);
+    const utilization = await f.internal.calculateMetric({ type: "Resource", resource: {
+      name: "cpu", target: { averageUtilization: 60 },
+    } }, [withRestartableInit], initMetrics, 1, 1, "test", "", tolerances) as { desiredReplicas: number };
+    assert.equal(utilization.desiredReplicas, 1);
+  } finally { await f.store.close(); }
+});
+
+test("scale target references resolve default API versions for built-in workloads", async () => {
+  const f = await fixture();
+  const resolve = (reference: Record<string, unknown>) =>
+    (f.internal as unknown as { scaleTarget(value: Record<string, unknown>): Promise<{ kind: string } | undefined> })
+      .scaleTarget(reference);
+  try {
+    assert.equal((await resolve({ kind: "ReplicationController" }))?.kind, "ReplicationController");
+    assert.equal((await resolve({ kind: "Deployment" }))?.kind, "Deployment");
+    assert.equal(await resolve({ kind: "Deployment", apiVersion: "apps/v1/extra" }), undefined);
+    assert.equal(await resolve({ kind: "" }), undefined);
   } finally { await f.store.close(); }
 });
 
@@ -412,9 +498,9 @@ test("scale update failures preserve the previous replica recommendation", async
   try {
     const autoscaler = await f.createAutoscaler({ minReplicas: 3 });
     const update = f.store.update.bind(f.store);
-    context.mock.method(f.store, "update", async (...args: Parameters<typeof f.store.update>) => {
+    context.mock.method(f.store, "update", async (...args: Parameters<ObjectStore["update"]>) => {
       if (args[0] === f.deployments && args[3]?.subresource === "scale") throw new Error("scale update unavailable");
-      return update(...args);
+      return update(args[0], args[1], args[2]);
     });
     const error = await f.reconcile().catch((caught: unknown) => caught);
     assert.match(String(error), /scale update unavailable/);
@@ -431,13 +517,13 @@ test("scale updates retry conflicts against the latest target", async (context) 
     await f.createAutoscaler({ minReplicas: 3 });
     const update = f.store.update.bind(f.store);
     let attempts = 0;
-    context.mock.method(f.store, "update", async (...args: Parameters<typeof f.store.update>) => {
+    context.mock.method(f.store, "update", async (...args: Parameters<ObjectStore["update"]>) => {
       if (args[0] === f.deployments && args[3]?.subresource === "scale" && ++attempts === 1) {
         const latest = await f.getDeployment();
         await update(f.deployments, { ...latest, metadata: { ...latest.metadata, labels: { revision: "new" } } });
         throw new ApiError("Conflict", "target changed");
       }
-      return update(...args);
+      return update(args[0], args[1], args[2]);
     });
     await f.reconcile();
     const target = await f.getDeployment();
@@ -670,7 +756,7 @@ test("HPA behavior validation covers tolerance and policy defaults", async () =>
   const invalidStore = new MemoryObjectStore();
   try {
     assert.throws(() => new HorizontalPodAutoscalerController(invalidStore, new ResourceRegistry(), {
-      tolerance: "not-a-quantity",
+      tolerance: "not-a-quantity" as unknown as number,
     }), /autoscaler tolerance must be a nonnegative quantity/);
   } finally { await invalidStore.close(); }
 
@@ -703,16 +789,18 @@ test("HPA behavior validation covers tolerance and policy defaults", async () =>
   } finally { await fixedTolerance.store.close(); }
 });
 
+type PodMetrics = KubernetesObject & { containers: Array<{ name: string; usage: Record<string, string> }> };
+
 test("HPA metric calculators reject malformed sources, samples and targets", async () => {
   let response: unknown = { items: [{ describedObject: { name: "web-0" }, value: "20" }] };
   const f = await fixture({ onMetricApiRequest: async () => response });
   try {
     const pods = (await f.store.list(f.pods, "test")).items;
-    const podMetrics = new Map(pods.map((pod) => ["test/" + pod.metadata.name, {
+    const podMetrics = new Map<string, PodMetrics>(pods.map((pod) => ["test/" + pod.metadata.name, {
       apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: pod.metadata,
       containers: [{ name: "app", usage: { cpu: "200m" } }],
-    } satisfies KubernetesObject]));
-    const memoryMetrics = new Map([...podMetrics].map(([key, metrics]) => [key, {
+    }]));
+    const memoryMetrics = new Map<string, PodMetrics>([...podMetrics].map(([key, metrics]) => [key, {
       ...metrics, containers: [{ name: "app", usage: { memory: "200Mi" } }],
     }]));
     const tolerances = {
@@ -885,4 +973,91 @@ test("HPA reconciliation validates the scale target identity and replica bounds"
       ...autoscaler, spec: { ...autoscaler.spec, minReplicas: 0, metrics: [{ type: "Resource" }] },
     }), /minReplicas: 0 requires an Object or External metric source/);
   } finally { await f.store.close(); }
+});
+
+test("HPA reconciliation defaults absent scale counters and minimum replicas", async () => {
+  const f = await fixture();
+  try {
+    const deployment = await f.getDeployment();
+    await f.store.update(f.deployments, {
+      ...deployment,
+      spec: { ...deployment.spec, replicas: "unknown" },
+      status: undefined,
+    });
+    await f.createAutoscaler({ minReplicas: undefined });
+
+    await f.reconcile();
+
+    const target = await f.getDeployment();
+    const status = (await f.getAutoscaler()).status!;
+    assert.equal(status.currentReplicas, 1);
+    assert.ok(Number(target.spec?.replicas) > 1);
+    assert.equal(status.desiredReplicas, target.spec?.replicas);
+  } finally { await f.store.close(); }
+});
+
+test("HPA bound reconciliation removes stale scale-to-zero status when disabled", async () => {
+  const f = await fixture({ scaleToZero: false });
+  try {
+    await f.createAutoscaler();
+    const deployment = await f.getDeployment();
+    await f.store.update(f.deployments, { ...deployment, spec: { ...deployment.spec, replicas: 12 } });
+    const autoscaler = await f.getAutoscaler();
+    await f.store.update(f.autoscalers, {
+      ...autoscaler,
+      status: { conditions: [{ type: "ScaledToZero", status: "True", reason: "ScaledToZero" }] },
+    });
+
+    await f.reconcile();
+
+    assert.equal((await f.getDeployment()).spec?.replicas, 10);
+    const conditions = (await f.getAutoscaler()).status?.conditions as Array<Record<string, unknown>> | undefined ?? [];
+    assert.equal(conditions.some((entry) => entry.type === "ScaledToZero"), false);
+  } finally { await f.store.close(); }
+});
+
+test("HPA reports a non-Error Pod metrics failure", async () => {
+  const failure: unknown = "metrics service unavailable";
+  const f = await fixture({ onPodMetrics: async () => { throw failure; }, onError: () => {} });
+  try {
+    await f.createAutoscaler();
+    await assert.rejects(f.reconcile(), /metrics service unavailable/);
+  } finally { await f.store.close(); }
+});
+
+test("HPA reports an unsupported metric without a source type", async () => {
+  const f = await fixture();
+  try {
+    await f.createAutoscaler({ metrics: [{}] });
+
+    await assert.rejects(f.reconcile(), /configured metrics provider does not support this metric source/);
+  } finally { await f.store.close(); }
+});
+
+test("HPA downscale reports the metric reason and stabilization state", async () => {
+  const f = await fixture();
+  try {
+    f.usage.set("web-0", "10m");
+    f.usage.set("web-1", "10m");
+    await f.createAutoscaler();
+
+    await f.reconcile();
+
+    assert.equal((await f.getDeployment()).spec?.replicas, 1);
+    assert.equal(condition(await f.getAutoscaler(), "AbleToScale")?.reason, "SucceededRescale");
+  } finally { await f.store.close(); }
+
+  const stabilized = await fixture({ downscaleStabilizationWindowMs: 300_000 });
+  try {
+    stabilized.usage.set("web-0", "10m");
+    stabilized.usage.set("web-1", "10m");
+    await stabilized.createAutoscaler();
+
+    await stabilized.reconcile();
+
+    assert.equal((await stabilized.getDeployment()).spec?.replicas, 2);
+    assert.equal(condition(await stabilized.getAutoscaler(), "AbleToScale")?.reason, "ScaleDownStabilized");
+    assert.equal(condition(await stabilized.getAutoscaler(), "AbleToScale")?.message,
+      "recent recommendations are holding the scale decrease");
+  } finally { await stabilized.store.close(); }
 });

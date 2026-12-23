@@ -27,7 +27,9 @@ test("node statistics combine CRI, filesystem and volume reports for active Pods
   const current = pod("web");
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
     nodeName: "node-1", activePods: new Map([["web", current]]),
-    csiVolumeReportsByPod: new Map([["web", { reports: { stats: [{ name: "data", time: "2024-01-01T00:00:00Z", usedBytes: 42n }] } }],
+    csiVolumeReportsByPod: new Map([["web", { reports: { stats: [{ name: "data", time: "2024-01-01T00:00:00Z",
+      availableBytes: 80n, capacityBytes: 100n, usedBytes: 42n, inodesFree: 9n, inodes: 12n, inodesUsed: 3n,
+      pvcRef: { name: "claim", namespace: "default" } }, { name: "metadata-only", time: "2024-01-02T00:00:00Z" }] } }],
       ["old", { reports: { stats: [{ name: "old" }] } }]]),
     cri: {
       async listContainerStats() { return { stats: [stat("web", "123"), stat("old", "456"), { attributes: {} }] }; },
@@ -42,7 +44,10 @@ test("node statistics combine CRI, filesystem and volume reports for active Pods
     node: { nodeName: string }; pods: Array<{ podRef: { uid: string }; startTime: string; containers: Array<{
       startTime: string; cpu: { usageNanoCores: bigint }; memory: { workingSetBytes: bigint };
       rootfs: { usedBytes: bigint; capacityBytes: bigint }; swap: { swapUsageBytes: bigint };
-    }>; network: { name: string; rxBytes: bigint }; process_stats: { processCount: bigint }; volume: Array<{ usedBytes: bigint }> }>;
+    }>; network: { name: string; rxBytes: bigint }; process_stats: { processCount: bigint }; volume: Array<{
+      name: string; time: string; availableBytes?: bigint; capacityBytes?: bigint; usedBytes?: bigint;
+      inodesFree?: bigint; inodes?: bigint; inodesUsed?: bigint; pvcRef?: { name: string; namespace: string };
+    }> }>;
   };
   assert.equal(summary.node.nodeName, "node-1");
   assert.equal(summary.pods.length, 1);
@@ -58,7 +63,12 @@ test("node statistics combine CRI, filesystem and volume reports for active Pods
   assert.equal(row.network.rxBytes, 9n);
   assert.equal(row.process_stats.processCount, 5n);
   assert.equal(row.volume[0]?.usedBytes, 42n);
-  assert.equal(instance.csiVolumeStats().length, 1);
+  assert.deepEqual(row.volume[0], {
+    name: "data", time: "2024-01-01T00:00:00Z", availableBytes: 80n, capacityBytes: 100n, usedBytes: 42n,
+    inodesFree: 9n, inodes: 12n, inodesUsed: 3n, pvcRef: { name: "claim", namespace: "default" },
+  });
+  assert.deepEqual(row.volume[1], { name: "metadata-only", time: "2024-01-02T00:00:00Z" });
+  assert.equal(instance.csiVolumeStats().length, 2);
   assert.equal(instance.resourceMetricsAvailable(), true);
 });
 
@@ -145,6 +155,34 @@ test("node statistics omit empty CRI values and retain optional counters", async
   assert.equal(summary.pods[0]?.network.rxErrors, 2n);
   assert.equal(summary.pods[0]?.network.txErrors, 3n);
   assert.deepEqual(summary.pods[0]?.network.interfaces, [{ name: "eth1" }]);
+});
+
+test("CRI statistics fall back for zero, malformed, and out-of-range timestamps", async () => {
+  const current = pod("timestamp-boundaries");
+  const container = stat("timestamp-boundaries", "0");
+  container.cpu.timestamp = "0";
+  container.cpu.usage_core_nano_seconds = { value: "-1" };
+  container.memory = Object.assign(container.memory, { timestamp: "9".repeat(400),
+    available_bytes: { value: "not-an-integer" }, working_set_bytes: { value: "200" } });
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", activePods: new Map([["timestamp-boundaries", current]]), csiVolumeReportsByPod: new Map(),
+    cri: {
+      async listContainerStats() { return { stats: [container] }; },
+      async listPodSandboxStats() { return { stats: [{ attributes: { labels: { [uidLabel]: "timestamp-boundaries" } }, linux: {
+        network: { timestamp: "9000000000000000000000", default_interface: { name: "eth0" } },
+      } }] }; },
+    },
+  }) as unknown as PodRuntimeReconciler;
+
+  const summary = await instance.nodeStatsSummary("fallback-time") as {
+    pods: Array<{ containers: Array<{ cpu: { time: string; usageCoreNanoSeconds?: bigint };
+      memory: { time: string; availableBytes?: bigint } }>; network: { time: string } }>;
+  };
+  const sampleTimes = [summary.pods[0]?.containers[0]?.cpu.time, summary.pods[0]?.containers[0]?.memory.time,
+    summary.pods[0]?.network.time].map((time) => Date.parse(time ?? ""));
+  assert.ok(sampleTimes.every((time) => Number.isFinite(time) && Math.abs(Date.now() - time) < 10_000));
+  assert.equal(summary.pods[0]?.containers[0]?.cpu.usageCoreNanoSeconds, undefined);
+  assert.equal(summary.pods[0]?.containers[0]?.memory.availableBytes, undefined);
 });
 
 test("CRI statistics failures are reported once and recover on the next successful sample", async (context) => {
@@ -261,6 +299,22 @@ test("unparseable CRI byte counters contribute zero to local storage accounting"
   const usage = await instance.enforceLocalStorageLimits([current]);
 
   assert.equal(usage.get("unparseable-bytes")?.imageFilesystemBytes, 0n);
+});
+
+test("zero CRI byte counters stay at zero in local storage accounting", async () => {
+  const current = pod("zero-bytes");
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: {
+      async listContainerStats() { return { stats: [stat("zero-bytes", "0")] }; },
+      async containerStatus() { return { status: { log_path: "" } }; },
+    },
+    volumeManager: { async pathUsage() { return 0n; }, async localVolumeUsage() { return []; } },
+  }) as unknown as PodRuntimeReconciler;
+
+  const usage = await instance.enforceLocalStorageLimits([current]);
+
+  assert.equal(usage.get("zero-bytes")?.imageFilesystemBytes, 0n);
 });
 
 test("local storage accounting skips incomplete identities and stops when sampling is cancelled", async () => {
@@ -406,6 +460,35 @@ test("local storage accounting includes restartable init containers and deduplic
   assert.equal(directories.filter((path) => path.endsWith("/app")).length, 1);
   assert.equal(usage.get("restarted")?.nodeFilesystemBytes, 300n);
   assert.equal(usage.get("incomplete")?.imageFilesystemBytes, 5000n);
+});
+
+test("Pod storage limits include init-container peaks and Pod overhead", async () => {
+  const current = pod("pod-limit");
+  current.spec!.containers = [{ name: "app", resources: { limits: { "ephemeral-storage": "1Ki" } } }];
+  current.spec!.initContainers = [
+    { name: "sidecar", restartPolicy: "Always", resources: { limits: { "ephemeral-storage": "200" } } },
+    { name: "setup", resources: { limits: { "ephemeral-storage": "1Ki" } } },
+    { name: "unlimited-setup" },
+  ];
+  current.spec!.overhead = { "ephemeral-storage": "100" };
+  const sidecar = stat("pod-limit", "100");
+  sidecar.attributes.labels[nameLabel] = "sidecar";
+  const setup = stat("pod-limit", "650");
+  setup.attributes.labels[nameLabel] = "setup";
+  const evictions: Array<[string | undefined, string]> = [];
+  const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    nodeName: "node-1", podLogsDirectory: tmpdir(),
+    cri: { async listContainerStats() { return { stats: [stat("pod-limit", "600"), sidecar, setup] }; },
+      async containerStatus() { return { status: { log_path: "" } }; } },
+    volumeManager: { async pathUsage() { return 0n; }, async localVolumeUsage() { return []; } },
+    async evictPod(candidate: KubernetesObject, reason: string) { evictions.push([candidate.metadata.uid, reason]); },
+  }) as unknown as PodRuntimeReconciler;
+
+  await instance.enforceLocalStorageLimits([current]);
+
+  assert.equal(evictions.length, 1);
+  assert.equal(evictions[0]?.[0], "pod-limit");
+  assert.match(evictions[0]?.[1] ?? "", /Pod ephemeral-storage usage 1350 bytes exceeds its limit of 1324 bytes/);
 });
 
 test("node pressure selects eligible Pods by resource usage and priority", async () => {

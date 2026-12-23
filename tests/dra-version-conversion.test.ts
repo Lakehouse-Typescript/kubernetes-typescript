@@ -35,6 +35,29 @@ test("DRA beta1 converts exact requests and basic devices in both directions", (
   assert.deepEqual(convertDraVersion(stable, "v1beta1"), slice);
 });
 
+test("DRA conversion omits empty request values and obsolete empty device fields", () => {
+  const claim: KubernetesObject = {
+    apiVersion: "resource.k8s.io/v1beta1", kind: "ResourceClaim", metadata: { name: "empty" },
+    spec: { devices: { requests: [
+      { name: "empty", deviceClassName: "", allocationMode: "", count: 0 },
+      { name: "zero-count", count: 0 },
+      { name: "count-only", count: 2 },
+      { name: "other-fields", selectors: [] },
+    ] } },
+  };
+  assert.deepEqual((convertDraVersion(claim, "v1").spec?.devices as { requests: unknown[] }).requests, [
+    { name: "empty" }, { name: "zero-count" }, { name: "count-only", exactly: { count: 2 } },
+    { name: "other-fields", exactly: { selectors: [] } },
+  ]);
+
+  const slice: KubernetesObject = {
+    apiVersion: "resource.k8s.io/v1beta1", kind: "ResourceSlice", metadata: { name: "empty" },
+    spec: { nodeName: "", allNodes: false, devices: [{ name: "device", basic: {} }] },
+  };
+  const converted = convertDraVersion(slice, "v1");
+  assert.deepEqual(converted.spec, { devices: [{ name: "device" }] });
+});
+
 test("DRA clients and the scheduler share claims and slices across versions", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const group = "resource.k8s.io";

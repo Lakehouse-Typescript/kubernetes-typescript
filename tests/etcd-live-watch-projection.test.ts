@@ -37,7 +37,7 @@ test("live etcd shares resource events across namespace watches", { skip: !endpo
       for (const namespace of namespaces) {
         const event = await nextChange(watches[index]!.events);
         assert.equal(event.type, "ADDED");
-        if (event.type !== "BOOKMARK") assert.equal(event.object.metadata.namespace, namespace);
+        assert.equal(event.object.metadata.namespace, namespace);
       }
     }
   } finally {

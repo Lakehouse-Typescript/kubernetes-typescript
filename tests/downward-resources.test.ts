@@ -32,7 +32,7 @@ test("Downward API defaults missing limits from Pod and node allocatable resourc
   try {
     const prepared = await manager.prepare(pod);
     const settings = await manager.containerSettings(container, prepared);
-    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value.toString()]), [
+    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value?.toString()]), [
       ["CPU", "1500"], ["MEMORY", "2"], ["REQUEST", "0"],
     ]);
     const directory = join(root, "uid", "volumes", "info");
@@ -77,7 +77,7 @@ test("resource field references reject missing resources, unsupported quantities
     const settings = await manager.containerSettings({ name: "app", env: [{ name: "CPU", valueFrom: {
       resourceFieldRef: { containerName: "bare", resource: "requests.cpu" },
     } }] }, prepared);
-    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value.toString()]), [["CPU", "0"]]);
+    assert.deepEqual(settings.envs.map(({ key, value }) => [key, value?.toString()]), [["CPU", "0"]]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

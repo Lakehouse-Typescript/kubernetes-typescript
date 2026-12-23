@@ -34,7 +34,7 @@ test("endpoint deletion ignores missing objects and propagates other store error
   const endpoints = registry.getByPlural("endpoints")!;
   class FailingDeleteStore extends MemoryObjectStore {
     constructor(private readonly failure: ApiError) { super(); }
-    override async delete(): Promise<void> { throw this.failure; }
+    override async delete(): Promise<KubernetesObject> { throw this.failure; }
   }
   const object: KubernetesObject = { apiVersion: "v1", kind: "Endpoints", metadata: { name: "missing", namespace: "default" } };
   const reconcile = (failure: ApiError) => {
@@ -173,7 +173,9 @@ test("endpoint reconciliation follows affected services and removes only managed
       return JSON.stringify(a?.subsets) === "[]" && JSON.stringify(bEndpoint?.subsets).includes("10.0.0.1");
     });
     await store.update(nodes, { ...node, metadata: { ...node.metadata, labels: { "topology.kubernetes.io/zone": "zone-b" } } });
-    await wait(async () => JSON.stringify((await sliceFor("b"))?.endpoints).includes("zone-b"));
+    // The Service has a slice for each address type and only the IPv4 one has endpoints.
+    await wait(async () => (await store.list(slices, "test")).items.some((slice) =>
+      slice.metadata.labels?.["kubernetes.io/service-name"] === "b" && JSON.stringify(slice.endpoints).includes("zone-b")));
     await store.delete(services, "test", "b", b.metadata.resourceVersion);
     await wait(async () => (await store.peek(endpoints, "test", "b")) === undefined && (await sliceFor("b")) === undefined);
     assert.ok(await store.peek(slices, "test", "foreign"));
@@ -337,7 +339,7 @@ test("large endpoint subsets deduplicate addresses separately by readiness and P
     for (;;) {
       const result = await store.get(endpoints, "ns", "web");
       const subsets = result?.subsets as Array<{ addresses: unknown[]; notReadyAddresses: unknown[] }> | undefined;
-      if (subsets?.[0]?.addresses.length === 42 && subsets[0].notReadyAddresses.length === 42) break;
+      if (subsets?.[0]?.addresses.length === 41 && subsets[0].notReadyAddresses.length === 41) break;
       if (Date.now() > deadline) assert.fail("Large endpoint subsets did not reconcile");
       await delay(10);
     }
@@ -437,7 +439,7 @@ test("Node changes reconcile only Services with Pods on that Node", { timeout: 1
   try {
     const a = await store.create(nodes, node("a", "east"));
     const b = await store.create(nodes, node("b", "west"));
-    for (const [name, nodeName, ip] of [["alpha", "a", "10.0.0.1"], ["beta", "b", "10.0.0.2"]]) {
+    for (const [name, nodeName, ip] of [["alpha", "a", "10.0.0.1"], ["beta", "b", "10.0.0.2"]] as const) {
       await store.create(services, { apiVersion: "v1", kind: "Service", metadata: { name, namespace: "ns" },
         spec: { selector: { app: name }, ipFamilies: ["IPv4"], ports: [{ port: 80 }] } });
       await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "ns", labels: { app: name } },

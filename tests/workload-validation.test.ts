@@ -52,9 +52,10 @@ test("workload rollout strategies validate limits and feature gates", () => {
     template: { ...deployment.template, spec: { ...deployment.template.spec, restartPolicy: "Never" } } }));
   for (const field of ["spec.replicas", "spec.progressDeadlineSeconds", "spec.strategy.rollingUpdate", "spec.template.spec.restartPolicy"])
     assert.ok(deploymentFields.includes(field), field);
-  const daemonFields = errorFields(() => normalize("daemonsets", { ...spec(), minReadySeconds: -1,
-    updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 0, maxUnavailable: 0 } } }));
-  for (const field of ["spec.minReadySeconds", "spec.updateStrategy.rollingUpdate"]) assert.ok(daemonFields.includes(field), field);
+  assert.ok(errorFields(() => normalize("daemonsets", { ...spec(), minReadySeconds: -1 })).includes("spec.minReadySeconds"));
+  assert.deepEqual(errorFields(() => normalize("daemonsets", { ...spec(),
+    updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 0, maxUnavailable: 0 } } })),
+  ["spec.updateStrategy.rollingUpdate.maxUnavailable"]);
   const statefulFields = errorFields(() => normalize("statefulsets", { ...spec(), replicas: -1, podManagementPolicy: "Invalid",
     ordinals: { start: -1 }, persistentVolumeClaimRetentionPolicy: { whenScaled: "Invalid" },
     updateStrategy: { type: "RollingUpdate", rollingUpdate: { partition: -1, maxUnavailable: "101%" } },
@@ -101,12 +102,9 @@ test("DaemonSet rolling update defaults preserve explicit values and fill null l
   assert.deepEqual(result.spec?.updateStrategy, {
     type: "RollingUpdate", rollingUpdate: { maxUnavailable: "25%", maxSurge: 0 },
   });
-  const other = normalize("daemonsets", { ...spec(), updateStrategy: {
+  assert.deepEqual(errorFields(() => normalize("daemonsets", { ...spec(), updateStrategy: {
     type: "RollingUpdate", rollingUpdate: { maxUnavailable: null, maxSurge: 2 },
-  } });
-  assert.deepEqual(other.spec?.updateStrategy, {
-    type: "RollingUpdate", rollingUpdate: { maxUnavailable: 1, maxSurge: 2 },
-  });
+  } })), ["spec.updateStrategy.rollingUpdate.maxSurge"]);
 });
 
 test("workload selectors evaluate each operator against template labels", () => {
@@ -143,8 +141,9 @@ test("workload strategies reject incompatible rolling settings", () => {
   for (const [plural, field, type] of cases) {
     const value = spec();
     assert.ok(normalize(plural, { ...value, [field]: { type } }));
-    assert.ok(errorFields(() => normalize(plural, { ...value, [field]: { type, rollingUpdate: {} } }))
-      .includes(`spec.${field}.rollingUpdate`));
+    const leftover = () => normalize(plural, { ...value, [field]: { type, rollingUpdate: {} } });
+    if (plural === "daemonsets") assert.ok(leftover());
+    else assert.ok(errorFields(leftover).includes(`spec.${field}.rollingUpdate`));
     assert.ok(errorFields(() => normalize(plural, { ...value, [field]: { type: "Unknown" } }))
       .includes(`spec.${field}.type`));
   }

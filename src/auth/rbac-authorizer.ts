@@ -2,9 +2,11 @@ import { record } from "../api/json.js";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
+import { semanticallyEqual } from "../api/semantic-equality.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
+import { goQuote } from "../util/go-string.js";
 import type { UserInfo } from "./authentication.js";
 import { NodeAuthorization, nodeIdentity } from "./node-authorization.js";
 import { NodeRestriction } from "./node-restriction.js";
@@ -111,6 +113,33 @@ function roleReference(binding: KubernetesObject): Record<string, unknown> | und
   return record(binding.roleRef);
 }
 
+function onlyGarbageCollectionFieldsChanged(object: KubernetesObject, previous: KubernetesObject): boolean {
+  const comparable = ({ metadata, ...fields }: KubernetesObject): unknown => ({
+    ...fields,
+    metadata: { ...metadata, labels: metadata.labels ?? {}, annotations: metadata.annotations ?? {},
+      ownerReferences: undefined, finalizers: undefined, managedFields: undefined },
+  });
+  return semanticallyEqual(comparable(object), comparable(previous));
+}
+
+export function forbiddenError(user: UserInfo, attributes: AuthorizationAttributes, reason = ""): ApiError {
+  const { verb, name = "", namespace = "", group = "", resource = "", subresource = "" } = attributes;
+  const action = "User " + goQuote(user.username) + " cannot " + verb + " " + (attributes.nonResourceURL !== undefined
+    ? "path " + goQuote(attributes.nonResourceURL)
+    : "resource " + goQuote(resource + (subresource === "" ? "" : "/" + subresource)) + " in API group " + goQuote(group) +
+      (namespace === "" ? " at the cluster scope" : " in the namespace " + goQuote(namespace)));
+  // Kubernetes escapes the message so that it cannot be mistaken for HTML.
+  const sanitized = action.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const message = sanitized + (reason === "" ? "" : ": " + reason);
+  if (attributes.nonResourceURL !== undefined) return new ApiError("Forbidden", "forbidden: " + message);
+  return new ApiError("Forbidden", (group === "" ? resource : resource + "." + group) +
+    (name === "" ? "" : " " + goQuote(name)) + " is forbidden: " + message, {
+    ...(name === "" ? {} : { name }),
+    ...(group === "" ? {} : { group }),
+    kind: resource,
+  });
+}
+
 export class RbacAuthorizer {
   private readonly nodeAuthorization: NodeAuthorization;
   readonly nodeRestriction: NodeRestriction;
@@ -200,24 +229,15 @@ export class RbacAuthorizer {
       throw new ApiError("Forbidden", "Nodes may only create PodCertificateRequests");
     }
     if (await this.isAllowed(user, attributes)) return;
-
-    const requestDescription = attributes.nonResourceURL !== undefined
-      ? attributes.verb + " path " + attributes.nonResourceURL
-      : attributes.verb + " resource " + [
-        attributes.group === "" ? "" : attributes.group,
-        attributes.resource,
-        attributes.subresource,
-      ].filter((part) => part !== undefined && part !== "").join("/") +
-        (attributes.name === undefined ? "" : " named " + attributes.name) +
-        (attributes.namespace === undefined ? "" : " in namespace " + attributes.namespace);
-    throw new ApiError("Forbidden", "User \"" + user.username + "\" cannot " + requestDescription);
+    throw forbiddenError(user, attributes);
   }
 
   async isAllowed(user: UserInfo, attributes: AuthorizationAttributes): Promise<boolean> {
     if (user.groups.includes("system:masters")) return true;
     const node = nodeIdentity(user);
     if (node !== undefined && await this.nodeAuthorization.allows(node, attributes)) return true;
-    const rules = await this.rulesGrantedToUser(user, attributes.namespace);
+    // A RoleBinding never grants access to non-resource paths.
+    const rules = await this.rulesGrantedToUser(user, attributes.nonResourceURL === undefined ? attributes.namespace : undefined);
     return rules.some((rule) => matchesRule(rule, attributes));
   }
 
@@ -234,6 +254,8 @@ export class RbacAuthorizer {
     namespace: string | undefined,
     previous?: KubernetesObject,
     subresource?: string,
+    // The name in the request path. POST requests do not have one.
+    requestName?: string,
   ): Promise<void> {
     await this.nodeRestriction.write(user, resource, object, previous, subresource);
     if (resource.group === "certificates.k8s.io" && resource.kind === "CertificateSigningRequest" && previous !== undefined) {
@@ -307,27 +329,30 @@ export class RbacAuthorizer {
 
     if (resource.plural === "roles" || resource.plural === "clusterroles") {
       const permissionResource = resource.plural;
+      const escalateName = previous === undefined ? requestName : name;
       const escalate = await this.isAllowed(user, {
         verb: "escalate",
         group: rbacGroup,
         resource: permissionResource,
         ...(scopedNamespace === undefined ? {} : { namespace: scopedNamespace }),
-        ...(name === undefined ? {} : { name }),
+        ...(escalateName === undefined ? {} : { name: escalateName }),
       });
       if (escalate) return;
-      // Aggregation can add permissions after this request has been authorized.
-      if (resource.plural === "clusterroles" && object.aggregationRule !== undefined && object.aggregationRule !== null) {
-        throw new ApiError("Forbidden", "User \"" + user.username + "\" cannot set a ClusterRole aggregationRule without escalation permission");
+      if (previous !== undefined && onlyGarbageCollectionFieldsChanged(object, previous)) return;
+      // Aggregation can add permissions after this request, and removing the rule prevents them from being tightened.
+      if (resource.plural === "clusterroles" && (object.aggregationRule != null || previous?.aggregationRule != null)) {
+        throw new ApiError("Forbidden", "User \"" + user.username + "\" cannot set or remove a ClusterRole aggregationRule without escalation permission");
       }
       const grantedRules = await this.rulesGrantedToUser(user, scopedNamespace);
       const requestedRules = Array.isArray(object.rules) ? object.rules : [];
-      if (!policyRulesAreSubset(requestedRules, grantedRules, scopedNamespace === undefined)) {
+      if (!policyRulesAreSubset(requestedRules, grantedRules)) {
         throw new ApiError("Forbidden", "User \"" + user.username + "\" cannot escalate permissions in " + resource.kind + " " + (name ?? ""));
       }
       return;
     }
 
     if (resource.plural !== "rolebindings" && resource.plural !== "clusterrolebindings") return;
+    if (previous !== undefined && onlyGarbageCollectionFieldsChanged(object, previous)) return;
     const reference = record(object.roleRef);
     if (
       reference === undefined ||
@@ -353,11 +378,12 @@ export class RbacAuthorizer {
       });
     }
 
+    // Namespaced bind permission lets a user bind selected ClusterRoles within that namespace.
     const bind = await this.isAllowed(user, {
       verb: "bind",
       group: rbacGroup,
       resource: targetResourceName,
-      ...(targetNamespace === undefined ? {} : { namespace: targetNamespace }),
+      ...(scopedNamespace === undefined ? {} : { namespace: scopedNamespace }),
       name: reference.name,
     });
     if (bind) return;
@@ -375,7 +401,7 @@ export class RbacAuthorizer {
 
     const grantedRules = await this.rulesGrantedToUser(user, scopedNamespace);
     const requestedRules = Array.isArray(role.rules) ? role.rules : [];
-    if (!policyRulesAreSubset(requestedRules, grantedRules, scopedNamespace === undefined)) {
+    if (!policyRulesAreSubset(requestedRules, grantedRules)) {
       throw new ApiError("Forbidden", "User \"" + user.username + "\" cannot bind role " + reference.name);
     }
   }
@@ -446,9 +472,6 @@ export class RbacAuthorizer {
         : roleObjectCache.get(this.cachedResourceKey(resource, namespace, reference.name));
       roleCache.set(cacheKey, role);
     }
-    const rules = Array.isArray(role?.rules) ? role.rules : [];
-    return bindingNamespace === undefined
-      ? rules
-      : rules.filter((rule) => strings(record(rule)?.nonResourceURLs).length === 0);
+    return Array.isArray(role?.rules) ? role.rules : [];
   }
 }

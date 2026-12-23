@@ -7,8 +7,8 @@ import type { FlexVolumeDrivers } from "../src/storage/flex-volume.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { StoreChange } from "../src/storage/object-store.js";
 
-function storeChange(type: StoreChange["type"], object: KubernetesObject, previous?: KubernetesObject): StoreChange {
-  return { type, revision: "1", object, ...(previous === undefined ? {} : { previous }) };
+function storeChange(type: StoreChange["type"], object: object, previous?: object): StoreChange {
+  return { type, revision: "1", object: object as KubernetesObject, ...(previous === undefined ? {} : { previous: previous as KubernetesObject }) };
 }
 
 function controllerWithDrivers(store: MemoryObjectStore, registry: ResourceRegistry, drivers: unknown = { async get() {
@@ -53,19 +53,19 @@ test("FlexVolume change filtering covers no-op updates and deleted-node attachme
     internal.changed("pods", storeChange("MODIFIED", { metadata: {}, spec: {} }, { metadata: {}, spec: {} }), signal);
 
     internal.active = true;
-    const readyNode: KubernetesObject = {
+    const readyNode = {
       metadata: { name: "node" },
       status: { conditions: [{ type: "Ready", status: "True" }], volumesAttached: [], volumesInUse: [] },
     };
     internal.changed("nodes", storeChange("MODIFIED", readyNode, structuredClone(readyNode)), signal);
     internal.changed("nodes", storeChange("MODIFIED", { metadata: { name: "new-node" }, status: {} }), signal);
-    const pod: KubernetesObject = { metadata: { name: "pod", namespace: "ns" }, spec: { nodeName: "node", volumes: [] }, status: { phase: "Pending" } };
+    const pod = { metadata: { name: "pod", namespace: "ns" }, spec: { nodeName: "node", volumes: [] }, status: { phase: "Pending" } };
     internal.changed("pods", storeChange("MODIFIED", pod, structuredClone(pod)), signal);
-    const claim: KubernetesObject = { metadata: { name: "claim", namespace: "ns" }, spec: { volumeName: "pv", resources: { requests: { storage: "1Gi" } } } };
+    const claim = { metadata: { name: "claim", namespace: "ns" }, spec: { volumeName: "pv", resources: { requests: { storage: "1Gi" } } } };
     internal.changed("persistentvolumeclaims", storeChange("MODIFIED", claim, structuredClone(claim)), signal);
 
     internal.managedDrivers.add("example.com/storage");
-    const deletedNode: KubernetesObject = {
+    const deletedNode = {
       metadata: { name: "gone" },
       status: { volumesAttached: [
         { name: "example.com/storage/pv", devicePath: 4 },

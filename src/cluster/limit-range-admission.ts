@@ -1,3 +1,4 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { record } from "../api/json.js";
 import { ApiError } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
@@ -53,6 +54,7 @@ function podResources(pod: KubernetesObject, field: "requests" | "limits"): Map<
     const containerSpec = record(container);
     let initValues: Map<string, bigint>;
     if (containerSpec?.restartPolicy === "Always") {
+      addResourceMaps(aggregate, values);
       addResourceMaps(restartableInit, values);
       initValues = new Map(restartableInit);
     } else {
@@ -68,16 +70,6 @@ function podResources(pod: KubernetesObject, field: "requests" | "limits"): Map<
       if (resource !== "cpu" && resource !== "memory") continue;
       const amount = parseResourceQuantity(value, resource);
       if (amount !== undefined) aggregate.set(resource, amount);
-    }
-  }
-  const overhead = record(spec.overhead);
-  if (overhead !== undefined) {
-    for (const [resource, value] of Object.entries(overhead)) {
-      const amount = parseResourceQuantity(value, resource);
-      const current = aggregate.get(resource) ?? 0n;
-      if (amount !== undefined && (field === "requests" || current > 0n)) {
-        aggregate.set(resource, current + amount);
-      }
     }
   }
   return aggregate;
@@ -250,17 +242,31 @@ function appendLimitRangeCauses(
 }
 
 export class LimitRangeAdmission {
+  private readonly reads = new AdmissionReadBatch<KubernetesObject[]>();
+
   constructor(
     private readonly store: ObjectStore,
     private readonly registry: ResourceRegistry,
   ) {}
+
+  // Container resources only change through the resize subresource after creation.
+  async mutateForUpdate(
+    resource: ResourceDefinition,
+    object: KubernetesObject,
+    previous: KubernetesObject,
+    subresource?: string,
+  ): Promise<void> {
+    if (subresource !== "resize" || previous.metadata.deletionTimestamp !== undefined) return;
+    const annotations = object.metadata.annotations;
+    await this.mutateForCreate(resource, { ...object, metadata: { ...object.metadata, annotations: { ...annotations } } });
+  }
 
   async mutateForCreate(resource: ResourceDefinition, object: KubernetesObject): Promise<void> {
     if (resource.kind !== "Pod") return;
     const namespace = object.metadata.namespace;
     const rangesResource = limitRangesResource(this.registry);
     if (typeof namespace !== "string" || namespace === "" || rangesResource === undefined) return;
-    const ranges = (await this.store.list(rangesResource, namespace)).items;
+    const ranges = await this.reads.read(namespace, async () => (await this.store.list(rangesResource, namespace)).items);
     const spec = record(object.spec);
     if (spec === undefined) return;
     const containers = [
@@ -324,14 +330,15 @@ export class LimitRangeAdmission {
     object: KubernetesObject,
     previous: KubernetesObject | undefined,
     operation: "create" | "update",
+    subresource?: string,
   ): Promise<void> {
     if (resource.kind !== "Pod" && resource.kind !== "PersistentVolumeClaim") return;
-    if (operation === "update" && resource.kind === "Pod") return;
+    if (operation === "update" && resource.kind === "Pod" && subresource !== "resize") return;
     if (previous?.metadata.deletionTimestamp !== undefined) return;
     const namespace = object.metadata.namespace;
     const rangesResource = limitRangesResource(this.registry);
     if (typeof namespace !== "string" || namespace === "" || rangesResource === undefined) return;
-    const ranges = (await this.store.list(rangesResource, namespace)).items;
+    const ranges = await this.reads.read(namespace, async () => (await this.store.list(rangesResource, namespace)).items);
     const causes: StatusCause[] = [];
     for (const limitRange of ranges) {
       const rangeSpec = record(limitRange.spec) ?? {};

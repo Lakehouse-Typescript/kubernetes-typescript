@@ -109,6 +109,69 @@ test("validating admission ignores evaluation failures under the Ignore policy",
   }
 });
 
+test("validating admission records invalid validation results and skips empty audit values", async () => {
+  const f = await fixture({
+    policySpec: {
+      matchConstraints: { resourceRules: [{ apiGroups: [""], apiVersions: ["v1"], resources: ["pods"], operations: ["UPDATE"] }] },
+      failurePolicy: "Fail",
+      validations: [null, {},
+        { expression: "false", messageExpression: "message" },
+        { expression: "non-boolean" },
+        { expression: "throws" }],
+      auditAnnotations: [null, {},
+        { key: "null", valueExpression: "null" },
+        { key: "empty", valueExpression: "empty" },
+        { key: "result", valueExpression: "result" },
+        { key: "invalid", valueExpression: "non-string" }],
+    },
+    bindingSpec: { policyName: "example", validationActions: ["Warn", "Audit"] },
+  });
+  f.request.evaluateExpression = (expression) => {
+    if (expression === "false") return false;
+    if (expression === "non-boolean") return 1;
+    if (expression === "throws") throw new Error("expression unavailable");
+    if (expression === "message") return "validation details";
+    if (expression === "null") return null;
+    if (expression === "empty") return "";
+    if (expression === "result") return "ready";
+    if (expression === "non-string") return 1;
+    return true;
+  };
+  try {
+    await f.admission.admit(f.request);
+    assert.equal(f.request.admissionWarnings.length, 4);
+    assert.equal(f.annotations.get("example/result"), "ready");
+    assert.equal(f.annotations.has("example/null"), false);
+    assert.equal(f.annotations.has("example/empty"), false);
+    assert.ok(f.annotations.get("validation.policy.admission.k8s.io/validation_failure")?.includes("expression unavailable"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("Ignore policy skips validation and audit expression failures", async () => {
+  const f = await fixture({
+    policySpec: {
+      matchConstraints: { resourceRules: [{ apiGroups: [""], apiVersions: ["v1"], resources: ["pods"], operations: ["UPDATE"] }] },
+      failurePolicy: "Ignore",
+      validations: [{ expression: "throws" }],
+      auditAnnotations: [{ key: "unavailable", valueExpression: "throws" }],
+    },
+    bindingSpec: { policyName: "example", validationActions: ["Audit"] },
+  });
+  f.request.evaluateExpression = (expression) => {
+    if (expression === "throws") throw new Error("expression unavailable");
+    return true;
+  };
+  try {
+    await f.admission.admit(f.request);
+    assert.deepEqual(f.request.admissionWarnings, []);
+    assert.deepEqual([...f.annotations], []);
+  } finally {
+    await f.close();
+  }
+});
+
 test("parameter selectors authorize access and convert selected objects", async () => {
   const f = await fixture({
     policySpec: {
@@ -160,6 +223,32 @@ test("parameter lookup honors missing actions and authorization failures", async
       error instanceof ApiError && error.reason === "Forbidden");
   } finally {
     await unauthorized.close();
+  }
+});
+
+test("policy parameter lookup validates identity, reference shape and namespace scope", async () => {
+  const f = await fixture();
+  const internal = f.admission as unknown as {
+    parametersFor(policySpec: Value, bindingSpec: Value, request: ValidatingAdmissionPolicyRequest): Promise<unknown[]>;
+  };
+  const configMap = { paramKind: { apiVersion: "v1", kind: "ConfigMap" } };
+  try {
+    await assert.rejects(internal.parametersFor({ paramKind: { kind: "ConfigMap" } }, {}, f.request), /API version and kind/);
+    await assert.rejects(internal.parametersFor({ paramKind: { apiVersion: "v1", kind: "MissingKind" } }, {}, f.request), /registered resource/);
+    assert.deepEqual(await internal.parametersFor(configMap, {}, f.request), [null]);
+    await assert.rejects(internal.parametersFor(configMap, { paramRef: {} }, f.request), /exactly one of name or selector/);
+    await assert.rejects(internal.parametersFor(configMap, { paramRef: { name: "settings", selector: {} } }, f.request),
+      /exactly one of name or selector/);
+    assert.deepEqual(await internal.parametersFor(configMap, { paramRef: { name: "missing" } }, f.request), []);
+
+    f.request.route.namespace = undefined;
+    assert.deepEqual(await internal.parametersFor(configMap, { paramRef: { name: "settings" } }, f.request), []);
+    await assert.rejects(internal.parametersFor({ paramKind: { apiVersion: "v1", kind: "Node" } },
+      { paramRef: { name: "worker", namespace: "default" } }, f.request), /cluster-scoped parameter kind/);
+    assert.deepEqual(await internal.parametersFor({ paramKind: { apiVersion: "v1", kind: "Node" } },
+      { paramRef: { name: "worker", namespace: "" } }, f.request), []);
+  } finally {
+    await f.close();
   }
 });
 

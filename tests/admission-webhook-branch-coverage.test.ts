@@ -11,6 +11,7 @@ interface AdmissionAccess {
     postReview(target: unknown, review: Record<string, unknown>, timeoutSeconds?: number): Promise<unknown>;
   };
   callAdmissionWebhook(...args: unknown[]): Promise<unknown>;
+  admissionObjectVersion(...args: unknown[]): Promise<unknown>;
   admissionConditionsMatch(...args: unknown[]): Promise<boolean>;
   runAdmissionWebhooks(...args: unknown[]): Promise<unknown>;
 }
@@ -22,6 +23,22 @@ const object: KubernetesObject = {
   apiVersion: "v1", kind: "ConfigMap", metadata: { name: "app", namespace: "default" },
 };
 const user = { username: "test", groups: ["system:authenticated"] };
+
+test("admission converts eviction objects to policy/v1", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  const eviction: KubernetesObject = {
+    apiVersion: "policy/v1", kind: "Eviction", metadata: { name: "app", namespace: "default" },
+  };
+
+  const converted = await access.admissionObjectVersion(eviction, configMaps, configMaps, "default", {
+    group: "", version: "v1", resource: configMaps, namespace: "default", name: "app", subresource: "eviction",
+  }) as KubernetesObject;
+
+  assert.deepEqual(converted, { ...eviction, apiVersion: "policy/v1" });
+  assert.notEqual(converted, eviction);
+  await server.close();
+});
 
 function reviewFor(review: Record<string, unknown>, response: Record<string, unknown> = {}): Record<string, unknown> {
   const request = review.request as Record<string, unknown>;
@@ -128,6 +145,38 @@ test("admission webhook call validates provider responses", async () => {
   }
 });
 
+test("API warning headers cap a large set of webhook warnings", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, bearerToken: "admin-token" });
+  const access = server as unknown as AdmissionAccess;
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  assert.ok(configurations);
+  const warnings = Array.from({ length: 80 }, (_, index) => `warning-${index}-` + "x".repeat(110));
+  access.webhookClient.target = async () => ({ url: "https://example.test/review" });
+  access.webhookClient.postReview = async (_target, review) => reviewFor(review, { warnings });
+  await server.controllerStore.create(configurations, {
+    apiVersion: configurations.apiVersion, kind: configurations.kind, metadata: { name: "large-warnings" },
+    webhooks: [{ name: "warnings.example.test", clientConfig: { url: "https://example.test/review" },
+      admissionReviewVersions: ["v1"], sideEffects: "None", failurePolicy: "Fail",
+      rules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["configmaps"] }] }],
+  });
+  await server.listen();
+  const address = server.address;
+  assert.ok(address);
+  try {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/namespaces/default/configmaps`, {
+      method: "POST", headers: { authorization: "Bearer admin-token", "content-type": "application/json" },
+      body: JSON.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: { name: "warning-cap" } }),
+    });
+
+    assert.equal(response.status, 201, await response.clone().text());
+    const warningHeader = response.headers.get("warning") ?? "";
+    assert.match(warningHeader, /additional warnings omitted/);
+    assert.ok(Buffer.byteLength(warningHeader) <= 6_100);
+  } finally {
+    await server.close();
+  }
+});
+
 test("admission webhook match conditions distinguish false and invalid results", async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
   const access = server as unknown as AdmissionAccess;
@@ -193,6 +242,122 @@ test("admission webhook policy handles condition failures, dry runs, and CONNECT
     });
     const connectOptions = { apiVersion: "v1", kind: "PodExecOptions", metadata: {}, command: ["true"] };
     assert.equal(await run(pods, "CONNECT", connectOptions, false, "exec"), connectOptions);
+  } finally {
+    await server.close();
+  }
+});
+
+test("admission webhook policy skips malformed and unmatched entries and applies failure policies", async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  assert.ok(configurations);
+  const create = (name: string, webhooks: unknown) => server.controllerStore.create(configurations, {
+    apiVersion: configurations.apiVersion, kind: configurations.kind, metadata: { name }, webhooks,
+  });
+  const remove = (name: string) => server.controllerStore.delete(configurations, undefined, name);
+  const run = () => access.runAdmissionWebhooks("mutatingwebhookconfigurations", configMaps, route,
+    "CREATE", object, undefined, user, false, undefined, []);
+  const validWebhook = (overrides: Record<string, unknown> = {}) => ({
+    clientConfig: { url: "https://example.test/review" }, admissionReviewVersions: ["v1"],
+    rules: [{ apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE"], resources: ["configmaps"] }],
+    ...overrides,
+  });
+  let calls = 0;
+  access.callAdmissionWebhook = async (...args: unknown[]) => { calls++; return args[5]; };
+  try {
+    await create("malformed-webhooks", "invalid");
+    assert.equal(await run(), object);
+    await remove("malformed-webhooks");
+
+    await create("missing-rules", [{}]);
+    assert.equal(await run(), object);
+    await remove("missing-rules");
+
+    access.admissionConditionsMatch = async () => false;
+    await create("condition-skipped", [validWebhook()]);
+    assert.equal(await run(), object);
+    assert.equal(calls, 0);
+    await remove("condition-skipped");
+
+    access.admissionConditionsMatch = async () => { throw "condition transport failed"; };
+    await create("condition-failed", [validWebhook()]);
+    await assert.rejects(run(), (error: unknown) => error instanceof ApiError && error.reason === "InternalError" &&
+      error.message.includes("unnamed admission webhook failed: condition transport failed"));
+    await remove("condition-failed");
+
+    access.admissionConditionsMatch = async () => true;
+    access.callAdmissionWebhook = async () => { throw new Error("webhook transport failed"); };
+    await create("ignored-call-failure", [validWebhook({ failurePolicy: "Ignore" })]);
+    assert.equal(await run(), object);
+    await remove("ignored-call-failure");
+
+    await create("failed-call", [validWebhook()]);
+    await assert.rejects(run(), (error: unknown) => error instanceof ApiError && error.reason === "InternalError" &&
+      error.message.includes("unnamed admission webhook failed: webhook transport failed"));
+    await remove("failed-call");
+  } finally {
+    await server.close();
+  }
+});
+
+test("admission webhook rules cover malformed fields, wildcards, subresources, and scope", async () => {
+  const configurations = registry.getByPlural("mutatingwebhookconfigurations", "admissionregistration.k8s.io", "v1");
+  const pods = registry.getByPlural("pods", "", "v1")!;
+  assert.ok(configurations);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry });
+  const access = server as unknown as AdmissionAccess;
+  let invoked = 0;
+  access.callAdmissionWebhook = async (...args: unknown[]) => {
+    invoked++;
+    return args[5];
+  };
+  const scenarios: Array<{
+    rule: unknown;
+    resource?: ResourceDefinition;
+    subresource?: string;
+    operation?: "CREATE" | "CONNECT";
+    matchPolicy?: string;
+    matches: boolean;
+  }> = [
+    { rule: null, matches: false },
+    { rule: { resources: ["configmaps"] }, matches: false },
+    { rule: { operations: ["CREATE"], resources: "configmaps" }, matches: false },
+    { rule: { operations: ["CREATE"], resources: ["widgets"], apiGroups: [""], apiVersions: ["v1"] }, matches: false },
+    { rule: { operations: ["CREATE"], resources: ["configmaps"], apiGroups: [""], apiVersions: ["v1"] }, matches: true },
+    { rule: { operations: ["CREATE"], resources: ["*"], apiGroups: ["*"], apiVersions: ["*"] }, matches: true },
+    { rule: { operations: ["CREATE"], resources: ["configmaps"], apiGroups: "", apiVersions: ["v1"] }, matches: false },
+    { rule: { operations: ["CREATE"], resources: ["configmaps"], apiGroups: [""], apiVersions: "v1" }, matches: false },
+    { rule: { operations: ["CREATE"], resources: ["configmaps"], apiGroups: ["*"], apiVersions: ["v2"] }, matches: false },
+    { rule: { operations: ["CREATE"], resources: ["configmaps"], apiGroups: [""], apiVersions: ["v1"], scope: "Cluster" }, matches: false },
+    { rule: { operations: ["CONNECT"], resources: ["pods/*"], apiGroups: [""], apiVersions: ["v1"] },
+      resource: pods, subresource: "exec", operation: "CONNECT", matches: true },
+    { rule: { operations: ["CONNECT"], resources: ["pods/*"], apiGroups: [""], apiVersions: ["v1"] },
+      resource: pods, operation: "CONNECT", matches: false },
+    { rule: { operations: ["CONNECT"], resources: ["*/*"], apiGroups: [""], apiVersions: ["v1"] },
+      resource: pods, subresource: "exec", operation: "CONNECT", matches: true },
+  ];
+
+  try {
+    for (const [index, scenario] of scenarios.entries()) {
+      const name = `rule-case-${index}`;
+      await server.controllerStore.create(configurations, {
+        apiVersion: configurations.apiVersion, kind: configurations.kind, metadata: { name },
+        webhooks: [{ name: `${name}.example.test`, clientConfig: { url: "https://example.test/review" },
+          admissionReviewVersions: ["v1"], sideEffects: "None", failurePolicy: "Fail",
+          ...(scenario.matchPolicy === undefined ? {} : { matchPolicy: scenario.matchPolicy }), rules: [scenario.rule] }],
+      });
+      const resource = scenario.resource ?? configMaps;
+      const operation = scenario.operation ?? "CREATE";
+      const previousCalls = invoked;
+      const result = await access.runAdmissionWebhooks("mutatingwebhookconfigurations", resource,
+        { group: resource.group, version: resource.version, resource, namespace: "default", name: "app",
+          ...(scenario.subresource === undefined ? {} : { subresource: scenario.subresource }) },
+        operation, object, undefined, user, false, undefined, []);
+      assert.equal(result, object);
+      assert.equal(invoked - previousCalls, scenario.matches ? 1 : 0, `rule case ${index}`);
+      await server.controllerStore.delete(configurations, undefined, name);
+    }
   } finally {
     await server.close();
   }

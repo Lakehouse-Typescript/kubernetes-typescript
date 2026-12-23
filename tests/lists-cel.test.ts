@@ -12,7 +12,7 @@ test("Kubernetes list CEL matches the upstream library", async () => {
     if (error === "compile") {
       assert.equal(check.valid, false, expression);
     } else if (error !== undefined) {
-      await assert.rejects(async () => parseAdmissionCondition(expression)({}), undefined, expression);
+      await assert.rejects(async () => parseAdmissionCondition(expression)({}), () => true, expression);
     } else {
       assert.equal(check.valid, true, expression);
       assert.equal(String(await parseAdmissionCondition(expression)({})), value, expression);

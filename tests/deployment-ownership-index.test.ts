@@ -45,3 +45,29 @@ test("a released ReplicaSet can be adopted in the same pass and terminating Pods
     assert.equal((await store.get(deployments, "ns", "b"))?.status?.terminatingReplicas, 1);
   } finally { await store.close(); }
 });
+
+test("Deployment ReplicaSet cleanup waits for finalizers and deletes after they clear", async () => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const replicaSets = registry.getByPlural("replicasets", "apps", "v1")!;
+  const controller = new DeploymentController(store, registry) as unknown as {
+    deleteReplicaSet(replicaSet: KubernetesObject, resource: ResourceDefinition): Promise<void>;
+  };
+  try {
+    const set = await store.create(replicaSets, { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: {
+      name: "held", namespace: "ns", uid: "held-uid", finalizers: ["example.test/hold"],
+    }, spec: { replicas: 0 } });
+
+    await controller.deleteReplicaSet(set, replicaSets);
+    const deleting = await store.get(replicaSets, "ns", "held");
+    assert.ok(deleting?.metadata.deletionTimestamp);
+    assert.equal(deleting?.metadata.deletionGracePeriodSeconds, 0);
+
+    await controller.deleteReplicaSet(deleting!, replicaSets);
+    const held = await store.get(replicaSets, "ns", "held");
+    assert.equal(held?.metadata.deletionTimestamp, deleting?.metadata.deletionTimestamp);
+
+    const released = await store.update(replicaSets, { ...held!, metadata: { ...held!.metadata, finalizers: [] } }, held!.metadata.resourceVersion);
+    await controller.deleteReplicaSet(released, replicaSets);
+    assert.equal(await store.get(replicaSets, "ns", "held"), undefined);
+  } finally { await store.close(); }
+});

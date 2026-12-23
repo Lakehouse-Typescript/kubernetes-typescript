@@ -148,9 +148,19 @@ function splitHostPort(value: string): { host: string; port: string } {
 }
 
 function hostLabelMatches(pattern: string, value: string): boolean {
-  if (!pattern.includes("*")) return pattern === value;
-  const expression = new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^.]*")}$`);
-  return expression.test(value);
+  // Not a regular expression: the pattern comes from a Secret, and backtracking over many wildcards stalls the node agent.
+  const parts = pattern.split("*");
+  if (parts.length === 1) return pattern === value;
+  const first = parts.shift() ?? "", last = parts.pop() ?? "";
+  const end = value.length - last.length;
+  let position = first.length;
+  if (position > end || !value.startsWith(first) || !value.endsWith(last)) return false;
+  for (const part of parts) {
+    const found = value.indexOf(part, position);
+    if (found < 0 || found + part.length > end) return false;
+    position = found + part.length;
+  }
+  return true;
 }
 
 function registryMatches(credential: { host: string; path: string }, target: { host: string; path: string }): boolean {

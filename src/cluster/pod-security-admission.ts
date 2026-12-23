@@ -1,12 +1,14 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { ApiError, invalid } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import { isRecord, type KubernetesObject } from "../api/types.js";
+import type { EmulationVersion } from "../config/effective-version.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import {
-  evaluatePodSecurity, podSecurityPolicy, significantPodUpdate,
+  evaluatePodSecurity, exemptNamespaceWarning, podSecurityPolicy, significantPodUpdate,
   type PodSecurityConfiguration, type PodSecurityPolicy, type PodSecurityViolation,
 } from "./pod-security-policy.js";
 
@@ -73,10 +75,15 @@ function templateFor(resource: ResourceDefinition, object: KubernetesObject): Ku
 }
 
 export class PodSecurityAdmission {
-  private readonly config: PodSecurityConfiguration;
+  private readonly reads = new AdmissionReadBatch<KubernetesObject | undefined>();
 
-  constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry, config: PodSecurityConfiguration = {}) {
+  private readonly config: PodSecurityConfiguration;
+  private readonly newestMinor: number;
+
+  constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry, config: PodSecurityConfiguration = {},
+    emulationVersion: EmulationVersion = "1.37") {
     this.config = validatePodSecurityConfiguration(config);
+    this.newestMinor = Number(emulationVersion.slice(2));
   }
 
   async admit(resource: ResourceDefinition, object: KubernetesObject, previous?: KubernetesObject, username?: string, subresource?: string,
@@ -96,12 +103,22 @@ export class PodSecurityAdmission {
         })));
       }
       const name = object.metadata.name ?? "";
-      if (previous === undefined || name === "" || this.config.exemptions?.namespaces?.includes(name)) return result;
+      const exempt = this.config.exemptions?.namespaces?.includes(name) === true;
+      const exemptWarning = exempt ? exemptNamespaceWarning(name, object.metadata.labels, this.config) : undefined;
+      if (previous === undefined) {
+        if (exemptWarning !== undefined) result.warnings.push(exemptWarning);
+        return result;
+      }
+      if (name === "") return result;
       const before = old?.policy.enforce;
       const after = next.policy.enforce;
       const rank = { privileged: 0, baseline: 1, restricted: 2 };
       if (after.level === "privileged" || isDeepStrictEqual(before, after) ||
         (before?.version === after.version && rank[after.level] < rank[before.level])) return result;
+      if (exempt) {
+        if (exemptWarning !== undefined) result.warnings.push(exemptWarning);
+        return result;
+      }
       const pods = this.registry.getByPlural("pods");
       if (pods === undefined) return result;
       const list = await this.store.list(pods, name);
@@ -110,7 +127,7 @@ export class PodSecurityAdmission {
       for (const pod of list.items.slice(0, 3000)) {
         const runtimeClass = pod.spec?.runtimeClassName;
         if (typeof runtimeClass === "string" && this.config.exemptions?.runtimeClasses?.includes(runtimeClass)) continue;
-        const violations = evaluatePodSecurity(pod, after.level, after.version);
+        const violations = evaluatePodSecurity(pod, after.level, after.version, this.newestMinor);
         if (violations.length === 0) continue;
         const key = detail(violations);
         const names = groups.get(key) ?? [];
@@ -140,7 +157,7 @@ export class PodSecurityAdmission {
     const runtimeClass = pod.spec?.runtimeClassName;
     if (typeof runtimeClass === "string" && this.config.exemptions?.runtimeClasses?.includes(runtimeClass)) return result;
     const namespaces = this.registry.getByPlural("namespaces");
-    const ns = namespaces === undefined ? undefined : await this.store.get(namespaces, undefined, namespace);
+    const ns = namespaces === undefined ? undefined : await this.reads.read(namespace, () => this.store.get(namespaces, undefined, namespace));
     if (ns === undefined) {
       if (!isPod) {
         annotate("pod-security.kubernetes.io/error", 'failed to lookup namespace "' + namespace + '"');
@@ -153,11 +170,11 @@ export class PodSecurityAdmission {
     let denied: PodSecurityViolation[] = [];
     if (isPod) {
       annotate("pod-security.kubernetes.io/enforce-policy", policyName(policy.enforce));
-      denied = evaluatePodSecurity(pod, policy.enforce.level, policy.enforce.version);
+      denied = evaluatePodSecurity(pod, policy.enforce.level, policy.enforce.version, this.newestMinor);
     }
     for (const mode of ["audit", "warn"] as const) {
       const current = policy[mode];
-      const violations = evaluatePodSecurity(pod, current.level, current.version);
+      const violations = evaluatePodSecurity(pod, current.level, current.version, this.newestMinor);
       if (violations.length === 0) continue;
       const message = 'would violate PodSecurity "' + policyName(current) + '": ' + detail(violations);
       if (mode === "audit") annotate("pod-security.kubernetes.io/audit-violations", message);

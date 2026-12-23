@@ -45,7 +45,7 @@ test("Service links include the API server, named ports and IPv6 addresses", asy
   try {
     const prepared = await manager.prepare(pod);
     const settings = await manager.containerSettings(container, prepared);
-    const env = new Map(settings.envs.map(({ key, value }) => [key, value.toString()]));
+    const env = new Map(settings.envs.map(({ key, value }) => [key, value!.toString()]));
     assert.equal(env.get("URL"), "https://10.96.0.1:443");
     assert.equal(env.get("WEB_API_SERVICE_HOST"), "override");
     assert.equal(env.get("COPY"), "override");
@@ -54,7 +54,7 @@ test("Service links include the API server, named ports and IPv6 addresses", asy
 });
 
 test("Service links skip malformed service specs and port values", () => {
-  const malformed: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { namespace: "app", name: "broken" }, spec: "invalid" };
+  const malformed: KubernetesObject = { apiVersion: "v1", kind: "Service", metadata: { namespace: "app", name: "broken" }, spec: "invalid" as unknown as Record<string, unknown> };
   const invalidPorts = service("app", "bad-port", "192.0.2.20", [{ port: "80" }, { port: 0 }, { port: 70_000 }]);
   const links = serviceEnvironment([malformed, invalidPorts], "app", true);
   assert.equal(links.has("BROKEN_SERVICE_HOST"), false);

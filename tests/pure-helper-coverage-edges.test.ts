@@ -62,7 +62,11 @@ test("built-in API deprecation follows the selected emulation release", () => {
     apiVersion: "resource.k8s.io/v1beta2", group: "resource.k8s.io", version: "v1beta2", plural: "resourceslices",
     singularName: "resourceslice", kind: "ResourceSlice", namespaced: false, verbs: ["get"],
   };
-  assert.equal(builtinDeprecation(resource, "1.35"), undefined);
+  const notYetDeprecated: ResourceDefinition = { ...resource, apiVersion: "certificates.k8s.io/v1beta1", group: "certificates.k8s.io",
+    version: "v1beta1", plural: "clustertrustbundles", kind: "ClusterTrustBundle" };
+  assert.equal(builtinDeprecation(notYetDeprecated, "1.36"), undefined);
+  assert.equal(builtinDeprecation(notYetDeprecated, "1.37")?.removedRelease, "1.40");
+  assert.equal(builtinDeprecation(resource, "1.36")?.removedRelease, "1.39");
   assert.deepEqual(builtinDeprecation(resource, "1.37"), {
     warning: "resource.k8s.io/v1beta2 ResourceSlice is deprecated in v1.36+, unavailable in v1.39+",
     removedRelease: "1.39",
@@ -120,10 +124,10 @@ test("PersistentVolume status preserves unchanged transition times and initializ
   initializePersistentVolumeStatus(volume);
   assert.equal((volume.status as { phase: string }).phase, "Pending");
   const previous = { ...volume, status: { phase: "Bound", lastPhaseTransitionTime: "2026-01-01T00:00:00Z" } };
-  const next = { ...volume, status: { phase: "Bound" } };
+  const next: KubernetesObject = { ...volume, status: { phase: "Bound" } };
   preparePersistentVolumeStatus(next, previous);
   assert.equal((next.status as { lastPhaseTransitionTime: string }).lastPhaseTransitionTime, "2026-01-01T00:00:00Z");
-  const changed = { ...previous, status: { phase: "Released" } };
+  const changed: KubernetesObject = { ...previous, status: { phase: "Released" } };
   preparePersistentVolumeStatus(changed, previous);
   assert.equal((changed.status as { phase: string; lastPhaseTransitionTime: string }).phase, "Released");
   assert.equal(typeof (changed.status as { lastPhaseTransitionTime: string }).lastPhaseTransitionTime, "string");
@@ -136,39 +140,42 @@ test("PersistentVolume status preserves unchanged transition times and initializ
 });
 
 test("Pod QoS combines container resources and honors reported classes", () => {
-  assert.equal(computePodQosClass({ spec: { containers: [null, { resources: { requests: { cpu: "1" }, limits: { cpu: "2" } } }] } }), "Burstable");
-  assert.equal(computePodQosClass({ spec: { resources: { requests: { cpu: "1", memory: "1Gi" }, limits: { cpu: "1", memory: "1Gi" } } } }), "Guaranteed");
-  assert.equal(getPodQosClass({ spec: {}, status: { qosClass: "Burstable" } }), "Burstable");
-  assert.equal(computePodQosClass({ spec: { containers: [] } }), "BestEffort");
-  assert.equal(computePodQosClass({ spec: null }), "BestEffort");
-  assert.equal(computePodQosClass({ spec: { containers: "invalid", initContainers: "invalid" } }), "BestEffort");
-  assert.equal(computePodQosClass({ spec: { resources: { requests: { "hugepages-2Mi": "1Mi" } } } }), "BestEffort");
-  assert.equal(computePodQosClass({ spec: { containers: [
+  const qos = (pod: object) => computePodQosClass(pod as KubernetesObject);
+  const reportedQos = (pod: object) => getPodQosClass(pod as KubernetesObject);
+  assert.equal(qos({ spec: { containers: [null, { resources: { requests: { cpu: "1" }, limits: { cpu: "2" } } }] } }), "Burstable");
+  assert.equal(qos({ spec: { resources: { requests: { cpu: "1", memory: "1Gi" }, limits: { cpu: "1", memory: "1Gi" } } } }), "Guaranteed");
+  assert.equal(reportedQos({ spec: {}, status: { qosClass: "Burstable" } }), "Burstable");
+  assert.equal(qos({ spec: { containers: [] } }), "BestEffort");
+  assert.equal(qos({ spec: null }), "BestEffort");
+  assert.equal(qos({ spec: { containers: "invalid", initContainers: "invalid" } }), "BestEffort");
+  assert.equal(qos({ spec: { resources: { requests: { "hugepages-2Mi": "1Mi" } } } }), "BestEffort");
+  assert.equal(qos({ spec: { containers: [
     { resources: {} }, { resources: { requests: { cpu: "1", memory: "1Gi" }, limits: { cpu: "1", memory: "1Gi" } } },
   ] } }), "Burstable");
-  assert.equal(computePodQosClass({ spec: { initContainers: [{ resources: {} }] } }), "BestEffort");
-  assert.equal(getPodQosClass({ spec: { containers: [] } }), "BestEffort");
+  assert.equal(qos({ spec: { initContainers: [{ resources: {} }] } }), "BestEffort");
+  assert.equal(reportedQos({ spec: { containers: [] } }), "BestEffort");
 });
 
 test("disabled workload preemption policy is dropped only when not retained", () => {
-  const group: KubernetesObject = { kind: "PodGroup", spec: { preemptionPolicy: "Never" } };
-  dropDisabledGroupPreemptionPolicy(group);
+  const drop = (object: object, previous?: object) => dropDisabledGroupPreemptionPolicy(object as KubernetesObject, previous as KubernetesObject | undefined);
+  const group = { kind: "PodGroup", spec: { preemptionPolicy: "Never" } };
+  drop(group);
   assert.equal((group.spec as Record<string, unknown>).preemptionPolicy, undefined);
-  const unchanged: KubernetesObject = { kind: "PodGroup", spec: { preemptionPolicy: "Never" } };
-  dropDisabledGroupPreemptionPolicy(unchanged, { spec: { preemptionPolicy: "Never" } });
+  const unchanged = { kind: "PodGroup", spec: { preemptionPolicy: "Never" } };
+  drop(unchanged, { spec: { preemptionPolicy: "Never" } });
   assert.equal((unchanged.spec as Record<string, unknown>).preemptionPolicy, "Never");
-  const workload: KubernetesObject = { kind: "Workload", spec: { podGroupTemplates: [null, { name: "group", preemptionPolicy: "Never" }] } };
-  dropDisabledGroupPreemptionPolicy(workload);
+  const workload = { kind: "Workload", spec: { podGroupTemplates: [null, { name: "group", preemptionPolicy: "Never" }] } };
+  drop(workload);
   assert.equal(((workload.spec as { podGroupTemplates: Array<Record<string, unknown>> }).podGroupTemplates[1])?.preemptionPolicy, undefined);
-  dropDisabledGroupPreemptionPolicy({ kind: "Other", spec: { preemptionPolicy: "Never" } });
-  dropDisabledGroupPreemptionPolicy({ kind: "Workload", spec: "invalid" });
-  const nested: KubernetesObject = { kind: "Workload", spec: { compositePodGroupTemplates: [
+  drop({ kind: "Other", spec: { preemptionPolicy: "Never" } });
+  drop({ kind: "Workload", spec: "invalid" });
+  const nested = { kind: "Workload", spec: { compositePodGroupTemplates: [
     { name: "keep", preemptionPolicy: "Never", podGroupTemplates: [{ name: "nested", preemptionPolicy: "Never" }] },
   ] } };
-  const previous: KubernetesObject = { kind: "Workload", spec: { compositePodGroupTemplates: [
+  const previous = { kind: "Workload", spec: { compositePodGroupTemplates: [
     { name: "keep", preemptionPolicy: "Never", podGroupTemplates: [{ name: "nested", preemptionPolicy: "Never" }] },
   ] } };
-  dropDisabledGroupPreemptionPolicy(nested, previous);
+  drop(nested, previous);
   const composite = (nested.spec as { compositePodGroupTemplates: Array<{ podGroupTemplates: Array<Record<string, unknown>>; preemptionPolicy?: string }> })
     .compositePodGroupTemplates[0];
   assert.equal(composite?.preemptionPolicy, "Never");
@@ -184,13 +191,15 @@ test("sysctl allowlists tolerate unrecognized kernel versions and malformed entr
 });
 
 test("required node features include bind mounts and host-network user namespaces", () => {
-  assert.deepEqual(requiredNodeFeatures({}), []);
-  assert.deepEqual(requiredNodeFeatures({ spec: { hostNetwork: true, hostUsers: false,
+  const features = (pod: object) => requiredNodeFeatures(pod as KubernetesObject);
+  const declares = (node: object, required: readonly string[]) => nodeDeclaresFeatures(node as KubernetesObject, required);
+  assert.deepEqual(features({}), []);
+  assert.deepEqual(features({ spec: { hostNetwork: true, hostUsers: false,
     containers: [{ volumeMounts: [{ bindMountOptions: ["ro"] }] }],
     initContainers: [{ restartPolicyRules: [{ action: "RestartAllContainers" }] }] } }),
   ["VolumeBindMountOptions", "RestartAllContainersOnContainerExits", "UserNamespacesHostNetworkSupport"]);
-  assert.equal(nodeDeclaresFeatures({ status: { declaredFeatures: ["VolumeBindMountOptions"] } }, ["VolumeBindMountOptions"]), true);
-  assert.equal(nodeDeclaresFeatures({ status: {} }, ["RestartAllContainersOnContainerExits"]), false);
+  assert.equal(declares({ status: { declaredFeatures: ["VolumeBindMountOptions"] } }, ["VolumeBindMountOptions"]), true);
+  assert.equal(declares({ status: {} }, ["RestartAllContainersOnContainerExits"]), false);
 });
 
 test("paged snapshot fallback rejects empty pages that claim more results", async () => {
@@ -207,8 +216,9 @@ test("paged snapshot fallback rejects empty pages that claim more results", asyn
   const active = new AbortController();
   const activeStore = { listPage: async () => ({ revision: "1", items: [], more: false }) } as unknown as ObjectStore;
   const activeSnapshot = await openStoreListSnapshot(activeStore, resource, "default", { limit: 1, signal: active.signal });
-  await activeSnapshot.pages.next();
-  assert.equal((await activeSnapshot.pages.next()).done, true);
+  const pages = activeSnapshot.pages[Symbol.asyncIterator]();
+  await pages.next();
+  assert.equal((await pages.next()).done, true);
   const snapshot = await openStoreListSnapshot(store, resource, "default", { limit: 1 });
   await assert.rejects(async () => {
     for await (const _page of snapshot.pages) { /* consume the first page */ }

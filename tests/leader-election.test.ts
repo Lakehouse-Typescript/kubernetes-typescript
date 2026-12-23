@@ -308,7 +308,7 @@ test("lease takeover increments transitions and replaces malformed lease specs",
       return {
         apiVersion: "coordination.k8s.io/v1", kind: "Lease",
         metadata: { name: "controller", namespace: "test", resourceVersion: "1" }, spec: "invalid",
-      } satisfies KubernetesObject;
+      } as unknown as KubernetesObject;
     },
     async update(_resource: ResourceDefinition, object: KubernetesObject) { return object; },
   } as unknown as ObjectStore;

@@ -57,3 +57,48 @@ test("policy configuration rejects missing constraints and incomplete bindings",
   };
   assert.throws(() => validateAdmissionPolicyConfiguration(binding, bindingObject, checkExpression));
 });
+
+test("policy configuration reports condition, expression, variable, audit and protected-resource edges", () => {
+  const policy = registry.getByPlural("validatingadmissionpolicies", "admissionregistration.k8s.io", "v1")!;
+  const protectedRule = {
+    apiGroups: ["admissionregistration.k8s.io"], apiVersions: ["v1"],
+    resources: ["validatingadmissionpolicies"], operations: ["CREATE"],
+  };
+  const conditions = [null,
+    { name: "duplicate", expression: "true" },
+    { name: "duplicate", expression: "true" },
+    ...Array.from({ length: 62 }, (_, index) => ({ name: `condition-${index}`, expression: "true" })),
+  ];
+  const object: KubernetesObject = {
+    apiVersion: policy.apiVersion,
+    kind: policy.kind,
+    metadata: { name: "edges" },
+    spec: {
+      matchConstraints: { resourceRules: [protectedRule], matchPolicy: "Unknown" },
+      failurePolicy: "Unknown",
+      matchConditions: conditions,
+      validations: [
+        { expression: "true\nfalse", message: "" },
+        { expression: "true", message: "line one\nline two", messageExpression: "number", reason: "Unknown" },
+        { expression: "broken" },
+      ],
+      variables: [null, { name: "not-valid", expression: "broken" },
+        { name: "valid", expression: "true" }, { name: "valid", expression: "true" }],
+      auditAnnotations: [null, { key: "", valueExpression: "broken" },
+        { key: "example.com/result", valueExpression: "number" },
+        { key: "example.com/result", valueExpression: "null" }],
+    },
+  };
+  const checkExpression = (expression: string) => {
+    if (expression === "broken") return { valid: false, error: new Error("invalid expression") };
+    if (expression === "number") return { valid: true, type: "int" };
+    if (expression === "null") return { valid: true, type: "null" };
+    return { valid: true, type: "bool" };
+  };
+
+  assert.throws(() => validateAdmissionPolicyConfiguration(policy, object, checkExpression));
+  assert.doesNotThrow(() => validateAdmissionPolicyConfiguration(policy, {
+    ...object,
+    spec: { matchConstraints: { resourceRules: [protectedRule] }, validations: [{ expression: "true" }] },
+  }, checkExpression, true));
+});

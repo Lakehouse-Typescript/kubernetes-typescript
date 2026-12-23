@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canDecodeManagedFields, isManagedFieldsReset, metadataCauses, validFieldManager } from "../src/api/metadata-validation.js";
-import type { KubernetesObject } from "../src/api/types.js";
+import type { KubernetesObject, ManagedFieldsEntry, OwnerReference } from "../src/api/types.js";
 
 function object(metadata: KubernetesObject["metadata"]): KubernetesObject {
   return { apiVersion: "v1", kind: "ConfigMap", metadata };
@@ -43,7 +43,7 @@ test("managed field sets recognize resets and validate field managers", () => {
   assert.equal(validFieldManager("editor\n"), false);
   assert.equal(validFieldManager("é".repeat(65)), false);
   const invalid = object({ name: "config", namespace: "default", managedFields: [
-    { ...entry, manager: "x\n", subresource: "x".repeat(257), operation: "Invalid" as "Apply", fieldsType: "Other" },
+    { ...entry, manager: "x\n", subresource: "x".repeat(257), operation: "Invalid" as "Apply", fieldsType: "Other" as "FieldsV1" },
   ] });
   assert.deepEqual(metadataCauses(invalid, true).map((cause) => cause.field), [
     "metadata.managedFields[0].operation", "metadata.managedFields[0].fieldsType",
@@ -62,7 +62,7 @@ test("managed fields accept reset values and reject malformed field-set keys", (
     assert.equal(canDecodeManagedFields([{ ...entry, fieldsV1 }]), false, JSON.stringify(fieldsV1));
   }
 
-  const malformed = object({ name: "config", namespace: "", ownerReferences: [null, {}], managedFields: [null, {}] });
+  const malformed = object({ name: "config", namespace: "", ownerReferences: [null, {}] as unknown as OwnerReference[], managedFields: [null, {}] as unknown as ManagedFieldsEntry[] });
   const fields = metadataCauses(malformed, true).map((cause) => cause.field);
   for (const field of [
     "metadata.namespace", "metadata.ownerReferences[0]", "metadata.ownerReferences[1].apiVersion",

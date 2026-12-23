@@ -223,3 +223,48 @@ test("Job cleanup removes its finalizer and marks Pods with other finalizers for
     await store.close();
   }
 });
+
+test("Indexed Jobs skip incomplete success-policy rules and use the first matching rule", async () => {
+  const registry = new ResourceRegistry();
+  const store = new MemoryObjectStore();
+  const jobs = registry.getByPlural("jobs", "batch", "v1")!;
+  const pods = registry.getByPlural("pods")!;
+  const errors: unknown[] = [];
+  const controller = new JobController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
+    reconcile(jobs: ResourceDefinition, pods: ResourceDefinition): Promise<void>;
+  };
+
+  try {
+    await store.create(jobs, {
+      apiVersion: "batch/v1", kind: "Job", metadata: { name: "policy", namespace: "ns", uid: "policy-uid", generation: 1 },
+      spec: {
+        manualSelector: true,
+        completionMode: "Indexed",
+        completions: 4,
+        selector: { matchLabels: { app: "work" } },
+        successPolicy: { rules: [
+          null,
+          { succeededIndexes: "4" },
+          { succeededCount: 2 },
+          { succeededCount: 2, succeededIndexes: "0-1" },
+          { succeededIndexes: "0-1" },
+          { succeededCount: 1, succeededIndexes: "0-1" },
+        ] },
+        template: { metadata: { labels: { app: "work" } }, spec: {
+          restartPolicy: "Never", containers: [{ name: "work", image: "example" }],
+        } },
+      },
+      status: { completedIndexes: "0" },
+    });
+
+    await controller.reconcile(jobs, pods);
+
+    const conditions = records((await store.get(jobs, "ns", "policy"))?.status?.conditions);
+    const complete = conditions.find((condition) => condition.type === "Complete" && condition.status === "True");
+    assert.deepEqual(errors, []);
+    assert.equal(complete?.reason, "SuccessPolicy");
+    assert.equal(complete?.message, "Matched rules at index 5");
+  } finally {
+    await store.close();
+  }
+});

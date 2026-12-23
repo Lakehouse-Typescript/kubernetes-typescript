@@ -142,7 +142,7 @@ test("CSI clones bound claims and protects the source through binding", { timeou
     assert.equal((await store.get(volumes, undefined, "available"))?.metadata.finalizers, undefined);
     assert.ok(!deletions.some((request) => request.volume_id === "retained-handle" || request.volume_id === "available-handle"));
     const sources = [
-      { name: "static", source: { csi: { driver, volumeHandle: "static-handle" } }, annotations: {} },
+      { name: "static", source: { csi: { driver, volumeHandle: "static-handle" } }, annotations: {} as Record<string, string> },
       { name: "migrated", source: { awsElasticBlockStore: { volumeID: "aws://us-east-1a/vol-123" } },
         annotations: { "pv.kubernetes.io/provisioned-by": "kubernetes.io/aws-ebs", "pv.kubernetes.io/migrated-to": "ebs.csi.aws.com" } },
     ];

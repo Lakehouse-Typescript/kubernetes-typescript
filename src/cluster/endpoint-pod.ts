@@ -1,4 +1,4 @@
-import { record } from "../api/json.js";
+import { record, records } from "../api/json.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { StoreChange } from "../storage/object-store.js";
 import { isDeepStrictEqual } from "node:util";
@@ -7,11 +7,13 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function podReady(status: Record<string, unknown>): boolean {
-  return Array.isArray(status.conditions) && status.conditions.some((condition) => {
-    const value = record(condition);
-    return value?.type === "Ready" && value.status === "True";
-  });
+// Keep whether the Pod is ready and since when. The first Ready condition has the transition time.
+function readyConditions(status: Record<string, unknown>): Record<string, unknown>[] {
+  const conditions = records(status.conditions).filter((condition) => condition.type === "Ready");
+  const ready = conditions.some((condition) => condition.status === "True");
+  const lastTransitionTime = stringValue(conditions[0]?.lastTransitionTime);
+  if (!ready && lastTransitionTime === undefined) return [];
+  return [{ type: "Ready", status: ready ? "True" : "False", ...(lastTransitionTime === undefined ? {} : { lastTransitionTime }) }];
 }
 
 function containerPorts(value: unknown, sidecarsOnly: boolean): Record<string, unknown>[] {
@@ -61,7 +63,6 @@ function sameContainerPortInputs(left: unknown, right: unknown, sidecarsOnly: bo
 export function projectEndpointPod(pod: KubernetesObject): KubernetesObject {
   const spec = record(pod.spec) ?? {};
   const status = record(pod.status) ?? {};
-  const ready = podReady(status);
   const podIPs: Array<{ ip: string }> = [];
   if (Array.isArray(status.podIPs)) {
     for (const item of status.podIPs) {
@@ -82,7 +83,7 @@ export function projectEndpointPod(pod: KubernetesObject): KubernetesObject {
     },
     status: {
       phase: stringValue(status.phase), podIP: stringValue(status.podIP), podIPs,
-      conditions: ready ? [{ type: "Ready", status: "True" }] : [],
+      conditions: readyConditions(status),
     },
   };
 }
@@ -94,7 +95,8 @@ function sameEndpointInputs(left: KubernetesObject, right: KubernetesObject): bo
     left.metadata.namespace !== right.metadata.namespace || left.metadata.uid !== right.metadata.uid ||
     left.metadata.deletionTimestamp !== right.metadata.deletionTimestamp || !isDeepStrictEqual(left.metadata.labels, right.metadata.labels)) return false;
   const a = record(left.status) ?? {}, b = record(right.status) ?? {};
-  if (a.phase !== b.phase || a.podIP !== b.podIP || !isDeepStrictEqual(a.podIPs, b.podIPs) || podReady(a) !== podReady(b)) return false;
+  if (a.phase !== b.phase || a.podIP !== b.podIP || !isDeepStrictEqual(a.podIPs, b.podIPs) ||
+    !isDeepStrictEqual(readyConditions(a), readyConditions(b))) return false;
   if (left.spec === right.spec) return true;
   const x = record(left.spec) ?? {}, y = record(right.spec) ?? {};
   if (x.nodeName !== y.nodeName || x.hostname !== y.hostname || x.subdomain !== y.subdomain) return false;

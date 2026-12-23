@@ -9,7 +9,7 @@ test("Kubernetes URL CEL matches upstream parsing and accessors", async () => {
   };
   for (const { expression, value, error } of fixture.cases) {
     if (error !== undefined) {
-      await assert.rejects(async () => parseAdmissionCondition(expression)({}), undefined, expression);
+      await assert.rejects(async () => parseAdmissionCondition(expression)({}), Error, expression);
     } else {
       assert.equal(String(await parseAdmissionCondition(expression)({})), value, expression);
     }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:https";
+import { createServer } from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -88,7 +89,10 @@ test("structured JWT discovery and JWKS loading handle invalid responses and cac
         response.end("x".repeat(maximumResponseBytes + 1));
         return;
       }
-      const cacheControl = mode === "cache-default" ? undefined : mode === "cache-capped" ? "public, max-age=999999999" : "max-age=3600";
+      const cacheControl = mode === "cache-default" ? undefined
+        : mode === "cache-capped" ? "public, max-age=999999999"
+          : mode === "cache-unsafe" ? "max-age=999999999999999999999999999999"
+            : "max-age=3600";
       respondJson(response, { keys: [publicJwk] }, cacheControl);
       return;
     }
@@ -154,6 +158,17 @@ test("structured JWT discovery and JWKS loading handle invalid responses and cac
       assert.ok(expiry - Date.now() <= 24 * 60 * 60_000);
     } finally {
       capped.close();
+    }
+
+    mode = "cache-unsafe";
+    const unsafe = new StructuredJwtAuthenticator({ configFile: configPath });
+    try {
+      await unsafe.initialize();
+      const expiry = (unsafe as unknown as { providers: Array<{ jwksExpiresAt: number }> }).providers[0]!.jwksExpiresAt;
+      assert.ok(expiry - Date.now() > 4 * 60_000);
+      assert.ok(expiry - Date.now() < 6 * 60_000);
+    } finally {
+      unsafe.close();
     }
   } finally {
     server.closeAllConnections();

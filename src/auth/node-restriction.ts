@@ -1,9 +1,10 @@
-import { isDeepStrictEqual } from "node:util";
 import { ApiError } from "../api/errors.js";
 import { record, records } from "../api/json.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
+import { semanticallyEqual } from "../api/semantic-equality.js";
 import type { KubernetesObject } from "../api/types.js";
 import { certificateRequestInfo, kubeletClientSigner, kubeletServingSigner } from "../cluster/certificate-signing.js";
+import { translatedPersistentVolume, translateInTreeVolume } from "../storage/csi-migration.js";
 import { podVolumeClaimName } from "../storage/ephemeral-volume.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import type { UserInfo } from "./authentication.js";
@@ -15,6 +16,13 @@ const kubeletLabels = new Set([
   "failure-domain.beta.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/region",
   "beta.kubernetes.io/instance-type", "node.kubernetes.io/instance-type", "kubernetes.io/os", "kubernetes.io/arch",
   "beta.kubernetes.io/os", "beta.kubernetes.io/arch",
+]);
+
+// These volumes only refer to the API when they name a Secret.
+const mirrorVolumeSources = new Set([
+  "awsElasticBlockStore", "azureDisk", "cephfs", "cinder", "downwardAPI", "emptyDir", "fc", "flexVolume", "flocker",
+  "gcePersistentDisk", "gitRepo", "hostPath", "image", "iscsi", "nfs", "photonPersistentDisk", "portworxVolume", "quobyte",
+  "rbd", "scaleIO", "storageos", "vsphereVolume",
 ]);
 
 function forbidden(message: string): never { throw new ApiError("Forbidden", "NodeRestriction: " + message); }
@@ -42,7 +50,10 @@ function mirrorReferencesAPI(pod: KubernetesObject): boolean {
   for (const volume of records(spec.volumes)) {
     const sources = Object.keys(volume).filter((key) => key !== "name");
     if (sources.length !== 1) return true;
-    if (["emptyDir", "hostPath", "downwardAPI", "nfs", "image"].includes(sources[0]!)) continue;
+    if (mirrorVolumeSources.has(sources[0]!)) {
+      if (record(record(volume[sources[0]!])?.secretRef)?.name) return true;
+      continue;
+    }
     if (sources[0] === "projected" && records(record(volume.projected)?.sources).every((source) =>
       Object.keys(source).length === 1 && source.downwardAPI != null)) continue;
     return true;
@@ -57,6 +68,8 @@ function pvcStatusComparable(object: KubernetesObject): KubernetesObject {
   const status = copy.status ?? {};
   for (const field of ["capacity", "conditions", "allocatedResourceStatuses", "allocatedResources"]) delete status[field];
   copy.status = status;
+  copy.metadata.labels ??= {};
+  copy.metadata.annotations ??= {};
   return copy;
 }
 
@@ -77,18 +90,18 @@ export class NodeRestriction {
       if (operation === "delete") return;
       const spec = object.spec ?? {};
       const old = previous?.spec ?? {};
-      if (spec.configSource != null && !isDeepStrictEqual(spec.configSource, old.configSource)) forbidden("cannot set configSource");
-      if (previous !== undefined && (!isDeepStrictEqual(spec.taints, old.taints) ||
-          !isDeepStrictEqual(object.metadata.ownerReferences, previous.metadata.ownerReferences))) forbidden("cannot modify taints or owner references");
+      if (spec.configSource != null && !semanticallyEqual(spec.configSource, old.configSource)) forbidden("cannot set configSource");
+      if (previous !== undefined && (!semanticallyEqual(spec.taints, old.taints) ||
+          !semanticallyEqual(object.metadata.ownerReferences, previous.metadata.ownerReferences))) forbidden("cannot modify taints or owner references");
       checkLabels(object.metadata.labels, previous?.metadata.labels);
       return;
     }
     if (group === "" && kind === "Pod") {
       if (subresource === "status" && operation === "update" && previous !== undefined) {
         if (previous.spec?.nodeName !== node) forbidden("can only update status of Pods on this node");
-        if (!isDeepStrictEqual(object.metadata.labels, previous.metadata.labels) ||
+        if (!semanticallyEqual(object.metadata.labels ?? {}, previous.metadata.labels ?? {}) ||
           ["resourceClaimStatuses", "extendedResourceClaimStatus", "nodeAllocatableResourceClaimStatuses"].some((key) =>
-            !isDeepStrictEqual(object.status?.[key], previous.status?.[key]))) forbidden("cannot modify Pod labels or resource claim status");
+            !semanticallyEqual(object.status?.[key], previous.status?.[key]))) forbidden("cannot modify Pod labels or resource claim status");
         return;
       }
       if (subresource === "eviction" && operation === "create") {
@@ -116,7 +129,7 @@ export class NodeRestriction {
     }
     if (group === "" && kind === "PersistentVolumeClaim") {
       if (subresource !== "status" || operation !== "update" || previous === undefined ||
-          !isDeepStrictEqual(pvcStatusComparable(object), pvcStatusComparable(previous))) forbidden("can only update PVC capacity and conditions");
+          !semanticallyEqual(pvcStatusComparable(object), pvcStatusComparable(previous))) forbidden("can only update PVC capacity and conditions");
       return;
     }
     if (group === "coordination.k8s.io" && kind === "Lease") {
@@ -126,7 +139,7 @@ export class NodeRestriction {
     }
     if (group === "storage.k8s.io" && kind === "CSINode") {
       sameName();
-      if (subresource === "status" && previous !== undefined && !isDeepStrictEqual(object.spec, previous.spec)) forbidden("cannot modify CSINode spec through status");
+      if (subresource === "status" && previous !== undefined && !semanticallyEqual(object.spec, previous.spec)) forbidden("cannot modify CSINode spec through status");
       return;
     }
     if (group === "resource.k8s.io" && kind === "ResourceSlice") {
@@ -139,6 +152,25 @@ export class NodeRestriction {
       try { commonName = certificateRequestInfo(object).commonName; } catch { return forbidden("invalid certificate signing request"); }
       if (commonName !== "system:node:" + node) forbidden("certificate common name must match the node");
     }
+  }
+
+  private async lookup(plural: string, group: string, namespace: string | undefined, name: string): Promise<KubernetesObject> {
+    const resource = this.registry.getByPlural(plural, group);
+    const object = resource === undefined ? undefined : await this.store.get(resource, namespace, name);
+    if (object === undefined) throw new Error(plural + " " + name + " not found");
+    return object;
+  }
+
+  private async volumeDriver(pod: KubernetesObject, volume: Record<string, unknown>, namespace: string): Promise<unknown> {
+    const claimName = podVolumeClaimName(pod, volume);
+    if (claimName !== undefined) {
+      const claim = await this.lookup("persistentvolumeclaims", "", namespace, claimName);
+      const volumeName = claim.spec?.volumeName;
+      const persistentVolume = await this.lookup("persistentvolumes", "", undefined, typeof volumeName === "string" ? volumeName : "");
+      return record(translatedPersistentVolume(persistentVolume)?.spec?.csi)?.driver;
+    }
+    if (record(volume.csi) !== undefined) return record(volume.csi)?.driver;
+    return translateInTreeVolume(volume, undefined, { name: String(volume.name), namespace })?.csi.driver;
   }
 
   async token(user: UserInfo, namespace: string, account: string, request: unknown,
@@ -159,27 +191,23 @@ export class NodeRestriction {
     const audiences = Array.isArray(spec.audiences) ? spec.audiences : [];
     if (audiences.length > 1 || audiences.some((entry) => typeof entry !== "string")) return forbidden("may request at most one token audience");
     const audience = String(audiences[0] ?? "");
+    let lookupError: string | undefined;
     for (const volume of records(pod.spec?.volumes)) {
       if (records(record(volume.projected)?.sources).some((source) => {
         const token = record(source.serviceAccountToken);
         return token !== undefined && (token.audience ?? "") === audience;
       })) return;
-      let driver = record(volume.csi)?.driver;
-      const claimName = podVolumeClaimName(pod, volume);
-      if (claimName !== undefined) {
-        const claims = this.registry.getByPlural("persistentvolumeclaims");
-        const volumes = this.registry.getByPlural("persistentvolumes");
-        const claim = claims === undefined ? undefined : await this.store.get(claims, namespace, claimName);
-        const volumeName = claim?.spec?.volumeName;
-        const pv = volumes === undefined || typeof volumeName !== "string" ? undefined : await this.store.get(volumes, undefined, volumeName);
-        driver = record(pv?.spec?.csi)?.driver;
-      }
-      if (typeof driver === "string") {
-        const drivers = this.registry.getByPlural("csidrivers", "storage.k8s.io");
-        const object = drivers === undefined ? undefined : await this.store.get(drivers, undefined, driver);
-        if (records(object?.spec?.tokenRequests).some((entry) => entry.audience === audience)) return;
+      try {
+        const driver = await this.volumeDriver(pod, volume, namespace);
+        if (typeof driver !== "string" || driver === "") continue;
+        const object = await this.lookup("csidrivers", "storage.k8s.io", undefined, driver);
+        if (records(object.spec?.tokenRequests).some((entry) => (entry.audience ?? "") === audience)) return;
+      } catch (error) {
+        lookupError ??= error instanceof Error ? error.message : String(error);
       }
     }
+    // Kubernetes does not fall back to the authorizer when a volume's audiences are unknown.
+    if (lookupError !== undefined) forbidden("cannot validate the token audience: " + lookupError);
     if (!await allowed({ verb: "request-serviceaccounts-token-audience", group: "", resource: audience, namespace, name: account })) {
       forbidden("token audience is not referenced by the Pod");
     }

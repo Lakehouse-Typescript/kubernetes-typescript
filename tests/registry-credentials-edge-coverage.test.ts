@@ -35,11 +35,13 @@ function dockerSecret(name: string, config: string, metadata: KubernetesObject["
   };
 }
 
+const bare = (value: object) => value as unknown as KubernetesObject;
+
 function unlabelledSecret(value: string, encoded = true): KubernetesObject {
   return {
     apiVersion: "v1", kind: "Secret", type: "kubernetes.io/dockerconfigjson",
     data: { ".dockerconfigjson": encoded ? Buffer.from(value).toString("base64") : value },
-  } as KubernetesObject;
+  } as unknown as KubernetesObject;
 }
 
 function pod(secretNames: unknown[] = [], namespace?: string): KubernetesObject {
@@ -125,10 +127,10 @@ test("tracked image credentials retain Secret identity and Docker Hub ordering t
 
 test("registry Secret shapes validate base64, JSON and authentication fields", async () => {
   const values: Record<string, Secret> = {
-    unsupported: { value: { type: "Opaque", data: { ".dockerconfigjson": Buffer.from("{}").toString("base64") } } },
-    noData: { value: { type: "kubernetes.io/dockerconfigjson" } },
-    noKey: { value: { type: "kubernetes.io/dockerconfigjson", data: {} } },
-    empty: { value: { type: "kubernetes.io/dockerconfigjson", data: { ".dockerconfigjson": "" } } },
+    unsupported: { value: bare({ type: "Opaque", data: { ".dockerconfigjson": Buffer.from("{}").toString("base64") } }) },
+    noData: { value: bare({ type: "kubernetes.io/dockerconfigjson" }) },
+    noKey: { value: bare({ type: "kubernetes.io/dockerconfigjson", data: {} }) },
+    empty: { value: bare({ type: "kubernetes.io/dockerconfigjson", data: { ".dockerconfigjson": "" } }) },
     noAuths: { value: dockerSecret("noAuths", "{}") },
     emptyAuths: { value: dockerSecret("emptyAuths", JSON.stringify({ auths: {} })) },
     emptyCredential: { value: dockerSecret("emptyCredential", JSON.stringify({ auths: { "registry.example.test": {} } })) },

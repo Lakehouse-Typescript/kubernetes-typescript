@@ -373,6 +373,12 @@ export class EncryptionConfigurationTransformer implements StorageValueTransform
     return current.kind !== "identity";
   }
 
+  // Startup migration skips values while KMS is unavailable. An update must not report them as current.
+  async isStale(encoded: Buffer, context: string): Promise<boolean> {
+    const current = this.writeProvider(context);
+    return current instanceof KmsV2StorageTransformer && !current.isReady || this.requiresMigration(encoded, context);
+  }
+
   private chainFor(context: string): ResourceProviderChain | undefined {
     const resource = resourceFromContext(context);
     if (resource === undefined) return undefined;

@@ -27,7 +27,7 @@ test("HPA selector refresh skips invalid targets and retains prior selectors aft
   const store = new MemoryObjectStore();
   const registry = new ResourceRegistry();
   const deployments = registry.getByPlural("deployments", "apps", "v1")!;
-  const controller = new HorizontalPodAutoscalerController(store, registry) as HorizontalPodAutoscalerController & {
+  const controller = new HorizontalPodAutoscalerController(store, registry) as unknown as {
     refreshSelectors(objects: KubernetesObject[]): Promise<void>;
     selectors: Map<string, SelectorEntry>;
   };
@@ -122,7 +122,7 @@ test("HPA selector refresh accepts a previously scaled zero target when its metr
   const store = new MemoryObjectStore();
   const registry = new ResourceRegistry();
   const deployments = registry.getByPlural("deployments", "apps", "v1")!;
-  const controller = new HorizontalPodAutoscalerController(store, registry, { scaleToZero: true }) as HorizontalPodAutoscalerController & {
+  const controller = new HorizontalPodAutoscalerController(store, registry, { scaleToZero: true }) as unknown as {
     refreshSelectors(objects: KubernetesObject[]): Promise<void>;
     selectors: Map<string, SelectorEntry>;
   };

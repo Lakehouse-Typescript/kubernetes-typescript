@@ -4,6 +4,7 @@ import {
   podNodeNameFor, projectObjectMetadata, projectWatchChange, watchMetadataChanged,
   type StoreChange, type StoreWatchEvent, type WatchOptions, type WatchSubscription,
 } from "./object-store.js";
+import { storedChangeByteSize } from "./object-size.js";
 import { ApiError } from "../api/errors.js";
 
 interface Subscriber {
@@ -18,8 +19,16 @@ interface Subscriber {
   queue: AsyncQueue<StoreWatchEvent>;
 }
 
-// One upstream watch per resource. Older snapshots use a separate replay
-// because the hub does not retain event history.
+function matchesNode({ node }: Subscriber, change: StoreChange): boolean {
+  return node === undefined || podNodeNameFor(change.object) === node ||
+    change.previous !== undefined && podNodeNameFor(change.previous) === node;
+}
+
+const maxHistoryEvents = 1_024;
+const maxHistoryBytes = 4 * 1024 * 1024;
+
+// One upstream watch per resource. Recent events are retained because a client usually lists
+// at one revision and starts watching from it a little later. Older revisions use a separate replay.
 export class ResourceWatchHub {
   private readonly controller = new AbortController();
   private readonly all = new Set<Subscriber>();
@@ -27,24 +36,27 @@ export class ResourceWatchHub {
   private readonly nodes = new Map<string, Set<Subscriber>>();
   private readonly bookmarks = new Set<Subscriber>();
   private subscriberCount = 0;
-  private ownedProjections = 0;
   private closed = false;
-  private deliveredRevision: bigint;
+  private history: Array<{ change: StoreChange; bytes: number }> = [];
+  private historyStart = 0;
+  private historyBytes = 0;
+  // Every event after this revision is in the history.
+  private historyFloor: bigint;
+  private completedRevision = 0n;
 
   constructor(revision: bigint, private readonly onClose: () => void) {
-    this.deliveredRevision = revision;
+    this.historyFloor = revision;
   }
 
   get signal(): AbortSignal { return this.controller.signal; }
   get isClosed(): boolean { return this.closed; }
-  get reuseDecodedValues(): boolean { return this.ownedProjections > 0; }
 
   subscribe(options: WatchOptions, revision: bigint): Pick<WatchSubscription, "events" | "close"> | undefined {
-    if (this.closed || revision < this.deliveredRevision) return undefined;
+    if (this.closed || revision < this.historyFloor) return undefined;
     const node = options.podNodeName;
     const subscriber: Subscriber = {
       node, namespace: options.namespace, revision,
-      queue: createWatchQueue(options.metadataFields === undefined && options.projectLiveChange === undefined),
+      queue: createWatchQueue(options.metadataFields === undefined && options.projectLiveChange === undefined && options.sharedEvents !== true),
       metadataChangesOnly: options.metadataChangesOnly === true,
       bookmarkCompleteRevisions: options.bookmarkCompleteRevisions === true,
       metadataFields: options.metadataFields === undefined ? undefined : [...options.metadataFields],
@@ -60,22 +72,30 @@ export class ResourceWatchHub {
       groups.set(key, subscribers);
     }
     if (options.allowBookmarks) this.bookmarks.add(subscriber);
-    if (subscriber.projectedObjectsOwned) this.ownedProjections++;
     this.subscriberCount++;
+    const only = new Set([subscriber]);
+    for (let index = this.historyStart; index < this.history.length && !this.closed; index++) {
+      const { change } = this.history[index]!;
+      if (BigInt(change.revision) > revision && matchesNode(subscriber, change)) this.deliver(only, change, BigInt(change.revision));
+    }
+    if (options.allowBookmarks && subscriber.bookmarkCompleteRevisions && this.completedRevision > revision) {
+      subscriber.queue.push({ type: "BOOKMARK", revision: this.completedRevision.toString() });
+    }
     return { events: subscriber.queue, close: () => this.remove(subscriber) };
   }
 
   push(event: StoreWatchEvent): boolean {
     if (this.closed) return true;
     const revision = BigInt(event.revision);
-    if (revision > this.deliveredRevision) this.deliveredRevision = revision;
     if (event.type === "BOOKMARK") {
+      this.completedRevision = revision;
       for (const subscriber of this.bookmarks) {
         if (revision >= subscriber.revision && !subscriber.queue.push({ ...event })) this.remove(subscriber, this.overflowError());
       }
       return true;
     }
 
+    this.remember(event);
     this.deliver(this.all, event, revision);
     const namespace = event.object.metadata.namespace;
     if (namespace !== undefined) {
@@ -95,6 +115,7 @@ export class ResourceWatchHub {
   completeRevision(revision: string): boolean {
     if (this.closed) return true;
     const completed = BigInt(revision);
+    this.completedRevision = completed;
     for (const subscriber of this.bookmarks) {
       if (subscriber.bookmarkCompleteRevisions && completed >= subscriber.revision &&
           !subscriber.queue.push({ type: "BOOKMARK", revision })) this.remove(subscriber, this.overflowError());
@@ -129,6 +150,22 @@ export class ResourceWatchHub {
     }
   }
 
+  private remember(change: StoreChange): void {
+    const bytes = storedChangeByteSize(change);
+    this.history.push({ change, bytes });
+    this.historyBytes += bytes;
+    while (this.history.length - this.historyStart > maxHistoryEvents || this.historyBytes > maxHistoryBytes) {
+      const oldest = this.history[this.historyStart++]!;
+      this.historyBytes -= oldest.bytes;
+      this.historyFloor = BigInt(oldest.change.revision);
+    }
+    // Release evicted events in batches so eviction stays constant time.
+    if (this.historyStart >= 256) {
+      this.history = this.history.slice(this.historyStart);
+      this.historyStart = 0;
+    }
+  }
+
   private overflowError(): ApiError {
     return new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource");
   }
@@ -140,7 +177,6 @@ export class ResourceWatchHub {
     if (subscribers === undefined || !subscribers.delete(subscriber)) return;
     if (key !== undefined && subscribers.size === 0) groups.delete(key);
     this.bookmarks.delete(subscriber);
-    if (subscriber.projectedObjectsOwned) this.ownedProjections--;
     if (error === undefined) subscriber.queue.close();
     else subscriber.queue.fail(error);
     if (--this.subscriberCount === 0) this.finish();
@@ -161,7 +197,8 @@ export class ResourceWatchHub {
     this.nodes.clear();
     this.bookmarks.clear();
     this.subscriberCount = 0;
-    this.ownedProjections = 0;
+    this.history = [];
+    this.historyStart = 0;
     this.onClose();
   }
 }

@@ -164,6 +164,10 @@ function nanosecondsToIso(value: unknown): string | undefined {
   }
 }
 
+function isRace(error: unknown): boolean {
+  return error instanceof ApiError && ["Conflict", "NotFound", "AlreadyExists"].includes(error.reason);
+}
+
 export class SnapshotCommonController {
   constructor(
     private readonly store: ObjectStore,
@@ -196,9 +200,7 @@ export class SnapshotCommonController {
 
   async run(signal: AbortSignal): Promise<void> {
     const onError = (error: unknown): void => {
-      if (!(error instanceof ApiError && (error.reason === "Conflict" || error.reason === "NotFound" || error.reason === "AlreadyExists"))) {
-        console.error("snapshot reconciliation failed", error);
-      }
+      if (!isRace(error)) console.error("snapshot reconciliation failed", error);
     };
     while (!signal.aborted) {
       const resources = this.resources();
@@ -259,6 +261,11 @@ export class SnapshotCommonController {
     const groupSnapshotList = groupSnapshots === undefined ? undefined : await this.store.list(groupSnapshots);
     const groupContentList = groupContents === undefined ? undefined : await this.store.list(groupContents);
     const groupClassList = groupClasses === undefined ? undefined : await this.store.list(groupClasses);
+    // An object that cannot be written is reported after the pass, so it does not hold up the others.
+    let failure: { error: unknown } | undefined;
+    const attempt = async (operation: () => Promise<void>): Promise<void> => {
+      try { await operation(); } catch (error) { if (!isRace(error)) failure ??= { error }; }
+    };
     const deletingGroupSnapshots = new Map<string, string>();
     const activeGroupSnapshots = new Map<string, string>();
     if (groupSnapshots !== undefined && groupContents !== undefined && groupClasses !== undefined &&
@@ -267,20 +274,19 @@ export class SnapshotCommonController {
         const key = (groupSnapshot.metadata.namespace ?? "") + "/" + (groupSnapshot.metadata.name ?? "");
         const uid = string(groupSnapshot.metadata.uid) ?? "";
         activeGroupSnapshots.set(key, uid);
-        try {
-          if (await this.reconcileVolumeGroupSnapshot(groupSnapshot, groupSnapshots, groupContents,
-            snapshots, contents, claims, groupClassList.items, groupContentList.items,
-            claimList.items, volumeList.items)) {
-            deletingGroupSnapshots.set(key, uid);
+        await attempt(async () => {
+          try {
+            if (await this.reconcileVolumeGroupSnapshot(groupSnapshot, groupSnapshots, groupContents,
+              snapshots, contents, claims, groupClassList.items, groupContentList.items,
+              claimList.items, volumeList.items)) {
+              deletingGroupSnapshots.set(key, uid);
+            }
+          } catch (error) {
+            if (error instanceof ApiError) throw error;
+            await this.setGroupSnapshotError(groupSnapshots, groupSnapshot,
+              error instanceof Error ? error.message : String(error));
           }
-        } catch (error) {
-          if (error instanceof ApiError) {
-            if (error.reason !== "Conflict" && error.reason !== "AlreadyExists" && error.reason !== "NotFound") throw error;
-            continue;
-          }
-          await this.setGroupSnapshotError(groupSnapshots, groupSnapshot,
-            error instanceof Error ? error.message : String(error));
-        }
+        });
       }
       for (const content of groupContentList.items) {
         if (content.metadata.deletionTimestamp === undefined) continue;
@@ -291,14 +297,16 @@ export class SnapshotCommonController {
           (string(ref?.uid) === undefined || groupSnapshot.metadata.uid === ref?.uid));
         if (parentExists) continue;
         const annotations = stringRecord(content.metadata.annotations);
-        if (annotations[groupSnapshotBeingDeleted] !== "yes") {
-          const marked = structuredClone(currentContent);
-          marked.metadata.annotations = { ...annotations, [groupSnapshotBeingDeleted]: "yes" };
-          currentContent = await this.store.update(groupContents, marked, currentContent.metadata.resourceVersion);
-        }
-        if (currentContent.spec?.deletionPolicy === "Retain") {
-          await this.removeFinalizers(groupContents, currentContent, [groupSnapshotContentFinalizer]);
-        }
+        await attempt(async () => {
+          if (annotations[groupSnapshotBeingDeleted] !== "yes") {
+            const marked = structuredClone(currentContent);
+            marked.metadata.annotations = { ...annotations, [groupSnapshotBeingDeleted]: "yes" };
+            currentContent = await this.store.update(groupContents, marked, currentContent.metadata.resourceVersion);
+          }
+          if (currentContent.spec?.deletionPolicy === "Retain") {
+            await this.removeFinalizers(groupContents, currentContent, [groupSnapshotContentFinalizer]);
+          }
+        });
       }
     }
     for (const content of contentList.items) {
@@ -306,20 +314,19 @@ export class SnapshotCommonController {
       if (string(record(content.spec?.volumeSnapshotRef)?.uid) === undefined ||
         (string(source?.volumeHandle) === undefined) === (string(source?.snapshotHandle) === undefined)) continue;
       const updated = structuredClone(content);
-      if (addFinalizer(updated, contentFinalizer)) await this.store.update(contents, updated, content.metadata.resourceVersion);
+      if (addFinalizer(updated, contentFinalizer)) await attempt(async () => {
+        await this.store.update(contents, updated, content.metadata.resourceVersion);
+      });
     }
-    for (const snapshot of snapshotList.items) {
+    for (const snapshot of snapshotList.items) await attempt(async () => {
       try {
         await this.reconcileSnapshot(snapshot, snapshots, contents, claims,
           classList.items, claimList.items, volumeList.items, activeGroupSnapshots, deletingGroupSnapshots);
       } catch (error) {
-        if (error instanceof ApiError) {
-          if (error.reason !== "Conflict" && error.reason !== "AlreadyExists" && error.reason !== "NotFound") throw error;
-          continue;
-        }
+        if (error instanceof ApiError) throw error;
         await this.setError(snapshots, snapshot, error instanceof Error ? error.message : String(error));
       }
-    }
+    });
     // Recheck live snapshots before releasing a source claim shared by several snapshots.
     const currentSnapshots = (await this.store.list(snapshots)).items;
     const currentGroupSnapshots = groupSnapshots === undefined ? [] : (await this.store.list(groupSnapshots)).items;
@@ -337,8 +344,9 @@ export class SnapshotCommonController {
           (claimVolumeHandle !== undefined && currentGroupContents.some((content) =>
             content.metadata.name === snapshot.status?.boundVolumeGroupSnapshotContentName &&
             strings(record(content.spec?.source)?.volumeHandles).includes(claimVolumeHandle)))));
-      if (!inUse) await this.removeFinalizers(claims, claim, [claimFinalizer]);
+      if (!inUse) await attempt(() => this.removeFinalizers(claims, claim, [claimFinalizer]));
     }
+    if (failure !== undefined) throw (failure as { error: unknown }).error;
   }
 
   private async reconcileVolumeGroupSnapshot(

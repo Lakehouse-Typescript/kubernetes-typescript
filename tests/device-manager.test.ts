@@ -29,6 +29,9 @@ async function waitFor(check: () => boolean): Promise<void> {
   }
 }
 
+type UnaryCall = grpc.ServerUnaryCall<Record<string, unknown>, object>;
+type UnaryCallback = grpc.sendUnaryData<object>;
+
 function pod(uid: string): KubernetesObject {
   return { apiVersion: "v1", kind: "Pod", metadata: { name: uid, uid, namespace: "default" }, spec: {
     containers: [{ name: "worker", resources: { limits: { [resource]: "1" } } }],
@@ -42,7 +45,7 @@ test("device registration, allocation, health changes and checkpoint recovery", 
   let stream: grpc.ServerWritableStream<object, object> | undefined;
   let allocations = 0, starts = 0, preferences = 0, streams = 0;
   server.addService(deviceService, {
-    getDevicePluginOptions: (_call, callback) => callback(null, { pre_start_required: true, get_preferred_allocation_available: true }),
+    getDevicePluginOptions: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { pre_start_required: true, get_preferred_allocation_available: true }),
     listAndWatch: (call: grpc.ServerWritableStream<object, object>) => {
       streams += 1;
       stream = call;
@@ -51,19 +54,19 @@ test("device registration, allocation, health changes and checkpoint recovery", 
         { ID: "gpu-2", health: "Healthy", topology: { nodes: [{ ID: 1 }] } },
       ] });
     },
-    getPreferredAllocation: (call, callback) => {
+    getPreferredAllocation: (call: UnaryCall, callback: UnaryCallback) => {
       const request = (call.request as { container_requests: Array<{ available_deviceIDs: string[] }> }).container_requests[0]!;
       preferences++;
       callback(null, { container_responses: [{ deviceIDs: [request.available_deviceIDs[0]] }] });
     },
-    allocate: (call, callback) => {
+    allocate: (call: UnaryCall, callback: UnaryCallback) => {
       const ids = (call.request as { container_requests: Array<{ devices_ids: string[] }> }).container_requests[0]!.devices_ids;
       allocations++;
       callback(null, { container_responses: [{ envs: { GPU: ids[0] }, cdi_devices: [{ name: "example.com/gpu=" + ids[0] }],
         annotations: { source: "plugin" }, mounts: [{ container_path: "/container", host_path: "/host", read_only: true }],
         devices: [{ container_path: "/dev/container", host_path: "/dev/host", permissions: "rw" }] }] });
     },
-    preStartContainer: (call, callback) => {
+    preStartContainer: (call: UnaryCall, callback: UnaryCallback) => {
       assert.deepEqual((call.request as { devices_ids: string[] }).devices_ids, ["gpu-1"]);
       starts++;
       callback(null, {});
@@ -176,7 +179,7 @@ test("device plans aggregate init-container requests and coordinate pod-level me
     ...podMemory,
     podLevel: false,
     allocateContainer: () => { containerAllocations++; },
-  } as MemoryPlan;
+  } as unknown as MemoryPlan;
   await plan.allocateWithoutCpu(containerMemory);
   assert.equal(containerAllocations, 3);
 });
@@ -196,19 +199,19 @@ test("device plugin directory registration switches to a remaining endpoint", { 
       const server = new grpc.Server();
       servers.push(server);
       server.addService(registration, {
-        getInfo: (_call, callback) => callback(null, { type: "DevicePlugin", name: resource,
+        getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { type: "DevicePlugin", name: resource,
           endpoint: name === "first" ? "unix://" + path : "unix:" + path,
           supported_versions: ["v1beta1"] }),
-        notifyRegistrationStatus: (call, callback) => { notifications.push(call.request.plugin_registered as boolean); callback(null, {}); },
+        notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => { notifications.push(call.request.plugin_registered as boolean); callback(null, {}); },
       });
       server.addService(deviceService, {
-        getDevicePluginOptions: (_call, callback) => callback(null, {}),
+        getDevicePluginOptions: (_call: UnaryCall, callback: UnaryCallback) => callback(null, {}),
         listAndWatch: (call: grpc.ServerWritableStream<object, object>) => {
           call.write({ devices: [{ ID: name, health: "Healthy" }] });
         },
-        getPreferredAllocation: (_call, callback) => callback(null, { container_responses: [{}] }),
-        allocate: (_call, callback) => callback(null, { container_responses: [] }),
-        preStartContainer: (_call, callback) => callback(null, {}),
+        getPreferredAllocation: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { container_responses: [{}] }),
+        allocate: (_call: UnaryCall, callback: UnaryCallback) => callback(null, { container_responses: [] }),
+        preStartContainer: (_call: UnaryCall, callback: UnaryCallback) => callback(null, {}),
       });
       await new Promise<void>((resolve, reject) => server.bindAsync("unix://" + path, grpc.ServerCredentials.createInsecure(),
         (error) => error ? reject(error) : resolve()));
@@ -406,13 +409,14 @@ test("registry scanning rejects malformed plugin details and ignores other plugi
       ["other.sock", { type: "CSIPlugin", name: resource, supported_versions: ["v1beta1"] }],
       ["invalid-name.sock", { type: "DevicePlugin", name: "kubernetes.io/gpu", supported_versions: ["v1beta1"] }],
       ["invalid-version.sock", { type: "DevicePlugin", name: resource, supported_versions: ["v1alpha1"] }],
+      ["relative-endpoint.sock", { type: "DevicePlugin", name: resource, endpoint: "plugin.sock", supported_versions: ["v1beta1"] }],
     ] as const) {
       const path = join(registry, socketName);
       const server = new grpc.Server();
       servers.push(server);
       server.addService(registration, {
-        getInfo: (_call, callback) => callback(null, info),
-        notifyRegistrationStatus: (call, callback) => {
+        getInfo: (_call: UnaryCall, callback: UnaryCallback) => callback(null, info),
+        notifyRegistrationStatus: (call: UnaryCall, callback: UnaryCallback) => {
           outcomes.push({ name: socketName, registered: call.request.plugin_registered as boolean });
           callback(null, {});
         },
@@ -421,9 +425,9 @@ test("registry scanning rejects malformed plugin details and ignores other plugi
         (error) => error ? reject(error) : resolve()));
     }
     await connections.start(controller.signal);
-    await waitFor(() => outcomes.length === 2);
+    await waitFor(() => outcomes.length >= 3);
     assert.deepEqual(outcomes.map(({ name, registered }) => [name, registered]).sort(), [
-      ["invalid-name.sock", false], ["invalid-version.sock", false],
+      ["invalid-name.sock", false], ["invalid-version.sock", false], ["relative-endpoint.sock", false],
     ]);
     assert.deepEqual(connections.names(), []);
   } finally {

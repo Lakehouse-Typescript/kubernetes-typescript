@@ -41,9 +41,7 @@ function widgetDefinition(labelSelectorPath?: string): KubernetesObject {
 function hpaController(
   store: MemoryObjectStore,
   registry: ResourceRegistry,
-): HorizontalPodAutoscalerController & {
-  reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void>;
-} {
+): { reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void> } {
   return new HorizontalPodAutoscalerController(store, registry, {
     tolerance: 0,
     cpuInitializationPeriodMs: 0,
@@ -52,12 +50,14 @@ function hpaController(
       { apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", metadata: pod.metadata,
         containers: [{ name: "app", usage: { cpu: "200m" } }] } satisfies KubernetesObject,
     ])),
-  }) as HorizontalPodAutoscalerController & {
-    reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void>;
-  };
+  }) as unknown as { reconcileOne(resource: ResourceDefinition, object: KubernetesObject): Promise<void> };
 }
 
-async function createWidgetTarget(store: MemoryObjectStore, registry: ResourceRegistry, labelSelectorPath?: string) {
+async function createWidgetTarget(
+  store: MemoryObjectStore,
+  registry: ResourceRegistry,
+  labelSelectorPath?: string,
+) {
   registry.registerCustomResourceDefinition(widgetDefinition(labelSelectorPath));
   const widgets = registry.getByPlural("widgets", "example.com", "v1")!;
   const pods = registry.getByPlural("pods")!;
@@ -112,5 +112,42 @@ test("HPA rejects a custom scale that omits its pod selector path", async () => 
     await assert.rejects(controller.reconcileOne(resources.autoscalers, resources.autoscaler), /missing a selector/);
   } finally {
     await store.close();
+  }
+});
+
+test("HPA creates missing nested replica fields and reports malformed scale target paths", async () => {
+  const store = new MemoryObjectStore();
+  const registry = new ResourceRegistry();
+  try {
+    const resources = await createWidgetTarget(store, registry, ".status.podSelector");
+    await store.update(resources.widgets, { ...resources.widget, spec: {} }, resources.widget.metadata.resourceVersion);
+    await hpaController(store, registry).reconcileOne(resources.autoscalers, resources.autoscaler);
+    const updated = await store.get(resources.widgets, "test", "sample");
+    assert.equal(typeof (updated?.spec?.scaling as Record<string, unknown> | undefined)?.replicas, "number");
+  } finally {
+    await store.close();
+  }
+
+  const nonObjectStore = new MemoryObjectStore();
+  const nonObjectRegistry = new ResourceRegistry();
+  try {
+    const resources = await createWidgetTarget(nonObjectStore, nonObjectRegistry, ".status.podSelector");
+    await nonObjectStore.update(resources.widgets,
+      { ...resources.widget, spec: { scaling: 1 } }, resources.widget.metadata.resourceVersion);
+    await assert.rejects(hpaController(nonObjectStore, nonObjectRegistry).reconcileOne(
+      resources.autoscalers, resources.autoscaler), /traverses a non-object field/);
+  } finally {
+    await nonObjectStore.close();
+  }
+
+  const invalidPathStore = new MemoryObjectStore();
+  const invalidPathRegistry = new ResourceRegistry();
+  try {
+    const resources = await createWidgetTarget(invalidPathStore, invalidPathRegistry, ".status.podSelector");
+    resources.widgets.customScale = { ...resources.widgets.customScale!, specReplicasPath: "." };
+    await assert.rejects(hpaController(invalidPathStore, invalidPathRegistry).reconcileOne(
+      resources.autoscalers, resources.autoscaler), /scale target path is invalid/);
+  } finally {
+    await invalidPathStore.close();
   }
 });

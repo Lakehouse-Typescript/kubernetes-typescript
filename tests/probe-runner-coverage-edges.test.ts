@@ -44,7 +44,7 @@ function signalAbortedOnRead(readNumber: number): AbortSignal {
 }
 
 test("HTTP probe headers and URL validation preserve safe request boundaries", async () => {
-  const observations: Array<{ path: string | undefined; userAgent: string | undefined; accept: string | undefined; trace: string | undefined }> = [];
+  const observations: Array<{ path: string | undefined; userAgent: string | undefined; accept: string | undefined; trace: string | string[] | undefined }> = [];
   let expireAtRedirect = false;
   const server = createHttpServer((request, response) => {
     observations.push({

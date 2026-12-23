@@ -1,3 +1,4 @@
+import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../api/errors.js";
@@ -90,6 +91,8 @@ function mountToken(pod: KubernetesObject): void {
 }
 
 export class ServiceAccountAdmission {
+  private readonly reads = new AdmissionReadBatch<KubernetesObject | undefined>();
+
   constructor(private readonly store: ObjectStore, private readonly registry: ResourceRegistry) {}
 
   async mutateForCreate(resource: ResourceDefinition, pod: KubernetesObject): Promise<void> {
@@ -171,7 +174,7 @@ export class ServiceAccountAdmission {
     if (resource !== undefined && namespace !== undefined) {
       // The default account is created by the namespace controller.
       for (let attempt = 0; attempt < (name === "default" ? 10 : 1); attempt++) {
-        const account = await this.store.get(resource, namespace, name);
+        const account = await this.reads.read(namespace + "/" + name, () => this.store.get(resource, namespace, name));
         if (account !== undefined) return account;
         if (name === "default" && attempt < 9) await delay(100);
       }

@@ -18,7 +18,7 @@ function fixture(recreate = false, maxUnavailable = true) {
   const errors: unknown[] = [];
   const controller = new StatefulSetController(store, registry, { onError: (error) => errors.push(error) }) as unknown as {
     reconcileStatefulSet(set: KubernetesObject, pods: KubernetesObject[], claims: KubernetesObject[], revisions: KubernetesObject[],
-      resources: typeof resources): Promise<void>;
+      resourceSet: typeof resources): Promise<void>;
   };
   const getSet = async () => {
     const set = await store.get(resources.statefulSets, "default", "web");
@@ -55,7 +55,7 @@ test("ordered StatefulSet rollouts respect ordinal starts, readiness and partiti
     metadata: { name: "web", namespace: "default", uid: "set-uid", generation: 1 }, spec: setSpec("OrderedReady", "RollingUpdate") });
   await reconcile();
   assert.deepEqual((await store.list(resources.pods)).items.map((pod) => pod.metadata.name), ["web-2"]);
-  assert.ok(await store.get(resources.claims, "default", "data-web-4"));
+  assert.deepEqual((await store.list(resources.claims)).items.map((claim) => claim.metadata.name), ["data-web-2"]);
   await reconcile();
   assert.equal((await store.list(resources.pods)).items.length, 1);
   await ready(2); await reconcile(); await ready(3); await reconcile(); await ready(4); await reconcile();

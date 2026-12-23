@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { record, records } from "../api/json.js";
 import type { KubernetesObject } from "../api/types.js";
+import { ipAddressBytes } from "./ip-address.js";
 import {
   addressMatchesCidr, endpointSetsForPort, indexEndpointSlices, ipFamily, parseIpCidr,
   serviceClusterIps, serviceExternalIps, serviceLoadBalancerIps, serviceUsesDefaultProxy, ServiceHealthCheckServer,
@@ -37,8 +38,8 @@ function sameAddress(left: string, right: string): boolean {
 
 function guid(value: string): string {
   const bytes = createHash("sha256").update(value).digest().subarray(0, 16);
-  bytes[6] = ((bytes[6] ?? 0) & 15) | 0x50;
-  bytes[8] = ((bytes[8] ?? 0) & 63) | 0x80;
+  bytes[6] = (bytes[6]! & 15) | 0x50;
+  bytes[8] = (bytes[8]! & 63) | 0x80;
   const hex = bytes.toString("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
@@ -59,23 +60,8 @@ function endpointMac(address: string): string {
     return `02-11-${address.split(".").map((part) => Number(part).toString(16).padStart(2, "0")).join("-")}`;
   }
   // Match the Windows proxy's last four bytes of the IPv6 address.
-  const cidr = parseIpCidr(`${address}/128`);
-  if (cidr === undefined) throw new Error(`invalid endpoint address ${address}`);
-  const groups = address.toLowerCase().split("::");
-  const left = (groups[0] ?? "").split(":").filter(Boolean);
-  const right = (groups[1] ?? "").split(":").filter(Boolean);
-  const expand = (parts: string[]): string[] => parts.flatMap((part) => {
-    if (!part.includes(".")) return [part];
-    const octets = part.split(".").map(Number);
-    return [(((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16),
-      (((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16)];
-  });
-  const first = expand(left);
-  const last = expand(right);
-  const full = groups.length === 1 ? first : [...first, ...Array<string>(8 - first.length - last.length).fill("0"), ...last];
-  const high = Number.parseInt(full[6] ?? "0", 16);
-  const low = Number.parseInt(full[7] ?? "0", 16);
-  return `02-11-${[low & 255, (low >> 8) & 255, high & 255, (high >> 8) & 255].map((byte) => byte.toString(16).padStart(2, "0")).join("-")}`;
+  const bytes = ipAddressBytes(address, 6)!;
+  return `02-11-${[...bytes.subarray(12)].reverse().map((byte) => byte.toString(16).padStart(2, "0")).join("-")}`;
 }
 
 function providerAddress(network: HcnObject, address: string): string | undefined {
@@ -177,7 +163,7 @@ export function buildWindowsHcnPlan(
         function add(frontend: string | undefined, externalPort: number, targets: EndpointTarget[], kind: "cluster" | "external" | "ingress" | "node"): void {
           if (targets.length === 0) return;
           if (kind === "ingress" && sourceRanges) {
-            plan.warnings.push(`${key}: HCN cannot enforce loadBalancerSourceRanges; ingress ${frontend ?? ""} is disabled`);
+            plan.warnings.push(`${key}: HCN cannot enforce loadBalancerSourceRanges; ingress ${frontend} is disabled`);
             return;
           }
           const ports = [...new Set(targets.map((target) => target.port))];

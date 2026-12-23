@@ -171,11 +171,11 @@ test("TokenRequests validate metadata and claims and bind Secret and Node identi
     for (const boundObjectRef of invalidReferences) {
       await assert.rejects(service.createTokenRequest("ns", "app", request({ boundObjectRef })));
     }
-    const account: KubernetesObject = { metadata: { namespace: "ns", name: "app", uid: "account-uid" } };
-    const legacySecret: KubernetesObject = { metadata: { namespace: "ns", name: "legacy" } };
+    const account: KubernetesObject = { apiVersion: "v1", kind: "ServiceAccount", metadata: { namespace: "ns", name: "app", uid: "account-uid" } };
+    const legacySecret: KubernetesObject = { apiVersion: "v1", kind: "Secret", metadata: { namespace: "ns", name: "legacy" } };
     assert.equal(typeof service.issueLegacyToken(account, legacySecret), "string");
     assert.throws(() => service.issueLegacyToken(account, { ...legacySecret, metadata: { ...legacySecret.metadata, namespace: "other" } }), /matching account and secret identities/);
-    assert.throws(() => service.issueLegacyToken(account, { metadata: { name: "legacy" } }), /matching account and secret identities/);
+    assert.throws(() => service.issueLegacyToken(account, { apiVersion: "v1", kind: "Secret", metadata: { name: "legacy" } }), /matching account and secret identities/);
 
     await store.delete(secrets, "ns", "credential");
     await store.delete(nodes, undefined, "worker");

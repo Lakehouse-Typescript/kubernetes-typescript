@@ -30,7 +30,7 @@ test("replica object validation covers template, selector, policy, and deadline 
   ];
 
   for (const item of cases) {
-    const validate = (template: unknown, selector = item.selector) => validationFields(item.group, item.plural, item.kind, {
+    const validate = (template: unknown, selector: Record<string, unknown> = item.selector) => validationFields(item.group, item.plural, item.kind, {
       selector,
       template,
     });

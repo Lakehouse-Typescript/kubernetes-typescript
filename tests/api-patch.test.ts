@@ -24,7 +24,7 @@ const patchTestResource: ResourceDefinition = {
   kind: "Widget", namespaced: true, verbs: ["get"], openApiSchema: { type: "object", properties: { spec: {
     type: "object", properties: {
       atomicMap: { type: "object", "x-kubernetes-map-type": "atomic" },
-      mapList: { type: "array", "x-kubernetes-list-map-keys": ["id"], items: { type: "object", properties: {
+      mapList: { type: "array", "x-kubernetes-list-type": "map", "x-kubernetes-list-map-keys": ["id"], items: { type: "object", properties: {
         id: { type: "string" }, value: { type: "string" },
       } } },
       setList: { type: "array", "x-kubernetes-list-type": "set", items: { type: "string" } },
@@ -233,6 +233,26 @@ test("strategic patches retain selected keys and reject invalid list directives"
   assert.deepEqual(applyStrategicMergePatch(original, { spec: { strategy: { $retainKeys: ["type"], type: "Recreate" } } }, deployment),
     { spec: { strategy: { type: "Recreate" } } });
   assert.deepEqual(original.spec.strategy.rollingUpdate, { maxSurge: 1 });
+  // Volumes declare retainKeys on the list, so the directive applies to each merged item.
+  const volumes = { spec: { template: { spec: { volumes: [{ name: "data", configMap: { name: "settings" } }, { name: "cache", emptyDir: {} }] } } } };
+  assert.deepEqual(applyStrategicMergePatch(volumes, { spec: { template: { spec: { volumes: [
+    { name: "data", secret: { secretName: "credentials" }, $retainKeys: ["name", "secret"] },
+  ] } } } }, deployment), { spec: { template: { spec: { volumes: [
+    { name: "data", secret: { secretName: "credentials" } }, { name: "cache", emptyDir: {} },
+  ] } } } });
+  for (const strategy of [{ type: "Recreate", $retainKeys: "type" }, { type: "Recreate", $retainKeys: ["rollingUpdate"] }]) {
+    assert.throws(() => applyStrategicMergePatch(original, { spec: { strategy } }, deployment),
+      (error: unknown) => error instanceof ApiError && error.reason === "BadRequest");
+  }
+  assert.deepEqual(applyStrategicMergePatch(original, { spec: { strategy: { type: "Recreate", rollingUpdate: null,
+    $retainKeys: ["type"] } } }, deployment), { spec: { strategy: { type: "Recreate" } } });
+  assert.deepEqual(applyStrategicMergePatch({ metadata: { name: "web", finalizers: ["a", "b"], labels: { app: "web" } },
+    spec: { hostname: "web", containers: [{ name: "a" }, { name: "b" }] } }, {
+    metadata: { $retainKeys: ["name", "finalizers"], "$deleteFromPrimitiveList/finalizers": ["a"] },
+    spec: { $retainKeys: ["containers"], "$setElementOrder/containers": [{ name: "b" }, { name: "a" }] },
+  }, podResource), { metadata: { name: "web", finalizers: ["b"] }, spec: { containers: [{ name: "b" }, { name: "a" }] } });
+  assert.deepEqual(applyStrategicMergePatch(original, { spec: { strategy: { $patch: "replace", type: "Recreate",
+    $retainKeys: ["type"] } } }, deployment), { spec: { strategy: { type: "Recreate" } } });
   assert.deepEqual(applyStrategicMergePatch({ spec: { labels: { old: true } } }, { spec: { labels: null } }, podResource),
     { spec: {} });
   assert.throws(() => applyStrategicMergePatch({ spec: { containers: [{ name: "main" }] } }, {
@@ -257,8 +277,10 @@ test("server-side apply protects managed fields and isolates status updates", ()
   assert.throws(() => applyServerSideApply(undefined, { ...current, kind: "Service" }, podResource, "manager", false), /must match/);
   assert.throws(() => applyServerSideApply(undefined, { ...current, metadata: { ...current.metadata, managedFields: [] } },
     podResource, "manager", false), /managedFields cannot be set/);
-  const result = applyServerSideApply(current, { ...podManifest("web:v2"), status: { phase: "Running" } },
-    podResource, "status-manager", false, "status");
+  const running = { ...podManifest("web:v2"), status: { phase: "Running" } };
+  assert.throws(() => applyServerSideApply(current, running, podResource, "status-manager", false, "status"),
+    /conflict with "before-first-apply" with subresource "status" using v1: \.status\.phase/);
+  const result = applyServerSideApply(current, running, podResource, "status-manager", true, "status");
   assert.deepEqual(result.spec, current.spec);
   assert.deepEqual(result.status, { phase: "Running" });
   assert.equal(result.metadata.managedFields?.[0]?.subresource, "status");
@@ -359,8 +381,9 @@ test("apply merges schema map and set lists while replacing atomic values", () =
   assert.throws(() => mergeAppliedValue({}, { spec: { mapList: [{ id: "one" }, { id: "one" }] } }, patchTestResource),
     (error: unknown) => error instanceof ApiError && error.reason === "BadRequest");
   assert.deepEqual(mergeAppliedValue({}, { arbitraryList: ["one"] }, patchTestResource), { arbitraryList: ["one"] });
-  assert.deepEqual(mergeAppliedValue({ managedFields: ["current"] }, { managedFields: ["incoming"], value: true }, patchTestResource),
-    { managedFields: ["current"], value: true });
+  assert.deepEqual(mergeAppliedValue({ metadata: { managedFields: ["current"] } },
+    { metadata: { managedFields: ["incoming"] }, managedFields: "a field like any other" }, patchTestResource),
+  { metadata: { managedFields: ["current"] }, managedFields: "a field like any other" });
   assert.deepEqual(mergeAppliedValue({}, { spec: { setList: ["new"] } }, patchTestResource),
     { spec: { setList: ["new"] } });
   const applied = applyServerSideApply(undefined, { apiVersion: patchTestResource.apiVersion, kind: patchTestResource.kind,
@@ -431,7 +454,7 @@ test("apply retains default-keyed list entries and encodes unusual field names",
   const defaultKeyResource: ResourceDefinition = {
     ...patchTestResource,
     openApiSchema: { type: "object", properties: { spec: { type: "object", properties: {
-      mapList: { type: "array", "x-kubernetes-list-map-keys": ["id"], items: { type: "object", properties: {
+      mapList: { type: "array", "x-kubernetes-list-type": "map", "x-kubernetes-list-map-keys": ["id"], items: { type: "object", properties: {
         id: { type: "string", default: "one" }, value: { type: "string" },
       } } },
     } } } },
@@ -450,7 +473,8 @@ test("apply retains default-keyed list entries and encodes unusual field names",
     apiVersion: defaultKeyResource.apiVersion, kind: defaultKeyResource.kind,
     metadata: { name: "widget" }, spec: { mapList: [{}] },
   }, defaultKeyResource, "manager-a", false);
-  assert.deepEqual(applied.spec?.mapList, [{ id: "one", value: "old" }]);
+  // The manager gave up the key that it had set, so the server's defaulting has to fill it in again.
+  assert.deepEqual(applied.spec?.mapList, [{ value: "old" }]);
 
   const unusual = applyServerSideApply(undefined, {
     apiVersion: patchTestResource.apiVersion, kind: patchTestResource.kind,
@@ -591,8 +615,14 @@ test("update managed fields tracks status changes independently", () => {
   const current = { ...podManifest("web:v1"), status: { phase: "Pending" } };
   const updated = { ...podManifest("web:v1"), status: { phase: "Running" } };
   trackUpdateManagedFields(current, updated, podResource, "status-manager", "status");
+  const initialFields = updated.metadata.managedFields;
+  assert.equal(initialFields, undefined, "an object without managed fields stays untracked until the first apply");
+  current.metadata.managedFields = [{ manager: "creator", operation: "Update", apiVersion: "v1", fieldsType: "FieldsV1",
+    fieldsV1: { "f:status": { "f:phase": {} } } }];
+  trackUpdateManagedFields(current, updated, podResource, "status-manager", "status");
+  assert.equal(updated.metadata.managedFields?.length, 1);
   assert.equal(updated.metadata.managedFields?.[0]?.subresource, "status");
-  assert.equal(updated.metadata.managedFields?.[0]?.fieldsV1?.["f:status"]?.["f:phase"] !== undefined, true);
+  assert.equal((updated.metadata.managedFields?.[0]?.fieldsV1?.["f:status"] as Record<string, unknown> | undefined)?.["f:phase"] !== undefined, true);
 });
 
 test("status field tracking skips the reset spec and preserves its owner", () => {
@@ -629,7 +659,7 @@ test("status tracking preserves canonical spec ownership from historical entries
   });
   assert.equal(updated.metadata.managedFields?.some((entry) => entry.manager === "empty"), false);
   assert.ok(updated.metadata.managedFields?.some((entry) => entry.manager === "status-manager"));
-  assert.ok(current.metadata.managedFields[0]?.fieldsV1?.["f:spec"]?.["unknown"]);
+  assert.ok((current.metadata.managedFields[0]?.fieldsV1?.["f:spec"] as Record<string, unknown> | undefined)?.["unknown"]);
 });
 
 test("status tracking removes reset spec ownership from the same manager", () => {
@@ -647,6 +677,8 @@ test("status tracking removes reset spec ownership from the same manager", () =>
 
 test("main resource field tracking skips the reset status", () => {
   const current = { ...podManifest("web:v1"), status: { phase: "Pending" } };
+  current.metadata.managedFields = [{ manager: "creator", operation: "Update", apiVersion: "v1", fieldsType: "FieldsV1",
+    fieldsV1: { "f:spec": { "f:containers": { 'k:{"name":"main"}': { "f:image": {} } } } } }];
   const updated = { ...podManifest("web:v2"), status: { phase: "Running" } };
   for (const pod of [current, updated]) {
     Object.defineProperty(pod.status, "phase", {
@@ -705,4 +737,32 @@ test("patches preserve special object keys without changing prototypes", () => {
   assert.deepEqual(Object.getOwnPropertyDescriptor(merged.data, "__proto__")?.value, { value: "one" });
   const patched = applyJsonPatch(merged, [{ op: "replace", path: "/data/__proto__/value", value: "three" }]);
   assert.equal(JSON.stringify(patched), '{"data":{"__proto__":{"value":"three"},"constructor":"two"}}');
+});
+
+test("list items that share a key are owned and compared as one value", () => {
+  const pod = (ports: object[]): KubernetesObject => ({
+    apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "default" }, spec: { containers: [{ name: "app", image: "nginx", ports }] },
+  });
+  const element = 'k:{"containerPort":80,"protocol":"TCP"}';
+  const ports = (object: KubernetesObject, manager: string): Record<string, unknown> | undefined => {
+    const entry = object.metadata.managedFields?.find((candidate) => candidate.manager === manager);
+    const spec = (entry?.fieldsV1 as Record<string, Record<string, Record<string, Record<string, Record<string, unknown>>>>> | undefined)?.["f:spec"];
+    return spec?.["f:containers"]?.['k:{"name":"app"}']?.["f:ports"];
+  };
+  const update = (current: KubernetesObject | undefined, next: KubernetesObject, manager: string): KubernetesObject => {
+    const updated = structuredClone(next);
+    if (current !== undefined) updated.metadata.managedFields = structuredClone(current.metadata.managedFields);
+    trackUpdateManagedFields(current, updated, podResource!, manager);
+    return updated;
+  };
+  const first = { containerPort: 80, protocol: "TCP", name: "a" }, second = { containerPort: 80, protocol: "TCP", name: "b" };
+  const created = update(undefined, pod([first, second]), "creator");
+  assert.deepEqual(ports(created, "creator"), { ".": {}, [element]: {} });
+  const same = update(created, pod([first, second]), "editor");
+  assert.equal(ports(same, "editor"), undefined);
+  const changed = update(created, pod([first, { ...second, name: "c" }]), "editor");
+  assert.deepEqual(ports(changed, "editor"), { [element]: {} });
+  assert.equal(ports(changed, "creator")?.[element], undefined);
+  const single = update(created, pod([first]), "editor");
+  assert.deepEqual(ports(single, "editor"), { [element]: { ".": {}, "f:containerPort": {}, "f:name": {}, "f:protocol": {} } });
 });

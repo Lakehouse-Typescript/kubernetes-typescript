@@ -19,6 +19,8 @@ interface TransportGeneration {
   https: HttpsAgent;
   watches: AbortController;
   shutdown: AbortController;
+  // Cancel callbacks for requests that read their whole response.
+  requests: Set<(error: Error) => void>;
   active: number;
   retiring: boolean;
   drained: Array<() => void>;
@@ -30,6 +32,28 @@ interface EtcdRequestInit {
   body?: string;
   signal?: AbortSignal;
   headersTimeoutMs?: number;
+  connectTimeoutMs?: number;
+}
+
+interface EtcdUnaryRequestInit {
+  headers: Record<string, string>;
+  body: string;
+  timeoutMs: number;
+  connectTimeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface EtcdRequestFailure {
+  // False when no connection was established, so etcd cannot have seen the request.
+  sent: boolean;
+  // An idle connection can close just as a request is written to it.
+  reusedConnection: boolean;
+}
+
+const requestFailures = new WeakMap<object, EtcdRequestFailure>();
+
+export function etcdRequestFailure(error: unknown): EtcdRequestFailure | undefined {
+  return typeof error === "object" && error !== null ? requestFailures.get(error) : undefined;
 }
 
 function loadGeneration(files: EtcdTlsFiles = {}): TransportGeneration {
@@ -49,13 +73,19 @@ function loadGeneration(files: EtcdTlsFiles = {}): TransportGeneration {
   return {
     fingerprint: hash.digest("hex"), http: new HttpAgent({ keepAlive: true }),
     https: new HttpsAgent({ keepAlive: true, ca, cert, key }), watches: new AbortController(),
-    shutdown: new AbortController(), active: 0, retiring: false, drained: [],
+    shutdown: new AbortController(), requests: new Set(), active: 0, retiring: false, drained: [],
   };
 }
 
 function destroyGeneration(generation: TransportGeneration): void {
   generation.http.destroy();
   generation.https.destroy();
+}
+
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
+function invalidStatus(status: number): boolean {
+  return status < 200 || status > 599 || redirectStatuses.has(status);
 }
 
 function responseBody(response: IncomingMessage, signal: AbortSignal): ReadableStream<Uint8Array> {
@@ -125,12 +155,89 @@ export class EtcdHttpTransport {
     }
   }
 
-  async fetch(url: string, init: EtcdRequestInit, watch = false): Promise<Response> {
+  private target(url: string): URL {
     if (this.closed) throw new Error("etcd HTTP transport is closed");
     const target = new URL(url);
     if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) {
       throw new Error("etcd HTTP transport requires an HTTP or HTTPS URL without credentials");
     }
+    return target;
+  }
+
+  private release(generation: TransportGeneration): void {
+    generation.active -= 1;
+    if (generation.active > 0) return;
+    for (const drained of generation.drained.splice(0)) drained();
+    this.finishRetirement(generation);
+  }
+
+  // Send a request and read its whole response. Every read and write uses this path,
+  // so it avoids the cost of web streams and combined abort signals.
+  async send(url: string, init: EtcdUnaryRequestInit): Promise<{ status: number; text: string }> {
+    const target = this.target(url), secure = target.protocol === "https:";
+    init.signal?.throwIfAborted();
+    const generation = this.generation;
+    return new Promise((resolve, reject) => {
+      let connected = false, settled = false;
+      let connectTimeout: NodeJS.Timeout | undefined;
+      const settle = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timeout);
+        clearTimeout(connectTimeout);
+        init.signal?.removeEventListener("abort", onAbort);
+        generation.requests.delete(fail);
+        this.release(generation);
+        return true;
+      };
+      const fail = (error: Error): void => {
+        if (!settle()) return;
+        requestFailures.set(error, { sent: connected, reusedConnection: request.reusedSocket });
+        reject(error);
+        request.destroy();
+      };
+      const onAbort = (): void => {
+        const reason: unknown = init.signal?.reason;
+        fail(reason instanceof Error ? reason : new Error("etcd request was canceled", { cause: reason }));
+      };
+      const request = (secure ? httpsRequest : httpRequest)(target, {
+        method: "POST", headers: { ...init.headers, "content-length": Buffer.byteLength(init.body) },
+        agent: secure ? generation.https : generation.http,
+      }, (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => { chunks.push(chunk); });
+        response.on("error", fail);
+        response.once("close", () => fail(new Error("etcd closed the connection before its response was complete")));
+        response.once("end", () => {
+          const status = response.statusCode ?? 0;
+          if (invalidStatus(status)) fail(new Error("etcd HTTP transport received an invalid or redirect response"));
+          else if (settle()) resolve({ status, text: Buffer.concat(chunks).toString("utf8") });
+        });
+      });
+      generation.active += 1;
+      generation.requests.add(fail);
+      const timeout = setTimeout(() => fail(new Error("etcd request timed out")), init.timeoutMs);
+      init.signal?.addEventListener("abort", onAbort, { once: true });
+      request.on("error", fail);
+      request.once("upgrade", (_response, socket) => {
+        socket.destroy();
+        fail(new Error("etcd HTTP transport does not support protocol upgrades"));
+      });
+      request.once("socket", (socket) => {
+        connected = !socket.connecting;
+        if (connected) return;
+        connectTimeout = setTimeout(() => fail(new Error("etcd connection timed out")), init.connectTimeoutMs);
+        socket.once(secure ? "secureConnect" : "connect", () => {
+          connected = true;
+          clearTimeout(connectTimeout);
+        });
+      });
+      request.end(init.body);
+    });
+  }
+
+  async fetch(url: string, init: EtcdRequestInit, watch = false): Promise<Response> {
+    const target = this.target(url);
     const generation = this.generation;
     const signal = AbortSignal.any([
       generation.shutdown.signal, ...(watch ? [generation.watches.signal] : []), ...(init.signal ? [init.signal] : []),
@@ -140,25 +247,24 @@ export class EtcdHttpTransport {
     return new Promise<Response>((resolve, reject) => {
       let received = false;
       let finished = false;
+      let connected = false;
       let headersTimeout: NodeJS.Timeout | undefined;
+      let connectTimeout: NodeJS.Timeout | undefined;
       const finish = () => {
         if (finished) return;
         finished = true;
         if (headersTimeout) clearTimeout(headersTimeout);
-        generation.active -= 1;
-        if (generation.active === 0) {
-          for (const drained of generation.drained.splice(0)) drained();
-          this.finishRetirement(generation);
-        }
+        if (connectTimeout) clearTimeout(connectTimeout);
+        this.release(generation);
       };
       const onResponse = (response: IncomingMessage) => {
         received = true;
         if (headersTimeout) clearTimeout(headersTimeout);
         response.once("end", finish);
         response.once("close", finish);
-        response.once("error", finish);
+        response.on("error", finish);
         const status = response.statusCode ?? 0;
-        if (status < 200 || status > 599 || [301, 302, 303, 307, 308].includes(status)) {
+        if (invalidStatus(status)) {
           response.destroy();
           reject(new Error("etcd HTTP transport received an invalid or redirect response"));
           return;
@@ -181,8 +287,22 @@ export class EtcdHttpTransport {
         const request = target.protocol === "https:"
           ? httpsRequest(target, { method: init.method, headers: init.headers, signal, agent: generation.https }, onResponse)
           : httpRequest(target, { method: init.method, headers: init.headers, signal, agent: generation.http }, onResponse);
-        request.once("error", (error) => {
+        request.once("socket", (socket) => {
+          const onConnected = (): void => {
+            connected = true;
+            if (connectTimeout) clearTimeout(connectTimeout);
+          };
+          if (!socket.connecting) onConnected();
+          else {
+            socket.once(target.protocol === "https:" ? "secureConnect" : "connect", onConnected);
+            if (init.connectTimeoutMs === undefined) return;
+            connectTimeout = setTimeout(() => request.destroy(new Error("etcd connection timed out")), init.connectTimeoutMs);
+            connectTimeout.unref();
+          }
+        });
+        request.on("error", (error) => {
           if (!received) finish();
+          requestFailures.set(error, { sent: connected, reusedConnection: request.reusedSocket });
           reject(error);
         });
         request.once("upgrade", (_response, socket) => {
@@ -215,6 +335,7 @@ export class EtcdHttpTransport {
     const generations = new Set([this.generation, ...this.retiring]);
     await Promise.all([...generations].map(async (generation) => {
       generation.shutdown.abort();
+      for (const cancel of generation.requests) cancel(new Error("etcd HTTP transport is closed"));
       generation.watches.abort();
       destroyGeneration(generation);
       if (generation.active > 0) await new Promise<void>((resolve) => generation.drained.push(resolve));

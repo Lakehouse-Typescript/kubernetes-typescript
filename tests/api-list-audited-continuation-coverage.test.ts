@@ -27,7 +27,7 @@ rules:
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "audit-token",
     auditPolicyFile: policy, auditLogPath: log, shutdownGracePeriodMs: 0 });
   try {
-    for (const [name, app] of [["event-a", "web"], ["event-b", "web"], ["event-c", "other"]]) {
+    for (const [name, app] of [["event-a", "web"], ["event-b", "web"], ["event-c", "other"]] as const) {
       await store.create(events, {
         apiVersion: "events.k8s.io/v1", kind: "Event",
         metadata: { name, namespace: "default", labels: { app } },

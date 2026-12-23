@@ -70,10 +70,10 @@ test("environment files resolve from emptyDir and follow the feature gate", linu
     await writeFile(join(root, "uid", "volumes", "data", "vars"), "VALUE='hello'\n");
     const container = (value.spec!.containers as Record<string, unknown>[])[0]!;
     const settings = await manager.containerSettings(container, prepared);
-    assert.deepEqual(settings.envs.map(({ key, value: bytes }) => [key, bytes.toString()]), [["VALUE", "hello"]]);
+    assert.deepEqual(settings.envs.map(({ key, value: bytes }) => [key, bytes?.toString()]), [["VALUE", "hello"]]);
     manager.configureEnvFiles(false);
     const disabled = await manager.containerSettings(container, prepared);
-    assert.deepEqual(disabled.envs.map(({ key, value: bytes }) => [key, bytes.toString()]), [["VALUE", ""], ["OPTIONAL", ""]]);
+    assert.deepEqual(disabled.envs.map(({ key, value: bytes }) => [key, bytes?.toString()]), [["VALUE", ""], ["OPTIONAL", ""]]);
     manager.configureEnvFiles(true);
     await writeFile(join(root, "uid", "volumes", "data", "vars"), "VALUE=broken\n");
     await assert.rejects(manager.containerSettings(container, prepared), /couldn't parse env file/);
@@ -94,7 +94,7 @@ test("environment file selectors validate volumes and preserve existing gated fi
   const value = pod();
   const causes: StatusCause[] = [];
   validateEnvFiles(value.spec!, "spec", causes);
-  assert.deepEqual(causes, []);
+  assert.deepEqual<StatusCause[]>(causes, []);
   const invalid = structuredClone(value);
   invalid.spec!.containers = [{ name: "app", env: [{ name: "BAD", valueFrom: {
     fileKeyRef: { volumeName: "missing", path: "../vars", key: "bad=key" },
@@ -125,7 +125,7 @@ test("environment file references reject malformed records and volume sources", 
       { valueFrom: { fileKeyRef: { key: "KEY", volumeName: "config", path: "vars" } } },
     ] }],
   }, "spec", causes);
-  const fields = causes.map((cause) => cause.field);
+  const fields = causes.map((cause) => cause.field ?? "");
   for (const suffix of [
     ".key", ".volumeName", ".path", ".volumeName",
   ]) assert.ok(fields.some((field) => field.endsWith("fileKeyRef" + suffix)), suffix);

@@ -64,7 +64,7 @@ test("runtime memory configuration reaches container resources and volume mounts
   runtime.configureMemoryQoS({ enabled: true, unified: true, podLevelResources: true, reservationPolicy: "TieredReservation",
     throttlingFactor: 0.9, allocatableBytes: 1_073_741_824n, pageSize: 4096n });
   const swap = Object.assign(Object.create(NodeSwap.prototype) as object, { behavior: "LimitedSwap",
-    controller: { version: 2, available: true }, memoryBytes: 1_073_741_824n, swapBytes: 536_870_912n, tmpfsNoSwap: true }) as NodeSwap;
+    controller: { version: 2, available: true }, memoryBytes: 1_073_741_824n, swapBytes: 536_870_912n, tmpfsNoSwap: true }) as unknown as NodeSwap;
   runtime.configureSwap(swap);
   assert.deepEqual(internal.containerResources(container.resources, pod, container).unified, {
     "memory.low": "134217728", "memory.high": "255012864", "memory.swap.max": "67108864",

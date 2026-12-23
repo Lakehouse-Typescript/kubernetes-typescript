@@ -6,13 +6,13 @@ import type { KubernetesObject } from "../src/api/types.js";
 
 const registry = new ResourceRegistry();
 
-function normalize(plural: string, value: KubernetesObject, group = "", namespace = "ns"): KubernetesObject {
+function normalize(plural: string, value: Record<string, unknown>, group = "", namespace = "ns"): KubernetesObject {
   const resource = registry.getByPlural(plural, group, "v1");
   assert.ok(resource, `${group}/${plural} is registered`);
-  return normalizeObject(value, resource, resource.namespaced ? namespace : undefined, { validateSchema: false });
+  return normalizeObject(value as KubernetesObject, resource, resource.namespaced ? namespace : undefined, { validateSchema: false });
 }
 
-function causes(plural: string, value: KubernetesObject, group = ""): string[] {
+function causes(plural: string, value: Record<string, unknown>, group = ""): string[] {
   try {
     normalize(plural, value, group);
   } catch (error) {
@@ -40,7 +40,7 @@ test("volume validators handle missing names, claim specs, and direct Persistent
   });
   assert.ok(fields.includes("spec.volumes[0].name"));
   assert.ok(fields.includes("spec.volumes[1].ephemeral.volumeClaimTemplate.spec.accessModes"));
-  assert.ok(fields.includes("spec.volumes[1].ephemeral.volumeClaimTemplate.spec.resources.requests.storage"));
+  assert.ok(fields.includes("spec.volumes[1].ephemeral.volumeClaimTemplate.spec.resources[storage]"));
 
   const persistentVolume = registry.getByPlural("persistentvolumes");
   assert.ok(persistentVolume?.validate);
@@ -122,7 +122,7 @@ test("workload defaulting handles missing pod policies and malformed strategy re
     selector: { matchLabels: { app: "worker" } }, template: structuredClone(podTemplate),
     ordinals: "invalid", persistentVolumeClaimRetentionPolicy: "invalid", updateStrategy: "invalid",
   } }, statefulSets, "ns", { validateSchema: false });
-  assert.equal((stateful.spec?.ordinals as { start: number }).start, 0);
+  assert.equal(stateful.spec?.ordinals, "invalid");
   assert.equal((stateful.spec?.persistentVolumeClaimRetentionPolicy as { whenDeleted: string }).whenDeleted, "Retain");
   assert.equal((stateful.spec?.updateStrategy as { type: string }).type, "RollingUpdate");
 

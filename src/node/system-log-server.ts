@@ -116,6 +116,8 @@ async function serveFile(request: IncomingMessage, response: ServerResponse, pat
     }
     response.writeHead(selection === undefined ? 200 : 206, { "content-type": contentType(path),
       "content-length": selection === undefined ? info.size : selection.end - selection.start + 1 });
-    await pipeline(handle.createReadStream({ ...selection, autoClose: false }), response);
+    if (info.size === 0) { response.end(); return; }
+    // Logs grow while they are read, and nothing may follow the announced length on this connection.
+    await pipeline(handle.createReadStream({ start: 0, end: info.size - 1, ...selection, autoClose: false }), response);
   } finally { await handle.close(); }
 }

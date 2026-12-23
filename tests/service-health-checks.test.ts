@@ -67,6 +67,7 @@ test("traffic policy prefers complete topology hints and falls back to serving t
 
 test("Service proxy retries synchronization and relists expired watches", { timeout: 10_000 }, async () => {
   const stop = new AbortController(), errors: unknown[] = [], queries: Record<string, string>[] = [];
+  const seen: number[] = [];
   let syncs = 0, serviceLists = 0, serviceWatches = 0, stopped = false;
   let ready!: () => void;
   const relisted = new Promise<void>((resolve) => { ready = resolve; });
@@ -80,7 +81,7 @@ test("Service proxy retries synchronization and relists expired watches", { time
       if (path === "/api/v1/services") {
         queries.push(query);
         if (++serviceWatches === 1) {
-          yield { type: "MODIFIED", object: { metadata: { resourceVersion: "12" } } };
+          yield { type: "MODIFIED", object: { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default", resourceVersion: "12" } } };
           throw new KubernetesApiError(410, "Expired", "watch expired");
         }
         ready();
@@ -89,9 +90,10 @@ test("Service proxy retries synchronization and relists expired watches", { time
     },
   } as unknown as KubernetesApiClient;
   const proxy = new KubernetesServiceProxy(api, {
-    async sync(_services, _slices, _node, _zone, _signal, addresses) {
+    async sync(services, _slices, _node, _zone, _signal, addresses) {
       syncs++;
       assert.deepEqual(addresses, []);
+      seen.push(services.length);
       if (syncs === 1 || syncs === 3) throw new Error("temporary sync failure");
     },
     async stop() { stopped = true; },
@@ -99,10 +101,12 @@ test("Service proxy retries synchronization and relists expired watches", { time
   const running = proxy.run(stop.signal);
   try {
     await relisted;
-    assert.ok(syncs >= 5);
+    while (errors.length < 2 || syncs < 4) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(errors.length, 2);
     assert.equal(queries[0]?.resourceVersion, "12");
-    assert.equal(queries[1]?.resourceVersion, "15");
+    assert.equal(queries[1]?.resourceVersion, "13");
+    assert.equal(serviceLists, 3);
+    assert.equal(seen.at(-1), 0);
   } finally {
     stop.abort(); await running; await proxy.stop();
   }

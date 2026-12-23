@@ -6,8 +6,10 @@ import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore, StoreChange, StoreListProjection } from "../storage/object-store.js";
 import { storageResourceKey as storageKey, storageKeyGroup, storageKeyVersion } from "../storage/resource-key.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import { RetryBackoff } from "./retry-backoff.js";
 
 const resyncIntervalMs = 30_000;
+const workerCount = 20;
 const ownershipFields = ["name", "namespace", "uid", "deletionTimestamp", "ownerReferences", "finalizers"] as const;
 const ownershipProjection: StoreListProjection = { metadataFields: [...ownershipFields, "resourceVersion"] };
 const ownerStateProjection: StoreListProjection = { metadataFields: ["uid", "deletionTimestamp", "finalizers"] };
@@ -205,15 +207,26 @@ class OwnershipGraph {
 interface GraphWatcher extends ResourceWatcher {
   resource: ResourceDefinition;
   synced: boolean;
+  unsyncedSince: number;
+}
+
+export interface GarbageCollectorOptions {
+  // A resource whose watch keeps failing holds up the collection of the others only for this long.
+  syncTimeoutMs?: number;
 }
 
 export class GarbageCollectorController {
   private readonly graph = new OwnershipGraph();
   private readonly pending = new Set<string>();
-  private readonly retries = new Set<string>();
+  private readonly active = new Set<string>();
+  private readonly repeated = new Set<string>();
+  private readonly retries = new Map<string, number>();
+  private readonly backoff = new RetryBackoff(1_000, 60_000);
+  private readonly syncTimeoutMs: number;
   private retryTimer: NodeJS.Timeout | undefined;
   private reconcilePromise: Promise<void> | undefined;
   private synced = false;
+  private fullySynced = false;
   private stopping = false;
   private registryRevision = -1;
 
@@ -226,15 +239,20 @@ export class GarbageCollectorController {
       object: KubernetesObject,
       policy: DeletionPropagationPolicy,
     ) => Promise<void>,
-  ) {}
+    options: GarbageCollectorOptions = {},
+  ) {
+    this.syncTimeoutMs = options.syncTimeoutMs ?? 30_000;
+  }
 
   async run(signal: AbortSignal): Promise<void> {
     const watchers = new Map<string, GraphWatcher>();
     const tasks = new Set<Promise<void>>();
     let nextResync = 0;
     const refreshSync = (): void => {
-      const synced = this.registryRevision === this.registry.openApiV3Revision &&
-        watchers.size > 0 && [...watchers.values()].every((watcher) => watcher.synced);
+      const current = this.registryRevision === this.registry.openApiV3Revision && watchers.size > 0;
+      const overdue = performance.now() - this.syncTimeoutMs;
+      this.fullySynced = current && [...watchers.values()].every((watcher) => watcher.synced);
+      const synced = current && [...watchers.values()].every((watcher) => watcher.synced || watcher.unsyncedSince <= overdue);
       if (synced === this.synced) return;
       this.synced = synced;
       if (synced) this.enqueueAll();
@@ -244,6 +262,7 @@ export class GarbageCollectorController {
         const revision = this.registry.openApiV3Revision;
         const resync = Date.now() >= nextResync;
         if (revision === this.registryRevision && !resync) {
+          refreshSync();
           await waitForAbort(signal, 1_000);
           continue;
         }
@@ -262,8 +281,13 @@ export class GarbageCollectorController {
         for (const resource of resources) {
           const key = storageKey(resource);
           if (watchers.has(key)) continue;
-          const watcher: GraphWatcher = { controller: new AbortController(), resource, synced: false };
+          const watcher: GraphWatcher = { controller: new AbortController(), resource, synced: false, unsyncedSince: performance.now() };
           watchers.set(key, watcher);
+          const lost = (): void => {
+            if (watcher.synced) watcher.unsyncedSince = performance.now();
+            watcher.synced = false;
+            refreshSync();
+          };
           const active = (): boolean => watchers.get(key) === watcher && !watcher.controller.signal.aborted;
           const task = runWatchLoop(this.store, {
             resource, includeInitialState: true, metadataFields: ownershipFields, metadataChangesOnly: true,
@@ -279,14 +303,11 @@ export class GarbageCollectorController {
               this.enqueue(this.graph.change(resource, change));
             },
             onReconnect: () => {
-              if (!active()) return;
-              watcher.synced = false;
-              refreshSync();
+              if (active()) lost();
             },
             onError: (error) => {
               if (!active()) return;
-              watcher.synced = false;
-              refreshSync();
+              lost();
               console.error("garbage collector watch failed", error);
             },
           }).catch((error: unknown) => {
@@ -342,35 +363,53 @@ export class GarbageCollectorController {
   }
 
   private async drain(): Promise<void> {
+    await Promise.all(Array.from({ length: Math.min(workerCount, this.pending.size) }, () => this.work()));
+  }
+
+  private async work(): Promise<void> {
     let processed = 0;
     while (this.graphIsCurrent() && !this.stopping && this.pending.size > 0) {
       const key = this.pending.values().next().value;
       if (key === undefined) break;
       this.pending.delete(key);
-      const entry = this.graph.get(key);
-      if (entry !== undefined) {
-        try {
-          await this.reconcile(entry);
-          this.retries.delete(key);
-        } catch (error) {
-          if (!(error instanceof ApiError) || (error.reason !== "Conflict" && error.reason !== "NotFound")) {
-            console.error("garbage collector reconciliation failed", error);
-          }
-          this.retry(key);
+      if (this.active.has(key)) {
+        // The worker that holds this object repeats it, so that no object is handled twice at a time.
+        this.repeated.add(key);
+        continue;
+      }
+      this.active.add(key);
+      try {
+        const entry = this.graph.get(key);
+        if (entry !== undefined) await this.reconcile(entry);
+        this.retries.delete(key);
+        this.backoff.forget(key);
+      } catch (error) {
+        if (!(error instanceof ApiError) || (error.reason !== "Conflict" && error.reason !== "NotFound")) {
+          console.error("garbage collector reconciliation failed", error);
         }
+        this.retry(key);
+      } finally {
+        this.active.delete(key);
+        if (this.repeated.delete(key)) this.pending.add(key);
       }
       if (++processed % 100 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
 
   private retry(key: string): void {
-    this.retries.add(key);
-    if (this.retryTimer !== undefined || this.stopping) return;
+    this.retries.set(key, performance.now() + this.backoff.next(key));
+    this.scheduleRetries();
+  }
+
+  private scheduleRetries(): void {
+    if (this.retryTimer !== undefined || this.stopping || this.retries.size === 0) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
-      const keys = [...this.retries];
-      this.retries.clear();
-      this.enqueue(keys);
+      const now = performance.now(), due: string[] = [];
+      for (const [key, time] of this.retries) if (time <= now + 1) due.push(key);
+      for (const key of due) this.retries.delete(key);
+      this.enqueue(due);
+      this.scheduleRetries();
     }, 1_000);
     this.retryTimer.unref();
   }
@@ -381,6 +420,8 @@ export class GarbageCollectorController {
     const entry = await this.current(snapshot);
     if (entry === undefined || !this.graphIsCurrent()) return;
     if (entry.object.metadata.deletionTimestamp !== undefined && finalizers(entry.object).includes(orphanDependentsFinalizer)) {
+      // A dependent that is not in the graph yet would keep its reference and be deleted later.
+      if (!this.fullySynced) throw new Error("dependents cannot be orphaned until every resource is watched");
       for (const child of this.graph.children(entry)) {
         if (references(child.object).some((reference) => hasReferenceTo(reference, child, entry, this.registry))) {
           await this.removeOwnerReferences(child, entry);
@@ -538,7 +579,7 @@ export class GarbageCollectorController {
     const current = await this.current(entry);
     if (current !== undefined && (!isDeepStrictEqual(references(current.object), ownerReferences) ||
       !isDeepStrictEqual(finalizers(current.object), nextFinalizers))) {
-      throw new Error("ownership metadata changed concurrently");
+      throw new ApiError("Conflict", "ownership metadata changed concurrently");
     }
   }
 }

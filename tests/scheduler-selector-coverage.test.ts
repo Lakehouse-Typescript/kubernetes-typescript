@@ -62,6 +62,43 @@ test("node affinity handles set, existence, numeric, and metadata-name selectors
   } finally { await f.close(); }
 });
 
+test("numeric node affinity accepts signed int64 boundaries and rejects overflow", async () => {
+  const f = fixture();
+  try {
+    const nodes = [
+      ["minimum", "-9223372036854775808"],
+      ["maximum", "9223372036854775807"],
+      ["below-minimum", "-9223372036854775809"],
+      ["above-maximum", "9223372036854775808"],
+      ["signed", "+10"],
+      ["fractional", "1.5"],
+    ] as const;
+    for (const [name, rank] of nodes) await f.createNode(name, { rank, pool: name });
+
+    const cases: Array<[string, string, string, string, string | undefined]> = [
+      ["minimum-boundary", "minimum", "Lt", "-9223372036854775807", "minimum"],
+      ["maximum-boundary", "maximum", "Gt", "9223372036854775806", "maximum"],
+      ["below-range", "below-minimum", "Gt", "-9223372036854775808", undefined],
+      ["above-range", "above-maximum", "Gt", "0", undefined],
+      ["overflow-query", "maximum", "Lt", "9223372036854775808", undefined],
+      ["signed-value", "signed", "Gt", "+9", "signed"],
+      ["fractional-value", "fractional", "Gt", "1", undefined],
+    ];
+    for (const [name, node, operator, value] of cases) {
+      await f.createPod(name, {
+        nodeSelector: { pool: node },
+        affinity: requiredAffinity([{ key: "rank", operator, values: [value] }]),
+      });
+    }
+
+    await f.scheduler.reconcile();
+
+    for (const [name, , , , expected] of cases) {
+      assert.equal(await f.assignedNode(name), expected, name);
+    }
+  } finally { await f.close(); }
+});
+
 test("preferred affinity skips invalid entries and taints honor effects and matching tolerations", async () => {
   const f = fixture();
   try {

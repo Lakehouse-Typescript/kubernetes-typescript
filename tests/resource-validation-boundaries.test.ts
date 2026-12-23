@@ -23,8 +23,8 @@ function object(kind: string, spec: unknown, status?: unknown): KubernetesObject
     apiVersion: "v1",
     kind,
     metadata: { name: "sample" },
-    spec,
-    ...(status === undefined ? {} : { status }),
+    spec: spec as Record<string, unknown> | undefined,
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }),
   };
 }
 
@@ -51,7 +51,7 @@ test("workload validators report malformed selectors, template labels, and strat
   for (const workload of workloadCases) {
     const fields = normalizedFields(workload.plural, object(workload.kind, {
       selector: { matchLabels: { app: 7 }, matchExpressions: "invalid" },
-      template: { metadata: { labels: "invalid" }, spec: { restartPolicy: "Never" } },
+      template: { metadata: { labels: "invalid" }, spec: { restartPolicy: "Never", containers: [{ name: "app", image: "example/app" }] } },
       [workload.strategyField]: "invalid",
     }), "apps");
     for (const field of [
@@ -63,7 +63,7 @@ test("workload validators report malformed selectors, template labels, and strat
 
     const expressions = normalizedFields(workload.plural, object(workload.kind, {
       selector: { matchExpressions: [null] },
-      template: { metadata: { labels: {} }, spec: { restartPolicy: "Never" } },
+      template: { metadata: { labels: {} }, spec: { restartPolicy: "Never", containers: [{ name: "app", image: "example/app" }] } },
       [workload.strategyField]: {},
     }), "apps");
     assert.ok(expressions.includes("spec.selector.matchExpressions[0].key"));
@@ -71,21 +71,21 @@ test("workload validators report malformed selectors, template labels, and strat
 
   const deployment = normalizedFields("deployments", object("Deployment", {
     selector: { matchExpressions: [{ key: "tier", operator: "Unknown", values: [] }] },
-    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always" } },
+    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always", containers: [{ name: "app", image: "example/app" }] } },
     strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } },
   }), "apps");
   assert.ok(deployment.includes("spec.selector.matchExpressions[0].operator"));
 
   const daemon = normalizedFields("daemonsets", object("DaemonSet", {
     selector: { matchExpressions: [{ key: "tier", operator: "Unknown", values: [] }] },
-    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always" } },
+    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always", containers: [{ name: "app", image: "example/app" }] } },
     updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 0 } },
   }), "apps");
   assert.ok(daemon.includes("spec.selector.matchExpressions[0].operator"));
 
   const stateful = normalizedFields("statefulsets", object("StatefulSet", {
     selector: { matchExpressions: [{ key: "tier", operator: "Unknown", values: [] }] },
-    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always" } },
+    template: { metadata: { labels: {} }, spec: { restartPolicy: "Always", containers: [{ name: "app", image: "example/app" }] } },
     updateStrategy: { type: "RollingUpdate", rollingUpdate: { partition: 0, maxUnavailable: 1 } },
   }), "apps");
   assert.ok(stateful.includes("spec.selector.matchExpressions[0].operator"));

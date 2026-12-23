@@ -256,7 +256,7 @@ test("etcd watch retries a failed open and reports compacted history to its cons
 
 test("etcd watches publish progress bookmarks and relist after malformed events", async () => {
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default", allowBookmarks: true });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false, allowBookmarks: true });
     try {
       await gateway.waitForWatchCount(1);
       gateway.sendWatchMessage({ result: { header: { revision: "2" }, events: [] } });
@@ -268,7 +268,7 @@ test("etcd watches publish progress bookmarks and relist after malformed events"
   });
 
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false });
     try {
       await gateway.waitForWatchCount(1);
       gateway.sendWatchMessage({ result: { events: [{
@@ -281,7 +281,7 @@ test("etcd watches publish progress bookmarks and relist after malformed events"
   });
 
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false });
     try {
       await gateway.waitForWatchCount(1);
       gateway.sendWatchText("not-json");
@@ -292,7 +292,7 @@ test("etcd watches publish progress bookmarks and relist after malformed events"
   });
 
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default", allowBookmarks: true });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false, allowBookmarks: true });
     try {
       await gateway.waitForWatchCount(1);
       gateway.sendWatchMessages(Array.from({ length: 4_097 }, (_value, index) => ({
@@ -313,7 +313,7 @@ test("etcd watches publish progress bookmarks and relist after malformed events"
   });
 
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default", metadataFields: ["name"] });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false, metadataFields: ["name"] });
     try {
       await gateway.waitForWatchCount(1);
       const object = configMap("projected");
@@ -330,7 +330,7 @@ test("etcd watches publish progress bookmarks and relist after malformed events"
   });
 
   await withFixture(async (gateway, store) => {
-    const watch = await store.watch({ resource: configMaps, namespace: "default" });
+    const watch = await store.watch({ resource: configMaps, namespace: "default", includeInitialState: false });
     try {
       await gateway.waitForWatchCount(1);
       gateway.sendWatchMessage({ result: { events: [{
@@ -366,7 +366,7 @@ test("etcd watch message processing reports overflow for delete and complete-rev
 
     const updating = JSON.stringify({ result: { header: { revision: "4" }, events: [{
       type: "PUT",
-      kv: { key, value: encode(JSON.stringify(configMap("item", "default", "updated"))), create_revision: "2", mod_revision: "4" },
+      kv: { key, value: encode(JSON.stringify(configMap("item", "default", "updated"))), create_revision: "4", mod_revision: "4" },
     }] } });
     const fullOnBookmark = { push: () => { pushed += 1; return pushed === 1; } };
     await assert.rejects(internals.processWatchMessage(updating,
@@ -407,7 +407,7 @@ test("event transactions obtain a new lease after etcd rejects an expired lease"
 test("etcd encryption initialization migrates legacy objects and closes its transformer", async () => {
   const calls: string[] = [];
   const transformer: StorageValueTransformer = {
-    initialize() { calls.push("initialize"); },
+    async initialize() { calls.push("initialize"); },
     encode(plaintext) { calls.push("encode"); return Buffer.concat([Buffer.from("sealed:"), plaintext]); },
     decode(encoded) {
       calls.push("decode");

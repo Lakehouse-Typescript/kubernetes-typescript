@@ -100,7 +100,8 @@ test("CronJob prunes terminal history and preserves unrelated Jobs", async () =>
     await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: { name, namespace: "default",
       uid: name, creationTimestamp: `2025-03-0${day}T00:00:00Z`, ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob",
         name: "archive", uid: name === "foreign" ? "another-uid" : "archive-uid", controller: true }] },
-      ...(type === "" ? {} : { status: { conditions: [{ type, status: "True", lastTransitionTime: `2025-03-0${day}T01:00:00Z` }] } }) });
+      ...(type === "" ? {} : { status: { startTime: `2025-03-0${day}T00:00:00Z`,
+        conditions: [{ type, status: "True", lastTransitionTime: `2025-03-0${day}T01:00:00Z` }] } }) });
   }
   await reconcile();
   assert.deepEqual((await children()).map((job) => job.metadata.name).sort(), ["foreign", "new", "running"]);
@@ -108,18 +109,57 @@ test("CronJob prunes terminal history and preserves unrelated Jobs", async () =>
   assert.deepEqual(errors, []);
 });
 
-test("CronJob history uses creation time when terminal Jobs finish together", async () => {
-  const { store, jobs, create, children, reconcile } = fixture();
-  await create("archive", { suspend: true, successfulJobsHistoryLimit: 1 });
-  const finishedAt = "2025-03-01T01:00:00Z";
-  for (const [name, day] of [["older", "01"], ["newer", "02"]] as const) {
+test("CronJob history removes Jobs by start time, then name, keeping Jobs without a start time", async () => {
+  const { store, cronJobs, jobs, create, get, children, reconcile } = fixture();
+  await create("archive", { suspend: true, successfulJobsHistoryLimit: 4 });
+  // Upstream byJobStartTime: earliest status.startTime first, ties by name, Jobs without a start time last.
+  for (const [name, startTime] of [["b-unstarted", undefined], ["tie-b", "2025-03-01T00:00:00Z"], ["later", "2025-03-02T00:00:00Z"],
+    ["a-unstarted", undefined], ["earlier", "2025-03-01T00:00:00Z"]] as const) {
     await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: { name, namespace: "default",
-      uid: name, creationTimestamp: `2025-03-${day}T00:00:00Z`, ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob",
+      uid: name, creationTimestamp: "2025-03-03T00:00:00Z", ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob",
         name: "archive", uid: "archive-uid", controller: true }] },
-      status: { conditions: [{ type: "Complete", status: "True", lastTransitionTime: finishedAt }] } });
+      status: { ...(startTime === undefined ? {} : { startTime }),
+        conditions: [{ type: "Complete", status: "True", lastTransitionTime: "2025-03-04T00:00:00Z" }] } });
   }
   await reconcile();
-  assert.deepEqual((await children()).map((job) => job.metadata.name), ["newer"]);
+  assert.deepEqual((await children()).map((job) => job.metadata.name).sort(), ["a-unstarted", "b-unstarted", "later", "tie-b"]);
+  const cron = await get("archive");
+  await store.update(cronJobs, { ...cron, spec: { ...cron.spec, successfulJobsHistoryLimit: 1 } }, cron.metadata.resourceVersion);
+  await reconcile();
+  assert.deepEqual((await children()).map((job) => job.metadata.name), ["b-unstarted"]);
+});
+
+test("CronJob runs @every schedules from creation and catches up past 100 missed runs", async (context) => {
+  const { create, get, children, reconcile, errors } = fixture();
+  let now = Date.parse("2025-03-30T01:00:00Z");
+  context.mock.method(Date, "now", () => now);
+  await create("steady", { schedule: "@every 7m" }, "2025-03-30T00:40:00Z");
+  await create("behind", { schedule: "@every 1m30s" }, "2025-03-29T00:00:00Z");
+  await reconcile();
+  assert.deepEqual(errors, []);
+  assert.equal((await get("steady")).status?.lastScheduleTime, "2025-03-30T00:54:00.000Z");
+  // Upstream still starts the most recent run when more than 100 were missed: 1,000 intervals of 90s after creation.
+  assert.equal((await get("behind")).status?.lastScheduleTime, "2025-03-30T01:00:00.000Z");
+  assert.equal((await children()).length, 2);
+  now = Date.parse("2025-03-30T01:01:00Z");
+  await reconcile();
+  assert.equal((await get("steady")).status?.lastScheduleTime, "2025-03-30T01:01:00.000Z");
+});
+
+test("CronJob scheduled-timestamp annotations use UTC when no time zone is set and Z for a zero offset", async (context) => {
+  const { create, children, reconcile, errors } = fixture();
+  context.mock.method(Date, "now", () => Date.parse("2025-03-30T01:16:40Z"));
+  await create("unset", { timeZone: undefined });
+  await create("london", { timeZone: "Europe/London" });
+  await create("abidjan", { timeZone: "Africa/Abidjan" });
+  await reconcile();
+  assert.deepEqual(errors, []);
+  const annotations = Object.fromEntries((await children()).map((job) =>
+    [job.metadata.name!.split("-")[0], job.metadata.annotations?.["batch.kubernetes.io/cronjob-scheduled-timestamp"]]));
+  assert.match(annotations.unset ?? "", /^2025-03-30T01:15:00Z$/);
+  // London is still on GMT until 01:00Z on 2025-03-30, then BST; 01:15Z is 02:15+01:00.
+  assert.equal(annotations.london, "2025-03-30T02:15:00+01:00");
+  assert.equal(annotations.abidjan, "2025-03-30T01:15:00Z");
 });
 
 test("CronJob honors deadlines, reports invalid schedules and handles name collisions", async (context) => {
@@ -274,7 +314,8 @@ test("CronJob ownership indexes preserve namespace, kind and name checks", async
         ownerReferences: [{ apiVersion: "batch/v1", kind: "CronJob", name, uid: `${name}-uid`, controller: true }] },
       status: { completionTime: "2025-01-01T00:00:00Z", conditions: [{ type: "Complete", status: "True" }] } });
     }
-    for (const [namespace, kind, name] of [["default", "CronJob", "other"], ["default", "Job", "a"], ["other", "CronJob", "a"]]) {
+    const extras: Array<[string, string, string]> = [["default", "CronJob", "other"], ["default", "Job", "a"], ["other", "CronJob", "a"]];
+    for (const [namespace, kind, name] of extras) {
       await store.create(jobs, { apiVersion: "batch/v1", kind: "Job", metadata: { namespace, name: `extra-${kind}-${name}`,
         ownerReferences: [{ apiVersion: "batch/v1", kind, name, uid: "a-uid", controller: true }] },
       status: { completionTime: "2026-01-01T00:00:00Z", conditions: [{ type: "Complete", status: "True" }] } });

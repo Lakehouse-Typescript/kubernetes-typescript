@@ -2,7 +2,8 @@ import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError } from "../api/errors.js";
-import type { ResourceRegistry } from "../api/resources.js";
+import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
+import { storageVersionHash } from "../api/storage-version-hash.js";
 import { type KubernetesObject } from "../api/types.js";
 import type { UserInfo } from "../auth/authentication.js";
 import type { ServiceAccountTokenService } from "../auth/service-account-tokens.js";
@@ -67,11 +68,7 @@ function aggregatedVersion(registry: ResourceRegistry, group: string, version: s
     const name = String(entry.name);
     const subresources = entries.filter((sub) => typeof sub.name === "string" && sub.name.startsWith(name + "/")).map((sub) => {
       const subresource = String(sub.name).slice(name.length + 1);
-      const kind = String(sub.kind);
-      const type = subresource === "scale" ? { group: "autoscaling", version: "v1", kind } :
-        subresource === "token" ? { group: "authentication.k8s.io", version: "v1", kind } :
-        subresource === "eviction" ? { group: "policy", version: "v1", kind } : { group, version, kind };
-      return { subresource, responseKind: type, verbs: sub.verbs };
+      return { subresource, responseKind: { group: sub.group ?? group, version: sub.version ?? version, kind: sub.kind }, verbs: sub.verbs };
     });
     return { resource: name, responseKind: { group, version, kind: entry.kind },
       scope: entry.namespaced ? "Namespaced" : "Cluster", singularResource: entry.singularName,
@@ -98,12 +95,28 @@ function acceptsOpenApiProtobuf(accept: string | undefined): boolean {
   return selected === openApiProtobufType || selected === openApiProtobufResponseType;
 }
 
+const podOptionKinds: Readonly<Record<string, string>> = {
+  attach: "PodAttachOptions", binding: "Binding", exec: "PodExecOptions", portforward: "PodPortForwardOptions",
+};
+
+/** The kind that a subresource reads or writes, with its group and version when they differ from the resource's. */
+function subresourceType(resource: ResourceDefinition, subresource: string): { group?: string; version?: string; kind: string } {
+  if (subresource === "eviction") return { group: "policy", version: "v1", kind: "Eviction" };
+  if (subresource === "scale") return { group: "autoscaling", version: "v1", kind: "Scale" };
+  if (subresource === "token") return { group: "authentication.k8s.io", version: "v1", kind: "TokenRequest" };
+  if (subresource === "proxy") return { kind: resource.kind + "ProxyOptions" };
+  return { kind: (resource.kind === "Pod" ? podOptionKinds[subresource] : undefined) ?? resource.kind };
+}
+
 function apiResourceList(
   registry: ResourceRegistry,
   group: string,
   version: string,
   serviceAccountTokensEnabled: boolean,
 ): Record<string, unknown> {
+  // A custom resource has no storage version in discovery while that version is not served.
+  const storageHash = (resource: ResourceDefinition): string | undefined =>
+    registry.customStorageResource(resource)?.served === false ? undefined : storageVersionHash(resource);
   const resources = registry.list(group, version).flatMap((resource) => [
     {
       name: resource.plural,
@@ -113,6 +126,7 @@ function apiResourceList(
       verbs: resource.verbs,
       shortNames: resource.shortNames ?? [],
       categories: resource.categories ?? [],
+      storageVersionHash: storageHash(resource),
     },
     ...(resource.implementedSubresources ?? [])
       .filter((subresource) => subresource !== "token" || serviceAccountTokensEnabled)
@@ -120,8 +134,7 @@ function apiResourceList(
         name: resource.plural + "/" + subresource,
         singularName: "",
         namespaced: resource.namespaced,
-        kind: subresource === "token" ? "TokenRequest" : subresource === "eviction" ? "Eviction" : subresource === "scale" ? "Scale" :
-          subresource === "proxy" ? resource.kind + "ProxyOptions" : resource.kind,
+        ...subresourceType(resource, subresource),
         verbs: subresource === "proxy" ? ["create", "delete", "get", "patch", "update"] :
           subresource === "log" ? ["get"] : ["exec", "attach", "portforward"].includes(subresource)
           ? ["get", "create"]
@@ -186,15 +199,81 @@ export class ApiDiscoveryHandler {
       await this.handleOpenApiV3(request, response, segments, user, url);
       return true;
     }
-    if (await this.handleRootDiscovery(request, response, segments)) return true;
+    if (await this.handleRootDiscovery(request, response, segments, url)) return true;
     if (await this.handleGroupDiscovery(request, response, segments, user, url)) return true;
     return this.handleSupplementaryDiscovery(request, response, segments);
+  }
+
+  private rootPaths(): string[] {
+    const paths = ["/api", "/api/v1", "/apis", "/healthz", "/healthz/ping", "/livez", "/livez/ping", "/metrics",
+      "/openapi/v2", "/openapi/v3", "/readyz", "/readyz/etcd", "/readyz/ping", "/readyz/shutdown", "/version"];
+    if (this.options.serviceAccountTokens !== undefined) paths.push("/.well-known/openid-configuration", "/openid/v1/jwks");
+    for (const resource of this.options.registry.list()) {
+      if (resource.group !== "") paths.push("/apis/" + resource.group, "/apis/" + resource.group + "/" + resource.version);
+    }
+    return [...new Set(paths)].sort();
+  }
+
+  private async checkStorage(): Promise<string | undefined> {
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => {
+          controller.abort();
+          reject(new Error("storage readiness check timed out"));
+        }, storageReadinessTimeoutMs);
+      });
+      await Promise.race([this.options.store.currentRevision(controller.signal), deadline]);
+      return undefined;
+    } catch {
+      return "the storage backend is not ready";
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
+  }
+
+  private async handleHealth(
+    request: IncomingMessage, response: ServerResponse, endpoint: string, checkName: string | undefined, url: URL,
+  ): Promise<void> {
+    const checks = new Map<string, () => Promise<string | undefined>>([["ping", async () => undefined]]);
+    if (endpoint === "readyz") {
+      checks.set("shutdown", async () => this.options.isShuttingDown() ? "the API server is terminating" : undefined);
+      checks.set("etcd", () => this.checkStorage());
+    }
+    if (checkName !== undefined && !checks.has(checkName)) throw new ApiError("NotFound", "health check not found");
+    const excluded = new Set(url.searchParams.getAll("exclude"));
+    const verbose = checkName === undefined && url.searchParams.has("verbose");
+    const lines: string[] = [];
+    let failure: string | undefined;
+    for (const [name, check] of checks) {
+      if (checkName !== undefined && name !== checkName) continue;
+      if (checkName === undefined && excluded.delete(name)) {
+        lines.push(`[+]${name} excluded: ok`);
+        continue;
+      }
+      const error = await check();
+      // Health endpoints can be public, so the listing never says why a check failed.
+      lines.push(error === undefined ? `[+]${name} ok` : `[-]${name} failed: reason withheld`);
+      failure ??= error;
+      if (error !== undefined && !verbose) break;
+    }
+    if (failure !== undefined && !verbose) throw new ApiError("ServiceUnavailable", failure);
+    if (checkName === undefined && excluded.size > 0) {
+      lines.push("warn: some health checks cannot be excluded: no matches for " + [...excluded].sort().map((name) => JSON.stringify(name)).join(", "));
+    }
+    lines.push(`${endpoint} check ${failure === undefined ? "passed" : "failed"}`);
+    response.statusCode = failure === undefined ? 200 : 503;
+    response.setHeader("content-type", "text/plain; charset=utf-8");
+    response.setHeader("x-content-type-options", "nosniff");
+    response.end(request.method === "HEAD" ? undefined : verbose ? lines.join("\n") + "\n" : "ok\n");
   }
 
   private async handleRootDiscovery(
     request: IncomingMessage,
     response: ServerResponse,
     segments: string[],
+    url: URL,
   ): Promise<boolean> {
     const { registry, serviceAccountTokens, sendJson, metrics } = this.options;
     if (segments.length === 1 && segments[0] === "version") {
@@ -202,29 +281,14 @@ export class ApiDiscoveryHandler {
       sendJson(response, 200, this.versionInfo);
       return true;
     }
-    if (segments.length === 1 && ["healthz", "livez", "readyz"].includes(segments[0] ?? "")) {
+    if (["healthz", "livez", "readyz"].includes(segments[0] ?? "") && segments.length <= 2) {
       this.requireReadMethod(request);
-      if (segments[0] === "readyz") {
-        if (this.options.isShuttingDown()) throw new ApiError("ServiceUnavailable", "the API server is terminating");
-        const controller = new AbortController();
-        let timeout: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const deadline = new Promise<never>((_resolve, reject) => {
-            timeout = setTimeout(() => {
-              controller.abort();
-              reject(new Error("storage readiness check timed out"));
-            }, storageReadinessTimeoutMs);
-          });
-          await Promise.race([this.options.store.currentRevision(controller.signal), deadline]);
-        } catch {
-          throw new ApiError("ServiceUnavailable", "the storage backend is not ready");
-        } finally {
-          if (timeout !== undefined) clearTimeout(timeout);
-        }
-      }
-      response.statusCode = 200;
-      response.setHeader("content-type", "text/plain; charset=utf-8");
-      response.end("ok\n");
+      await this.handleHealth(request, response, segments[0]!, segments[1], url);
+      return true;
+    }
+    if (segments.length === 0) {
+      this.requireReadMethod(request);
+      sendJson(response, 200, { paths: this.rootPaths() });
       return true;
     }
     if (segments.length === 1 && segments[0] === "metrics") {
@@ -388,9 +452,7 @@ export class ApiDiscoveryHandler {
       return true;
     }
     if (segments[0] === "openapi") throw new ApiError("NotFound", "OpenAPI document is not served");
-    if (segments[0] === "version" || segments[0] === "healthz" || segments[0] === "livez" || segments[0] === "readyz") {
-      throw new ApiError("MethodNotAllowed", "method " + request.method + " is not allowed for this endpoint");
-    }
+    if (["version", "healthz", "livez", "readyz"].includes(segments[0] ?? "")) throw new ApiError("NotFound", "API path not found");
     return false;
   }
 

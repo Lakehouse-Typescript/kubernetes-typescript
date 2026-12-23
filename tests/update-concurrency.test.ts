@@ -13,7 +13,7 @@ test("unconditional updates retry against the latest object", { timeout: 20_000 
       if (this.race && update !== undefined) {
         this.race = false;
         const current = (await super.get(update.resource, update.object.metadata.namespace, update.object.metadata.name!))!;
-        await super.update(update.resource, { ...current, status: { ...current.status, readyReplicas: 1, availableReplicas: 1 } }, current.metadata.resourceVersion);
+        await super.update(update.resource, { ...current, status: { ...current.status, replicas: 1, readyReplicas: 1, updatedReplicas: 1 } }, current.metadata.resourceVersion);
       }
       return super.transact(operations);
     }
@@ -55,9 +55,9 @@ test("unconditional updates retry against the latest object", { timeout: 20_000 
     });
     assert.equal(patch.status, 200, await patch.clone().text());
     assert.equal(store.race, false);
-    const patched = await patch.json() as { status: { readyReplicas: number; availableReplicas: number } };
+    const patched = await patch.json() as { status: { readyReplicas: number; updatedReplicas: number } };
     assert.equal(patched.status.readyReplicas, 0);
-    assert.equal(patched.status.availableReplicas, 1);
+    assert.equal(patched.status.updatedReplicas, 1);
 
     for (const method of ["PUT", "PATCH"]) {
       store.race = true;

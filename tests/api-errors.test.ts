@@ -2,6 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { invalid, resourceExpired } from "../src/api/errors.js";
 import { ExpiredListContinuation } from "../src/server/list-continuation.js";
+import { LeadershipLostError } from "../src/error-catalog.js";
+
+test("leader lease loss is available through the public error catalog", () => {
+  const error = new LeadershipLostError("api-server");
+  assert.equal(error.name, "LeadershipLostError");
+  assert.equal(error.reason, "ServiceUnavailable");
+  assert.equal(error.code, 503);
+  assert.match(error.message, /api-server/);
+});
 
 test("expired resource versions use the Kubernetes Expired status reason", () => {
   for (const error of [resourceExpired("history expired"), new ExpiredListContinuation("replacement")]) {

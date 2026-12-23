@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
-import { record, records, type JsonRecord } from "../src/api/json.js";
+import { record, records } from "../src/api/json.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { CsiNodePluginManager } from "../src/node/csi-node-plugins.js";
 import { DRANodePluginManager } from "../src/node/dra-node-plugins.js";
@@ -14,6 +14,8 @@ import { NodeAgent } from "../src/node/node-agent.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 import { CriV1Client } from "../src/runtime/cri-client.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+type JsonRecord = Record<string, unknown>;
 
 test("CRI TCP endpoints accept host and port and reject URL extras", () => {
   for (const endpoint of ["tcp://127.0.0.1:12345", "tcp://127.0.0.1:12345/"]) {

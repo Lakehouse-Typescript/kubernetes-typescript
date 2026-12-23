@@ -8,6 +8,7 @@ import type { ObjectStore } from "../storage/object-store.js";
 import { waitForAbort } from "../storage/watch-loop.js";
 import { ControllerEventRecorder } from "./controller-event-recorder.js";
 import { coordinationTime, LeaseCandidateController } from "./coordinated-leader-election.js";
+import { LeadershipLostError, type Leadership } from "./leader-fence.js";
 import { validLeaseCandidateName } from "../api/coordination.js";
 
 type RecordValue = Record<string, unknown>;
@@ -25,8 +26,11 @@ export interface LeaseLeaderElectionOptions {
   onError?: (error: unknown) => void;
 }
 
+type RunAsLeader = (signal: AbortSignal, leadership: Leadership) => Promise<void>;
+
 interface LeaderWork {
   controller: AbortController;
+  lost: boolean;
   task: Promise<void>;
   settled: boolean;
   removeShutdownHandler: () => void;
@@ -91,7 +95,7 @@ export class LeaseLeaderElection {
     ].join("\n") + "\n";
   }
 
-  async run(signal: AbortSignal, runAsLeader: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  async run(signal: AbortSignal, runAsLeader: RunAsLeader): Promise<void> {
     const coordinated = this.options.coordinated;
     if (coordinated === undefined) return this.runElection(signal, runAsLeader);
     if (signal.aborted) return;
@@ -112,7 +116,7 @@ export class LeaseLeaderElection {
     }
   }
 
-  private async runElection(signal: AbortSignal, runAsLeader: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  private async runElection(signal: AbortSignal, runAsLeader: RunAsLeader): Promise<void> {
     const leaseResource = this.registry.getByPlural("leases", "coordination.k8s.io", "v1");
     if (leaseResource === undefined) throw new Error("coordination.k8s.io/v1 Lease API is required for leader election");
 
@@ -121,7 +125,11 @@ export class LeaseLeaderElection {
     let ownedLease: KubernetesObject | undefined;
     let deadlineTimer: NodeJS.Timeout | undefined;
     let deadline = 0;
+    let renewedAt = 0;
     let generation = 0;
+    // The monotonic clock can stand still while a machine is suspended, so a jump of the wall clock counts too.
+    const deadlinePassed = (): boolean =>
+      performance.now() >= deadline || Date.now() - renewedAt >= this.leaseDurationSeconds * 1_000;
     const pendingEvents = new Set<Promise<void>>();
     const emit = (lease: KubernetesObject | undefined, message: string): void => {
       if (lease === undefined) return;
@@ -130,15 +138,15 @@ export class LeaseLeaderElection {
       pendingEvents.add(event);
       void event.then(() => pendingEvents.delete(event), () => pendingEvents.delete(event));
     };
-    const stopLeading = (): Promise<void> => {
+    const stopLeading = (lost = true): Promise<void> => {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       deadlineTimer = undefined;
-      deadline = 0;
       if (this.leading) emit(ownedLease, "stopped leading");
       this.leading = false;
       const current = leaderWork;
       if (current === undefined) return draining ?? Promise.resolve();
       leaderWork = undefined;
+      current.lost = lost;
       current.controller.abort();
       current.removeShutdownHandler();
       const completion = current.task;
@@ -155,10 +163,9 @@ export class LeaseLeaderElection {
     };
     const armDeadline = (): void => {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-      deadline = performance.now() + this.renewDeadlineMs;
       const check = (): void => {
         const remaining = deadline - performance.now();
-        if (remaining <= 0) {
+        if (deadlinePassed()) {
           expire();
           return;
         }
@@ -179,13 +186,25 @@ export class LeaseLeaderElection {
       signal.addEventListener("abort", stopOnShutdown, { once: true });
       const active: LeaderWork = {
         controller,
+        lost: false,
         settled: false,
         removeShutdownHandler: () => signal.removeEventListener("abort", stopOnShutdown),
         task: Promise.resolve(),
       };
       leaderWork = active;
+      // Timers and storage responses run in any order after the process was paused, so writes check the
+      // deadline themselves. Work that is only shutting down may finish while the lease is still valid.
+      const leadership: Leadership = {
+        assertLeading: () => {
+          if (!active.lost && deadlinePassed()) {
+            active.lost = true;
+            if (leaderWork === active) expire();
+          }
+          if (active.lost) throw new LeadershipLostError(this.options.leaseName);
+        },
+      };
       active.task = Promise.resolve()
-        .then(() => runAsLeader(controller.signal))
+        .then(() => runAsLeader(controller.signal, leadership))
         .catch((error: unknown) => {
           if (!controller.signal.aborted) this.onError(error);
         })
@@ -200,18 +219,24 @@ export class LeaseLeaderElection {
         if (draining !== undefined) await draining;
         if (signal.aborted) break;
         const attemptGeneration = generation;
+        // Other instances count the lease duration from this renewal, whenever its response arrives.
+        const attemptedAt = performance.now(), attemptedAtTime = Date.now();
         try {
           const result = this.options.coordinated === undefined
             ? await this.tryAcquireOrRenew(leaseResource) : await this.tryCoordinatedRenew(leaseResource);
           if (signal.aborted) break;
-          if (this.leading && performance.now() >= deadline) expire();
+          if (this.leading && deadlinePassed()) expire();
           if (attemptGeneration !== generation) {
             await stopLeading();
             continue;
           }
           if (result === "held-by-another-instance") {
             await stopLeading();
+          } else if (performance.now() - attemptedAt >= this.renewDeadlineMs) {
+            expire();
           } else {
+            deadline = attemptedAt + this.renewDeadlineMs;
+            renewedAt = attemptedAtTime;
             ownedLease = this.cachedLease;
             if (!this.leading) emit(ownedLease, "became leader");
             this.leading = true;
@@ -221,12 +246,12 @@ export class LeaseLeaderElection {
         } catch (error) {
           if (signal.aborted) break;
           this.onError(error);
-          if (this.leading && performance.now() >= deadline) expire();
+          if (this.leading && deadlinePassed()) expire();
         }
         if (!signal.aborted) await waitForAbort(signal, Math.min(this.retryPeriodMs * (1 + Math.random() * 0.2), 2_147_483_647));
       }
     } finally {
-      await stopLeading();
+      await stopLeading(!signal.aborted);
       if (pendingEvents.size > 0) {
         let timer: NodeJS.Timeout | undefined;
         await Promise.race([

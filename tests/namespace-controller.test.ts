@@ -321,7 +321,8 @@ test("namespace finalization estimates Pod grace and keeps Pods with finalizers"
   grace.metadata.deletionTimestamp = old;
   await store.update(namespaces, grace, grace.metadata.resourceVersion);
   await internals.reconcile(namespaces, new AbortController().signal);
-  assert.equal(internals.graceTimers.size, 0);
+  // Both still have content, so each waits for its next attempt.
+  assert.deepEqual([...internals.graceTimers.keys()].sort(), ["expired", "grace"]);
   const finalizers = (await store.get(namespaces, undefined, "grace"))?.status?.conditions as Array<Record<string, unknown>>;
   assert.equal(finalizers.find((condition) => condition.type === "NamespaceFinalizersRemaining")?.status, "True");
   await store.close();

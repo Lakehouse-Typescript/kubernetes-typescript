@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
+import { records } from "../src/api/json.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { ServiceEndpointController } from "../src/cluster/service-endpoint-controller.js";
 import { PodLabelIndex } from "../src/cluster/pod-label-index.js";
@@ -174,16 +175,14 @@ test("endpoint reconciliation handles IPv6, malformed ports, duplicate addresses
     const endpoint = await store.get(endpoints, "ns", "v6");
     assert.ok(endpoint);
     const subsets = endpoint.subsets as Array<{ addresses: Array<Record<string, unknown>>; notReadyAddresses: unknown[]; ports: Array<Record<string, unknown>> }>;
-    assert.equal(subsets.length, 2);
-    const fallbackSubset = subsets.find((subset) => subset.ports[0]?.name === "fallback");
-    const unnamedSubset = subsets.find((subset) => subset.ports[0]?.name === "");
-    assert.ok(fallbackSubset && unnamedSubset);
-    assert.deepEqual(fallbackSubset.addresses.map((address) => address.ip), ["2001:db8::9", "2001:db8::5", "2001:db8::6"]);
-    assert.deepEqual(fallbackSubset.notReadyAddresses, []);
-    assert.deepEqual(fallbackSubset.ports, [{ name: "fallback", protocol: "TCP", port: 443 }]);
-    assert.deepEqual(unnamedSubset.ports, [{ name: "", protocol: "TCP", port: 444 }]);
-    assert.deepEqual(fallbackSubset.addresses.find((address) => (address.targetRef as Record<string, unknown>)?.name === "v6-a")?.targetRef, {
-      apiVersion: "v1", kind: "Pod", name: "v6-a", namespace: "ns", uid: "shared",
+    assert.equal(subsets.length, 1);
+    const [subset] = subsets;
+    assert.ok(subset);
+    assert.deepEqual(subset.addresses.map((address) => address.ip), ["2001:db8::5", "2001:db8::6", "2001:db8::9"]);
+    assert.deepEqual(subset.notReadyAddresses, []);
+    assert.deepEqual(subset.ports, [{ name: "", protocol: "TCP", port: 444 }, { name: "fallback", protocol: "TCP", port: 443 }]);
+    assert.deepEqual(subset.addresses.find((address) => (address.targetRef as Record<string, unknown>)?.name === "v6-a")?.targetRef, {
+      kind: "Pod", name: "v6-a", namespace: "ns", uid: "shared",
     });
     const endpointSlices = (await store.list(slices, "ns")).items;
     assert.equal(endpointSlices.length, 1);
@@ -211,7 +210,7 @@ test("endpoint reconciliation handles IPv6, malformed ports, duplicate addresses
     const fallbackSlices = (await store.list(slices, "ns")).items.filter((slice) =>
       slice.metadata.labels?.["kubernetes.io/service-name"] === "fallback");
     assert.deepEqual(fallbackSlices.map((slice) => slice.addressType).sort(), ["IPv4", "IPv6"]);
-    assert.deepEqual(fallbackSlices.find((slice) => slice.addressType === "IPv6")?.endpoints?.length, 1);
+    assert.deepEqual(records(fallbackSlices.find((slice) => slice.addressType === "IPv6")?.endpoints).length, 1);
   } finally {
     await store.close();
   }

@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-typescript",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "description": "A Kubernetes-compatible cluster implementation in TypeScript",
   "repository": {
@@ -13,6 +13,10 @@
     "node": ">=22.13.0"
   },
   "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
       "default": "./dist/error-catalog.js"
@@ -68,7 +72,7 @@
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "generate:cri-types": "proto-loader-gen-types --keepCase --longs=String --enums=String --defaults --arrays --objects --oneofs --grpcLib=@grpc/grpc-js --importFileExtension=.js --outDir=src/runtime/generated upstream/v1.37/cri-api/runtime/v1/api.proto",
     "generate:resource-catalog": "node --import tsx scripts/generate-resource-catalog.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.tests.json"
   },
   "devDependencies": {
     "@babel/parser": "^7.29.21",

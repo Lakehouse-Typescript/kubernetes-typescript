@@ -19,8 +19,8 @@ test("PVC resize covers malformed nested fields and storage capacity boundaries"
     apiVersion: "v1",
     kind: "PersistentVolumeClaim",
     metadata: name === undefined ? {} : { name },
-    spec,
-    ...(status === undefined ? {} : { status }),
+    spec: spec as Record<string, unknown> | undefined,
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }),
   });
 
   assert.doesNotThrow(() => validatePersistentVolumeClaimResize(claim("invalid"), claim(null)));
@@ -81,12 +81,12 @@ test("PVC attributes class update handles empty names and bound claims without a
     kind: "PersistentVolumeClaim",
     metadata: { name: "claim" },
     spec: { volumeAttributesClassName: value, volumeName },
-    ...(status === undefined ? {} : { status }),
+    ...(status === undefined ? {} : { status: status as Record<string, unknown> }),
   });
 
   assert.doesNotThrow(() => validatePersistentVolumeClaimAttributesClassUpdate(
     { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {} },
-    { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {}, spec: null, status: "invalid" }));
+    { apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: {}, spec: null as unknown as undefined, status: "invalid" as unknown as Record<string, unknown> }));
 
   assert.doesNotThrow(() => validatePersistentVolumeClaimAttributesClassUpdate(
     candidate("", "claim"), baseline("old", "pv", { phase: "Bound" })));

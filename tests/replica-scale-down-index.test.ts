@@ -23,7 +23,7 @@ test("scale-down updates related Pod matches after each deletion and honors expr
     for (const [name, owner, node, created] of [
       ["a-old", "a", "node-a", "2020-01-01T00:00:00Z"], ["a-new", "a", "node-b", "2026-12-20T00:00:00Z"],
       ["b-old", "b", "node-a", "2020-01-01T00:00:00Z"], ["b-new", "b", "node-b", "2026-12-20T00:00:00Z"],
-    ]) {
+    ] as const) {
       await store.create(pods, { apiVersion: "v1", kind: "Pod", metadata: { namespace: "ns", name, uid: name,
         labels, creationTimestamp: created, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: owner, uid: owner, controller: true }] },
       spec: { nodeName: node }, status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] } });

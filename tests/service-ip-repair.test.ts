@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ApiError } from "../src/api/errors.js";
 import { ipAddressFamilyLabel, ipAddressManagedByLabel, ipAllocatorName, serviceIPAddress } from "../src/api/service-cidr.js";
 import { ResourceRegistry } from "../src/api/resources.js";
+import { record } from "../src/api/json.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { ServiceIPRepair } from "../src/cluster/service-ip-repair.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -136,12 +137,12 @@ test("Service IP repair skips invalid Service IPs and releases obsolete parent r
     await store.create(addresses, { ...occupied, metadata: { ...occupied.metadata, creationTimestamp: old },
       spec: { parentRef: { group: "", resource: "pods", namespace: "ns", name: "old" } } });
     const unreferenced = serviceIPAddress("10.96.0.33", external);
-    delete unreferenced.spec.parentRef;
+    delete unreferenced.spec!.parentRef;
     await store.create(addresses, { ...unreferenced, metadata: { ...unreferenced.metadata, name: "10.96.0.33", creationTimestamp: old } });
     await repair.reconcileAll();
     assert.equal(await store.get(addresses, undefined, "10.96.0.30"), undefined);
     assert.equal(await store.get(addresses, undefined, "10.96.0.31"), undefined);
-    assert.equal((await store.get(addresses, undefined, "10.96.0.32"))?.spec?.parentRef?.name, "repair");
+    assert.equal(record((await store.get(addresses, undefined, "10.96.0.32"))?.spec?.parentRef)?.name, "repair");
     assert.equal(await store.get(addresses, undefined, "10.96.0.33"), undefined);
   } finally {
     await store.close();

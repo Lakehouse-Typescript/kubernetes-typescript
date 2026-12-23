@@ -25,7 +25,7 @@ test("CPU lists round-trip and reject invalid ranges", () => {
   assert.equal(formatCpuSet([7, 0, 1, 2, 2, 4, 6]), "0-2,4,6-7");
   assert.equal(formatCpuSet(parseCpuSet("")), "");
   for (const value of ["1-0", "0,,2", "-1", "1-2-3", "a", "1048576"]) {
-    assert.throws(() => parseCpuSet(value), undefined, value);
+    assert.throws(() => parseCpuSet(value), Error, value);
   }
 });
 

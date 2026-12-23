@@ -5,8 +5,8 @@ import type { KubernetesObject } from "../src/api/types.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
 
 const stringValue = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
-type ProbeState = { containerId: string; nextProbeAt: number };
-type Checks = { hasDueProbe(pod: KubernetesObject, now: number): boolean; hasDueRestart(pod: KubernetesObject, now: number): boolean };
+type ProbeState = { containerId: string; passed: boolean; failed: boolean };
+type Checks = { hasPendingProbe(pod: KubernetesObject): boolean; hasDueRestart(pod: KubernetesObject, now: number): boolean };
 
 test("runtime check selection matches the full scan across Pod shapes", () => {
   let seed = 19;
@@ -25,12 +25,12 @@ test("runtime check selection matches the full scan across Pod shapes", () => {
   const probeStates = new Map<string, ProbeState>();
   const retryStates = new Map<string, { retryAt: number }>();
   for (const name of ["app", "init", "dup"]) {
-    probeStates.set(`uid/${name}/startup`, { containerId: "cri://a", nextProbeAt: now + 1 });
-    probeStates.set(`uid/${name}/readiness`, { containerId: "cri://b", nextProbeAt: now });
-    probeStates.set(`uid/${name}/liveness`, { containerId: "cri://a", nextProbeAt: now + 1 });
+    probeStates.set(`uid/${name}/startup`, { containerId: "cri://a", passed: name === "init", failed: false });
+    probeStates.set(`uid/${name}/readiness`, { containerId: "cri://b", passed: true, failed: false });
+    probeStates.set(`uid/${name}/liveness`, { containerId: "cri://a", passed: name !== "dup", failed: name === "dup" });
     retryStates.set(`uid/${name}`, { retryAt: name === "app" ? now : name === "init" ? now + 1 : 0 });
   }
-  const checks = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { probeStates, retryStates }) as Checks;
+  const checks = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { probeStates, retryStates }) as unknown as Checks;
   for (let i = 0; i < 1_000; i++) {
     const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: pick(["uid", undefined]) },
       spec: { initContainers: pick([containers(), null]), containers: pick([containers(), {}]) },
@@ -49,16 +49,62 @@ test("runtime check selection matches the full scan across Pod shapes", () => {
       return types.some((type) => {
         if (record(container[`${type}Probe`]) === undefined) return false;
         const state = probeStates.get(`${uid}/${name}/${type}`);
-        return state === undefined || state.containerId !== id || state.nextProbeAt <= now;
+        return state === undefined || state.containerId !== id || state.failed || (type === "startup" && state.passed);
       });
     });
     const dueRestart = uid !== undefined && allContainers.some((container) => {
       const name = stringValue(container.name), at = name === undefined ? undefined : retryStates.get(`${uid}/${name}`)?.retryAt;
       return at !== undefined && at > 0 && at <= now;
     });
-    assert.equal(checks.hasDueProbe(pod, now), dueProbe, `probe ${i}`);
+    assert.equal(checks.hasPendingProbe(pod), dueProbe, `probe ${i}`);
     assert.equal(checks.hasDueRestart(pod, now), dueRestart, `restart ${i}`);
   }
   retryStates.clear();
   assert.equal(checks.hasDueRestart({ apiVersion: "v1", kind: "Pod", metadata: { uid: "uid" } }, now), false);
+});
+
+test("runtime check selection handles absent snapshots and changed container identities", () => {
+  const now = 10_000;
+  const probeStates = new Map<string, ProbeState>([
+    ["uid/app/readiness", { containerId: "cri://current", passed: false, failed: false }],
+  ]);
+  const retryStates = new Map<string, { retryAt: number }>([["uid/app", { retryAt: 0 }]]);
+  const checks = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { probeStates, retryStates }) as unknown as Checks;
+  const empty: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { uid: "uid" } };
+  assert.equal(checks.hasPendingProbe(empty), false);
+  assert.equal(checks.hasDueRestart(empty, now), false);
+
+  const noContainers: KubernetesObject = { ...empty, spec: { initContainers: [], containers: [] } };
+  assert.equal(checks.hasPendingProbe(noContainers), false);
+  assert.equal(checks.hasDueRestart(noContainers, now), false);
+
+  const probe: KubernetesObject = { ...empty, spec: { containers: [{ name: "app", readinessProbe: {} }] } };
+  assert.equal(checks.hasPendingProbe(probe), false);
+  const missingId: KubernetesObject = { ...probe, status: { containerStatuses: [{ name: "app", state: { running: {} } }] } };
+  assert.equal(checks.hasPendingProbe(missingId), false);
+
+  const replaced: KubernetesObject = { ...probe, status: { containerStatuses: [{
+    name: "app", containerID: "cri://replacement", state: { running: {} },
+  }] } };
+  assert.equal(checks.hasPendingProbe(replaced), true);
+  retryStates.set("uid/app", { retryAt: now });
+  assert.equal(checks.hasDueRestart(replaced, now), true);
+
+  const initPod: KubernetesObject = { ...empty, spec: { initContainers: [{ name: "init", readinessProbe: {} }], containers: [] },
+    status: { initContainerStatuses: [{ name: "init", containerID: "cri://init", state: { running: {} } }] } };
+  probeStates.set("uid/init/readiness", { containerId: "cri://init", passed: false, failed: false });
+  assert.equal(checks.hasPendingProbe(initPod), false);
+  retryStates.set("uid/init", { retryAt: now });
+  assert.equal(checks.hasDueRestart(initPod, now), true);
+});
+
+test("a failed Pod reconciliation is retried when its own delay ends", () => {
+  const now = 10_000;
+  const retryStates = new Map([["ns/web/uid", { retryAt: now + 1 }]]);
+  const checks = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, { probeStates: new Map(), retryStates }) as unknown as Checks;
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { namespace: "ns", name: "web", uid: "uid" } };
+  assert.equal(checks.hasDueRestart(pod, now), false);
+  assert.equal(checks.hasDueRestart(pod, now + 1), true);
+  retryStates.set("ns/web/uid", { retryAt: 0 });
+  assert.equal(checks.hasDueRestart(pod, now + 1), false);
 });

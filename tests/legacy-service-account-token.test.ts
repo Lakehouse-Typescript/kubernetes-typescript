@@ -338,12 +338,12 @@ test("service-account token watches replay pending removals after reconnect", as
     return originalWatch(options);
   };
   const originalUpdate = store.update.bind(store);
-  store.update = async (resource, object, resourceVersion, options) => {
+  store.update = async (resource, object, resourceVersion) => {
     if (resource.plural === "serviceaccounts" && secretWatchCount < 2) {
       conflicts++;
       throw new ApiError("Conflict", "account changed during token deletion");
     }
-    return originalUpdate(resource, object, resourceVersion, options);
+    return originalUpdate(resource, object, resourceVersion);
   };
   const stop = new AbortController(), errors: unknown[] = [];
   const controller = new ServiceAccountTokenController(store, registry, { issueLegacyToken: () => "unused" }, undefined,

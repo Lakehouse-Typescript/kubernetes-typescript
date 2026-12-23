@@ -8,6 +8,7 @@ import type { UserInfo } from "../auth/authentication.js";
 import { RbacAuthorizer } from "../auth/rbac-authorizer.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import { cleanCertificateRequests } from "./certificate-request-cleaner.js";
 import {
   apiServerClientSigner, certificateRequestInfo, type CertificateAuthorityConfig, kubeletClientSigner,
   kubeletRequestValid, kubeletServingSigner, signCertificateRequest, signingRequestError,
@@ -16,6 +17,7 @@ import {
 export interface CertificateControllerOptions {
   signers?: Record<string, CertificateAuthorityConfig>;
   resyncMs?: number;
+  cleanupIntervalMs?: number;
 }
 
 function hasCondition(object: KubernetesObject, type: string): boolean {
@@ -71,6 +73,13 @@ export class CertificateController {
               await process(object);
             }
           } catch (error) { console.error("Certificate request resync failed", error); }
+        }
+      })(),
+      (async () => {
+        const onError = (error: unknown): void => console.error("Certificate request cleanup failed", error);
+        while (!signal.aborted) {
+          try { await cleanCertificateRequests(this.store, resource, onError); } catch (error) { onError(error); }
+          await waitForAbort(signal, this.options.cleanupIntervalMs ?? 60 * 60_000);
         }
       })(),
     ]);

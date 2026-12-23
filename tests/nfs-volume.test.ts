@@ -38,7 +38,7 @@ test("NFS sources require a server and an absolute path in Pods and persistent v
   } }, pods, "ns"), hasField("spec.volumes[0].nfs.server"));
   assert.throws(() => normalizeObject({ metadata: { name: "disk" }, spec: {
     nfs: { server: "storage", path: "relative" },
-  } }, volumes), hasField("spec.nfs.path"));
+  } }, volumes, undefined), hasField("spec.nfs.path"));
 });
 
 test("NFS mounts honor options, reuse mounts and unmount only their own paths", { skip: process.platform !== "linux" }, async () => {

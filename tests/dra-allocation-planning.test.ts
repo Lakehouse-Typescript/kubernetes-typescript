@@ -24,6 +24,7 @@ test("DRA backtracks across alternatives and matching device attributes on each 
   const f = fixture(), east = f.node("east", "east"), west = f.node("west", "west");
   try {
     await f.create("deviceclasses", "DeviceClass", "gpu", {});
+    await f.create("deviceclasses", "DeviceClass", "other", { selectors: [{ cel: { expression: 'device.driver == "other.com"' } }] });
     await f.create("resourceslices", "ResourceSlice", "slice", {
       driver: "example.com", pool: { name: "pool", generation: 1, resourceSliceCount: 1 }, perDeviceNodeSelection: true,
       devices: [
@@ -37,12 +38,12 @@ test("DRA backtracks across alternatives and matching device attributes on each 
     const red = { cel: { expression: 'device.attributes["example.com"].model == "red"' } };
     await f.create("resourceclaims", "ResourceClaim", "claim", { devices: {
       requests: [
-        { name: "first", firstAvailable: [{ name: "missing", deviceClassName: "missing" }, { name: "red", deviceClassName: "gpu", selectors: [red] }] },
+        { name: "first", firstAvailable: [{ name: "other", deviceClassName: "other" }, { name: "red", deviceClassName: "gpu", selectors: [red] }] },
         { name: "second", exactly: { deviceClassName: "gpu", selectors: [red] } },
       ], constraints: [{ requests: ["first", "second"], matchAttribute: "example.com/model" },
         { distinctAttribute: "example.com/rack" }],
     } }, "ns");
-    const state = await f.allocator.listState([east, west]);
+    const state = await f.allocator.listState();
     const planned = f.allocator.planForNode(f.pod("web", "claim"), east, state);
     assert.deepEqual(results(planned)?.map(({ request, device }) => [request, device]), [["first/red", "b"], ["second", "c"]]);
     assert.equal(f.allocator.planForNode(f.pod("web", "claim"), west, state), undefined);
@@ -61,7 +62,7 @@ test("DRA honors taint rules, tolerations and complete pool generations", async 
     await f.create("resourceslices", "ResourceSlice", "old", { ...base,
       pool: { name: "pool", generation: 1, resourceSliceCount: 1 }, devices: [{ name: "old" }] });
     await f.create("resourceslices", "ResourceSlice", "one", { ...base, devices: [{ name: "a" }] });
-    assert.equal((await f.allocator.listState([node])).devices.length, 0);
+    assert.equal((await f.allocator.listState()).devices.length, 0);
     await f.create("resourceslices", "ResourceSlice", "two", { ...base,
       devices: [{ name: "b", taints: [{ key: "advisory", effect: "None" }] }] });
     await f.create("devicetaintrules", "DeviceTaintRule", "maintenance", {
@@ -72,7 +73,7 @@ test("DRA honors taint rules, tolerations and complete pool generations", async 
     }, "ns");
     await claim("blocked", []);
     await claim("allowed", [{ key: "maintenance", value: "yes", operator: "Equal", effect: "NoSchedule" }]);
-    const state = await f.allocator.listState([node]);
+    const state = await f.allocator.listState();
     assert.deepEqual(state.devices.map((device) => device.name), ["a", "b"]);
     assert.equal(f.allocator.planForNode(f.pod("blocked", "blocked"), node, state), undefined);
     assert.deepEqual(results(f.allocator.planForNode(f.pod("allowed", "allowed"), node, state))?.map((entry) => entry.device), ["a", "b"]);
@@ -98,13 +99,13 @@ test("DRA rounds shared capacity to allowed values and rejects unavailable reque
     await claim("two");
     await claim("too-large", "9Gi");
     for (const [name, bytes] of [["one", "4294967296"], ["two", "2147483648"]] as const) {
-      const pod = f.pod(name, name), state = await f.allocator.listState([node]);
+      const pod = f.pod(name, name), state = await f.allocator.listState();
       const plan = f.allocator.planForNode(pod, node, state);
       assert.equal(results(plan)?.[0]?.consumedCapacity?.memory, bytes);
       assert.ok(plan);
       await f.allocator.reserve(pod, plan, state);
     }
-    assert.equal(f.allocator.planForNode(f.pod("too-large", "too-large"), node, await f.allocator.listState([node])), undefined);
+    assert.equal(f.allocator.planForNode(f.pod("too-large", "too-large"), node, await f.allocator.listState()), undefined);
   } finally { await f.store.close(); }
 });
 
@@ -138,8 +139,8 @@ test("DRA selects devices using node expressions and rejects incomplete or inval
     await f.create("resourceclaims", "ResourceClaim", "claim", { devices: {
       requests: [{ name: "gpu", exactly: { deviceClassName: "gpu" } }],
     } }, "ns");
-    const state = await f.allocator.listState([east, west]);
-    assert.deepEqual(state.devices.map((device) => device.name), ["east", "unreachable", "west"]);
+    const state = await f.allocator.listState();
+    assert.deepEqual(state.devices.map((device) => device.name), ["east", "west", "unreachable"]);
     assert.equal(state.sharedCountersByPool.has("example.com/mixed"), false);
     const selectedOn = (node: typeof east) => results(f.allocator.planForNode(f.pod("web", "claim"), node, state));
     assert.deepEqual(selectedOn(east)?.map((entry) => entry.device), ["east"]);
@@ -160,7 +161,7 @@ test("DRA resolves template claims and detects changes before reserving", async 
     } }, "ns");
     const pod = { ...f.pod("web", "claim"), spec: { resourceClaims: [{ name: "template" }, { resourceClaimName: "claim" }] },
       status: { resourceClaimStatuses: [{ name: "template", resourceClaimName: "claim" }] } };
-    const state = await f.allocator.listState([node]), plans = f.allocator.planForNode(pod, node, state);
+    const state = await f.allocator.listState(), plans = f.allocator.planForNode(pod, node, state);
     assert.ok(plans);
     assert.equal(plans.length, 1);
     assert.equal(f.allocator.planForNode({ ...pod, status: {} }, node, state), undefined);
@@ -206,7 +207,7 @@ test("DRA rounds fractional capacity requests and validates policy defaults", as
         deviceClassName: "gpu", selectors: [{ cel: { expression: `device.attributes["example.com"].scenario == "${scenario}"` } }],
         ...(requested === undefined ? {} : { capacity: { requests: { units: requested } } }),
       } }] } }, "ns");
-      const plan = f.allocator.planForNode(f.pod(name, name), node, await f.allocator.listState([node]));
+      const plan = f.allocator.planForNode(f.pod(name, name), node, await f.allocator.listState());
       if (expected === undefined) assert.equal(plan, undefined, name);
       else assert.equal(results(plan)?.[0]?.consumedCapacity?.units, expected, name);
     }

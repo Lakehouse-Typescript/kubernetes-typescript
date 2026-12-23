@@ -236,6 +236,10 @@ export class SchedulerExtenders {
 
   setSignal(signal: AbortSignal): void { this.signal = signal; }
   get configured(): boolean { return this.clients.length > 0; }
+  // Such an extender needs more than the first feasible node.
+  get comparesNodes(): boolean {
+    return this.clients.some(({ config }) => config.filterVerb !== undefined || config.prioritizeVerb !== undefined);
+  }
 
   async filter(pod: KubernetesObject, nodes: KubernetesObject[]): Promise<ExtenderFilterResult> {
     let candidates = nodes;
@@ -298,12 +302,19 @@ export class SchedulerExtenders {
   async bind(pod: KubernetesObject, node: string): Promise<boolean> {
     const client = this.clients.find((entry) => entry.config.bindVerb !== undefined && entry.interested(pod));
     if (client?.config.bindVerb === undefined) return false;
-    const result = record(await client.send(client.config.bindVerb, {
-      PodName: pod.metadata.name ?? "", PodNamespace: pod.metadata.namespace ?? "", PodUID: pod.metadata.uid ?? "", Node: node,
-    }, this.signal));
-    const error = field(result, "Error");
-    if (typeof error === "string" && error !== "") throw new Error(error);
-    return true;
+    try {
+      const result = record(await client.send(client.config.bindVerb, {
+        PodName: pod.metadata.name ?? "", PodNamespace: pod.metadata.namespace ?? "", PodUID: pod.metadata.uid ?? "", Node: node,
+      }, this.signal));
+      const error = field(result, "Error");
+      if (typeof error === "string" && error !== "") throw new Error(error);
+      return true;
+    } catch (error) {
+      // The default binder takes over from an ignorable extender, as upstream does.
+      if (!client.config.ignorable || this.signal?.aborted === true) throw error;
+      this.onError(error);
+      return false;
+    }
   }
 
   async preempt(

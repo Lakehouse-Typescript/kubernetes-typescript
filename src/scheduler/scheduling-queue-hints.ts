@@ -9,16 +9,26 @@ export interface SchedulingFailureContext {
   groupKeys?: ReadonlySet<string>;
 }
 
+/** The key under which a Pod waits: a Pod created again under the same name is another Pod. */
+export function podIdentity(pod: KubernetesObject): string {
+  const uid = pod.metadata.uid;
+  if (typeof uid === "string" && uid !== "") return uid;
+  return (pod.metadata.namespace || "default") + "/" + (pod.metadata.name ?? "");
+}
+
 const nodePlugins = new Set([
   "NodeName", "NodeUnschedulable", "TaintToleration", "NodeAffinity", "NodePorts",
   "NodeResourcesFit", "NodeDeclaredFeatures", "PodTopologySpread", "InterPodAffinity",
   "VolumeBinding", "VolumeRestrictions", "NodeVolumeLimits", "VolumeZone", "DynamicResources",
   "DeferredPodScheduling", "WorkloadTopology",
 ]);
-const assignedPodPlugins = new Set([
+// A Pod that leaves a node, or needs less there, can help all of these.
+const freedPodPlugins = new Set([
   "NodeResourcesFit", "NodePorts", "PodTopologySpread", "InterPodAffinity", "VolumeRestrictions",
   "NodeVolumeLimits", "DynamicResources", "DeferredPodScheduling",
 ]);
+// A Pod that arrives on a node, or changes its labels, can only help these.
+const placedPodPlugins = new Set(["PodTopologySpread", "InterPodAffinity"]);
 const resourcePlugins: Record<string, ReadonlySet<string>> = {
   namespaces: new Set(["InterPodAffinity"]),
   services: new Set(["PodTopologySpread"]),
@@ -36,8 +46,12 @@ const resourcePlugins: Record<string, ReadonlySet<string>> = {
   deviceclasses: new Set(["DynamicResources", "NodeResourcesFit"]),
   resourceslices: new Set(["DynamicResources", "NodeResourcesFit"]),
   devicetaintrules: new Set(["DynamicResources"]),
+  // They change which victims preemption prefers, never whether a Pod fits.
+  poddisruptionbudgets: new Set(),
+  priorityclasses: new Set(),
 };
-const knownPlugins = new Set([...nodePlugins, ...assignedPodPlugins,
+const groupResources = new Set(["podgroups", "compositepodgroups"]);
+const knownPlugins = new Set([...nodePlugins, ...freedPodPlugins,
   ...Object.values(resourcePlugins).flatMap((plugins) => [...plugins])]);
 
 function equal(left: unknown, right: unknown): boolean {
@@ -88,9 +102,42 @@ function intersects(plugins: ReadonlySet<string>, affected: ReadonlySet<string>)
   return false;
 }
 
-function assignedOrNominated(pod: KubernetesObject | undefined): boolean {
-  if (pod === undefined) return false;
-  return typeof record(pod.spec)?.nodeName === "string" || typeof record(pod.status)?.nominatedNodeName === "string";
+// The nodes on which a Pod takes up room, now or after preemption.
+function placement(pod: KubernetesObject | undefined): { node: unknown; nominated: unknown } | undefined {
+  const status = record(pod?.status), node = record(pod?.spec)?.nodeName;
+  if (pod === undefined || status?.phase === "Succeeded" || status?.phase === "Failed") return undefined;
+  const nominated = typeof node === "string" ? undefined : status?.nominatedNodeName;
+  return typeof node === "string" || typeof nominated === "string" ? { node, nominated } : undefined;
+}
+
+function podResources(pod: KubernetesObject): unknown {
+  const spec = record(pod.spec) ?? {}, status = record(pod.status) ?? {};
+  const resources = (value: unknown): unknown => Array.isArray(value)
+    ? value.map(record).map((container) => [container?.name, container?.resources, container?.allocatedResources]) : undefined;
+  return [spec.resources, resources(spec.containers), resources(spec.initContainers), status.resources, status.allocatedResources,
+    resources(status.containerStatuses), resources(status.initContainerStatuses)];
+}
+
+function podEventPlugins(change: StoreChange): ReadonlySet<string> | undefined {
+  const next = change.type === "DELETED" ? undefined : placement(change.object);
+  if (change.type !== "ADDED" && change.previous === undefined) return freedPodPlugins;
+  const previous = placement(change.previous ?? (change.type === "DELETED" ? change.object : undefined));
+  if (previous === undefined) return next === undefined ? undefined : placedPodPlugins;
+  if (next === undefined || previous.node !== undefined && previous.node !== next.node ||
+    previous.nominated !== undefined && previous.nominated !== next.nominated && previous.nominated !== next.node ||
+    !equal(podResources(change.object), podResources(change.previous ?? change.object))) return freedPodPlugins;
+  return placedPodPlugins;
+}
+
+// Preemption nominates a node for the waiting Pod itself. That alone does not make it fit.
+function onlyNominated(change: StoreChange): boolean {
+  const { object, previous } = change;
+  if (change.type !== "MODIFIED" || previous === undefined ||
+    record(object.status)?.nominatedNodeName === record(previous.status)?.nominatedNodeName) return false;
+  const status = { ...record(object.status) }, oldStatus = record(previous.status) ?? {};
+  if (oldStatus.nominatedNodeName === undefined) delete status.nominatedNodeName;
+  else status.nominatedNodeName = oldStatus.nominatedNodeName;
+  return !schedulingEventChanged("pods", { ...change, object: { ...object, status } });
 }
 
 function nodeUpdateAffects(plugin: string, node: KubernetesObject, previous: KubernetesObject): boolean {
@@ -124,7 +171,7 @@ export function schedulingEventMayHelp(
   const { pod, plugins } = context;
   for (const plugin of plugins) if (!knownPlugins.has(plugin)) return true;
   if (resource === "pods") {
-    if (sameObject(pod, change.object)) return true;
+    if (sameObject(pod, change.object)) return !onlyNominated(change);
     if (context.groupKeys !== undefined) {
       const inGroup = (candidate: KubernetesObject | undefined): boolean => {
         const name = record(record(candidate?.spec)?.schedulingGroup)?.podGroupName;
@@ -132,8 +179,8 @@ export function schedulingEventMayHelp(
       };
       if (inGroup(change.object) || inGroup(change.previous)) return true;
     }
-    if (!assignedOrNominated(change.object) && !assignedOrNominated(change.previous)) return false;
-    return intersects(plugins, assignedPodPlugins);
+    const affected = podEventPlugins(change);
+    return affected !== undefined && intersects(plugins, affected);
   }
   if (resource === "nodes") {
     if (!intersects(plugins, nodePlugins)) return false;
@@ -143,6 +190,7 @@ export function schedulingEventMayHelp(
     }
     return false;
   }
+  if (groupResources.has(resource)) return context.groupKeys !== undefined;
   const affected = resourcePlugins[resource];
   return affected === undefined || intersects(plugins, affected);
 }

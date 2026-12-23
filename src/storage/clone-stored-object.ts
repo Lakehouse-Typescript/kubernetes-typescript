@@ -38,3 +38,15 @@ export function cloneStoredObject<T>(value: T): T {
   if (root !== undefined && tree === undefined) treeVersions.set(root, result.tree);
   return result.value;
 }
+
+// Copy a caller's object into storage and remember its shape, so later reads take the fast path.
+export function cloneIncomingObject<T extends object>(value: T): T {
+  const result = clonePlainObjectWithShape(value);
+  treeVersions.set(result.value, result.tree);
+  return result.value;
+}
+
+// Decoded JSON never shares references between its fields.
+export function markDecodedObject(value: object): void {
+  treeVersions.set(value, true);
+}

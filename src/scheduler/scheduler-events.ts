@@ -22,7 +22,6 @@ const reasons: Record<string, string> = {
   VolumeBinding: "node(s) didn't find available persistent volumes to bind",
   DynamicResources: "node(s) didn't satisfy resource claim requirements",
   NodeDeclaredFeatures: "node(s) did not declare the required features",
-  NominatedPods: "node(s) did not have enough resources for nominated pods",
   Extender: "node(s) were rejected by a scheduler extender",
 };
 
@@ -37,6 +36,15 @@ export function schedulingFailureMessage(nodeCount: number, failures: ReadonlyMa
   return "0/" + nodeCount + " nodes are available:" + (details.length === 0 ? "" : " " + details.join(", ") + ".");
 }
 
+function truncatedNote(message: string): string {
+  const bytes = Buffer.from(message);
+  return bytes.length <= 1024 ? message : bytes.subarray(0, 1020).toString("utf8").replace(/\uFFFD$/, "") + " ...";
+}
+
+function objectReference({ apiVersion, kind, metadata: { name, namespace, uid, resourceVersion } }: KubernetesObject): Record<string, unknown> {
+  return { apiVersion, kind, ...Object.fromEntries(Object.entries({ name, namespace, uid, resourceVersion }).filter(([, value]) => value !== undefined)) };
+}
+
 // Record scheduler events as events.k8s.io/v1 series in the core Event store.
 export class SchedulerEventRecorder {
   private readonly entries = new Map<string, string>();
@@ -45,12 +53,14 @@ export class SchedulerEventRecorder {
 
   constructor(private readonly store: ObjectStore, private readonly events: ResourceDefinition | undefined) {}
 
-  async record(pod: KubernetesObject, scheduler: string, type: EventType, reason: string, action: string, message: string): Promise<void> {
+  async record(
+    pod: KubernetesObject, scheduler: string, type: EventType, reason: string, action: string, message: string, related?: KubernetesObject,
+  ): Promise<void> {
     const { name, namespace, uid, resourceVersion } = pod.metadata;
     if (this.events === undefined || !name || !namespace || !uid) return;
     const key = JSON.stringify([scheduler, pod.apiVersion, pod.kind, namespace, name, uid, resourceVersion, type, reason, action]);
     const previous = this.pending.get(key) ?? Promise.resolve();
-    const write = (): Promise<void> => this.write(pod, scheduler, type, reason, action, message, key);
+    const write = (): Promise<void> => this.write(pod, scheduler, type, reason, action, message, key, related);
     const operation = previous.then(write, write);
     this.pending.set(key, operation);
     try { await operation; }
@@ -59,6 +69,7 @@ export class SchedulerEventRecorder {
 
   private async write(
     pod: KubernetesObject, scheduler: string, type: EventType, reason: string, action: string, message: string, key: string,
+    related: KubernetesObject | undefined,
   ): Promise<void> {
     const { name, namespace, uid, resourceVersion } = pod.metadata;
     const events = this.events;
@@ -91,7 +102,8 @@ export class SchedulerEventRecorder {
           apiVersion: "v1", kind: "Event", metadata: { name: eventName, namespace },
           involvedObject: { apiVersion: pod.apiVersion, kind: pod.kind, name, namespace, uid,
             ...(resourceVersion === undefined ? {} : { resourceVersion }) },
-          type, reason, action, message: Buffer.from(message).subarray(0, 1024).toString("utf8").replace(/\uFFFD$/, ""),
+          ...(related === undefined ? {} : { related: objectReference(related) }),
+          type, reason, action, message: truncatedNote(message),
           eventTime: now, reportingComponent: scheduler, reportingInstance: scheduler + "-" + this.host,
           source: { component: scheduler },
         });

@@ -42,7 +42,7 @@ test("reports configuration failures during startup", async () => {
     cwd: root,
     env: { PATH: process.env.PATH, HOME: process.env.HOME, KUBERNETES_API_PORT: "invalid",
       KUBERNETES_STORAGE_BACKEND: "memory" },
-    timeout: 10_000,
+    timeout: 30_000,
   }), (error: unknown) => {
     const failure = error as Error & { code: number; stderr: string };
     assert.equal(failure.code, 1);

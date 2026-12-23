@@ -1,13 +1,13 @@
-import { ApiError, invalid } from "../api/errors.js";
+import { ApiError, invalid, objectModified } from "../api/errors.js";
 import { normalizeObject, type FieldValidationMode, type ResourceDefinition } from "../api/resources.js";
-import { isRecord, type KubernetesObject, type ObjectMeta } from "../api/types.js";
+import { isRecord, type KubernetesObject, type ObjectMeta, type StatusCause } from "../api/types.js";
 import { updateResourceGeneration } from "../api/resource-generation.js";
 import { canDecodeManagedFields, isManagedFieldsReset } from "../api/metadata-validation.js";
 import { statusUpdateMetadata } from "../api/status-strategy.js";
 import { preparePersistentVolumeStatus } from "../api/persistent-volume-status.js";
 import { mergePodResizeFields, replacePodEphemeralContainers } from "./pod-update-validation.js";
 import type { ParsedRoute } from "./request-route.js";
-import { clonePlainObject } from "../util/clone.js";
+import { copyPlainObject } from "../util/clone.js";
 
 interface PrepareUpdateOptions {
   value: unknown;
@@ -24,6 +24,31 @@ interface PrepareUpdateOptions {
   namespaceFinalizeOnly: boolean;
   resizeOnly: boolean;
   apply: boolean;
+  patch: boolean;
+}
+
+function validateSystemMetadata(metadata: Record<string, unknown>, current: KubernetesObject, name: string, patch: boolean): void {
+  const { uid, deletionTimestamp, deletionGracePeriodSeconds } = metadata;
+  const causes: StatusCause[] = [];
+  const immutable = (field: string, value: unknown): void => {
+    causes.push({ reason: "FieldValueInvalid", field: "metadata." + field, message: `Invalid value: ${JSON.stringify(value)}: field is immutable` });
+  };
+  if (typeof uid === "string" && uid !== "" && uid !== current.metadata.uid) {
+    // A replacement names the object it means to replace, while a patch names a value to change.
+    if (!patch) {
+      throw new ApiError("Conflict", `Precondition failed: UID in precondition: ${uid}, UID in object meta: ${current.metadata.uid}`,
+        { name, kind: current.kind });
+    }
+    immutable("uid", uid);
+  }
+  if (deletionTimestamp !== undefined && deletionTimestamp !== null && current.metadata.deletionTimestamp === undefined) {
+    immutable("deletionTimestamp", deletionTimestamp);
+  }
+  if (deletionGracePeriodSeconds !== undefined && deletionGracePeriodSeconds !== null &&
+      deletionGracePeriodSeconds !== current.metadata.deletionGracePeriodSeconds) {
+    immutable("deletionGracePeriodSeconds", deletionGracePeriodSeconds);
+  }
+  if (causes.length > 0) throw invalid(current.kind, name, causes);
 }
 
 export function prepareUpdate(options: PrepareUpdateOptions): {
@@ -32,7 +57,7 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
   namespaceFinalizersToStore: string[] | undefined;
 } {
   const { value, resource, route, current, currentForRequest, name, statusOnly, requireResourceVersion,
-    fieldValidation, warnings, duplicateFields, namespaceFinalizeOnly, resizeOnly, apply } = options;
+    fieldValidation, warnings, duplicateFields, namespaceFinalizeOnly, resizeOnly, apply, patch } = options;
     const ephemeralContainersOnly = resource.kind === "Pod" && route.subresource === "ephemeralcontainers";
     const inputRecord = isRecord(value) ? value : undefined;
     if (inputRecord === undefined) throw new ApiError("BadRequest", "request body must be a JSON object");
@@ -53,20 +78,17 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
     }
     const submittedVersion = inputMetadata.resourceVersion;
     if (requireResourceVersion && (typeof submittedVersion !== "string" || submittedVersion === "" || submittedVersion === "0")) {
-      throw new ApiError("Conflict", "metadata.resourceVersion must be specified for an update", {
-        name,
-        kind: resource.kind,
-      });
+      throw invalid(resource.kind, name, [{
+        reason: "FieldValueInvalid", message: "Invalid value: 0: must be specified for an update", field: "metadata.resourceVersion",
+      }]);
     }
     if (
       typeof submittedVersion === "string" && submittedVersion !== "" && submittedVersion !== "0" &&
       submittedVersion !== current.metadata.resourceVersion
     ) {
-      throw new ApiError("Conflict", "the object has been modified; fetch the latest version and try again", {
-        name,
-        kind: resource.kind,
-      });
+      throw objectModified(resource.kind, name);
     }
+    validateSystemMetadata(inputMetadata, current, name, patch);
 
     let prepared: KubernetesObject;
     if (statusOnly) {
@@ -88,7 +110,7 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
       });
       // Non-apply subresource updates restore live ownership below.
       if ((apply || route.subresource === undefined) && Array.isArray(inputMetadata.managedFields)) {
-        prepared.metadata.managedFields = clonePlainObject(inputMetadata.managedFields) as KubernetesObject["metadata"]["managedFields"];
+        prepared.metadata.managedFields = copyPlainObject(inputMetadata.managedFields) as KubernetesObject["metadata"]["managedFields"];
       }
       prepared.metadata.resourceVersion = current.metadata.resourceVersion;
     } else {
@@ -159,7 +181,7 @@ export function prepareUpdate(options: PrepareUpdateOptions): {
     const live = currentForRequest.metadata.managedFields;
     if (route.subresource !== undefined || (!isManagedFieldsReset(requested) && !canDecodeManagedFields(requested))) {
       if (live === undefined) delete prepared.metadata.managedFields;
-      else prepared.metadata.managedFields = clonePlainObject(live);
+      else prepared.metadata.managedFields = copyPlainObject(live);
     }
   }
   if (statusOnly && resource.group === "" && resource.kind === "PersistentVolume") {

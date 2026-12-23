@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -190,6 +190,16 @@ test("Pod user namespace persistence cleans up failed writes and release syncs m
     } finally { console.error = originalError; }
     assert.equal(logged.length, 1);
   } finally { await cleanupFailure.close(); }
+
+  const cleanupSuccess = await fixture();
+  try {
+    const allocations = new PodUserNamespaces(cleanupSuccess.pods, 65_536, 2);
+    await allocations.initialize();
+    const podDirectory = join(cleanupSuccess.pods, "blocked");
+    await mkdir(join(podDirectory, "userns"), { recursive: true });
+    await assert.rejects(allocations.getOrCreate("blocked"), /could not persist/);
+    assert.deepEqual(await readdir(podDirectory), ["userns"]);
+  } finally { await cleanupSuccess.close(); }
 
   const missing = await fixture();
   try {

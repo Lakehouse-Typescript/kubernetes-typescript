@@ -1,8 +1,9 @@
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
+import { ObjectReconciler } from "./reconcile-each.js";
 import { record } from "../api/json.js";
 import { parsePodDeletionCost, podDeletionCostAnnotation } from "../api/pod-deletion-cost.js";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { ApiError, isNamespaceTerminating } from "../api/errors.js";
@@ -10,11 +11,11 @@ import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import type { KubernetesObject, OwnerReference } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { requestPodDeletion, type PodDeletionHandler } from "./pod-deletion.js";
-import { controllerReference, ControllerObjectIndex } from "./controller-object-index.js";
+import { controllerReference, ControllerObjectIndex, isOwnerKind } from "./controller-object-index.js";
 import { PodLabelIndex } from "./pod-label-index.js";
+import { parallelBatch, slowStartBatch } from "./slow-start-batch.js";
 
 type RecordValue = Record<string, unknown>;
-const replicaWorkBatchSize = 16;
 
 interface ControllerTarget {
   resource: ResourceDefinition;
@@ -127,8 +128,7 @@ function objectNamespace(object: KubernetesObject): string | undefined {
 
 function ownedBy(object: KubernetesObject, context: ControllerContext): boolean {
   const reference = controllerReference(object);
-  return reference !== undefined &&
-    reference.kind === context.target.kind &&
+  return isOwnerKind(reference, context.target.kind === "ReplicaSet" ? "apps" : "", context.target.kind) &&
     reference.name === context.name &&
     reference.uid === context.uid;
 }
@@ -464,6 +464,8 @@ function controllerKey(target: ControllerTarget, object: KubernetesObject): stri
   return [target.kind, objectNamespace(object) ?? "", objectName(object) ?? "", stringValue(object.metadata.uid) ?? ""].join("/");
 }
 
+const generatedNameCharacters = "bcdfghjklmnpqrstvwxz2456789";
+
 function podTemplate(context: ControllerContext): KubernetesObject {
   const sourceMetadata = record(context.template.metadata) ?? {};
   const metadata = structuredClone(sourceMetadata);
@@ -489,16 +491,18 @@ function podTemplate(context: ControllerContext): KubernetesObject {
   podSpec.serviceAccountName = serviceAccountName;
   podSpec.serviceAccount = serviceAccountName;
   if (podSpec.restartPolicy === undefined) podSpec.restartPolicy = "Always";
-  const suffix = randomUUID().replaceAll("-", "").slice(0, 8);
-  const maximumPrefixLength = 253 - suffix.length - 1;
-  const prefix = `${context.name}-`.slice(0, maximumPrefixLength);
+  // Like upstream GetPodFromTemplate and the API server's name generator: generateName is the owner name and
+  // a dash, the name keeps at most 58 characters of it and adds five random characters.
+  const generateName = `${context.name}-`;
+  const suffix = Array.from({ length: 5 }, () => generatedNameCharacters.charAt(randomInt(generatedNameCharacters.length))).join("");
   const now = new Date().toISOString();
   return {
     apiVersion: "v1",
     kind: "Pod",
     metadata: {
       ...metadata,
-      name: `${prefix}${suffix}`,
+      name: generateName.slice(0, 58) + suffix,
+      generateName,
       namespace: context.namespace,
       uid: randomUUID(),
       creationTimestamp: now,
@@ -518,6 +522,7 @@ export interface ReplicaControllerOptions {
 
 export class ReplicaController {
   private readonly onError: (error: unknown) => void;
+  private readonly objects: ObjectReconciler;
   private readonly resyncIntervalMs: number;
   private readonly burstReplicas: number;
   private readonly deletePodRequest: PodDeletionHandler | undefined;
@@ -531,6 +536,7 @@ export class ReplicaController {
     options: ReplicaControllerOptions = {},
   ) {
     this.onError = options.onError ?? ((error) => console.error("replica controller reconciliation failed", error));
+    this.objects = new ObjectReconciler((error) => this.onError(error));
     this.resyncIntervalMs = options.resyncIntervalMs ?? 30_000;
     this.burstReplicas = options.burstReplicas ?? 500;
     this.deletePodRequest = options.deletePod;
@@ -542,8 +548,9 @@ export class ReplicaController {
     const targets = controllerTargets(this.registry);
     if (pods === undefined || targets.length === 0) return;
     const resources = [...targets.map((target) => target.resource), pods];
-    const queue = new NamespacedReconcileQueue(signal, (namespace) => this.reconcile(namespace), this.onError);
+    const queue = new NamespacedReconcileQueue(signal, (namespace, changed) => this.reconcile(namespace, changed), this.onError);
     this.queue = queue;
+    this.objects.queue = queue;
     const resync = setInterval(() => {
       void queue.request();
     }, this.resyncIntervalMs);
@@ -562,13 +569,13 @@ export class ReplicaController {
   private async watchResource(resource: ResourceDefinition, queue: NamespacedReconcileQueue, signal: AbortSignal): Promise<void> {
     await runWatchLoop(this.store, { resource, includeInitialState: true }, signal, {
       onInitial: (changes) => queue.requestInitial(changes),
-      onChange: (change) => queue.requestChange(change),
+      onChange: (change) => this.objects.requestChange(change, resource.kind === "Pod"),
       onReconnect: () => { void queue.request(); },
       onError: this.onError,
     });
   }
 
-  private async reconcile(namespace?: string): Promise<void> {
+  private async reconcile(namespace?: string, changed?: ReadonlySet<string>): Promise<void> {
     const podsResource = this.registry.getByPlural("pods", "", "v1");
     if (podsResource === undefined) return;
     const targets = controllerTargets(this.registry);
@@ -596,14 +603,19 @@ export class ReplicaController {
     });
     let relatedControllers: Map<string, ListedController[]> | undefined;
     const getRelatedControllers = (): ReadonlyMap<string, ListedController[]> => relatedControllers ??= groupRelatedControllers(controllers);
-    for (const entry of controllers) {
-      try {
-        await this.reconcileController(entry.target, entry.object, claims, podsResource, getRelatedControllers);
-      } catch (error) {
-        if (error instanceof ApiError && error.reason === "Conflict") throw error;
-        this.onError(error);
-      }
-    }
+    const affected = changed ? controllers.filter(({ object }) => changed.has(object.metadata.uid ?? "")) : controllers;
+    // Siblings use the result of earlier deletions to rank their own victims.
+    const parents = new Set<string>();
+    const siblings = affected.some(({ object }) => {
+      const uid = controllerReference(object)?.uid;
+      if (!uid) return false;
+      if (parents.has(uid)) return true;
+      parents.add(uid);
+      return false;
+    });
+    await this.objects.each(affected, (entry) => entry.object,
+      (entry) => this.reconcileController(entry.target, entry.object, claims, podsResource, getRelatedControllers),
+      !changed || siblings || pods.some((pod) => !controllerReference(pod)) ? 1 : 5);
   }
 
   private async reconcileController(
@@ -687,19 +699,14 @@ export class ReplicaController {
       const count = Math.min(context.desiredReplicas - active.length, this.burstReplicas);
       const podResource = this.registry.getByPlural("pods", "", "v1");
       if (podResource === undefined) throw new Error("core Pod API is not registered");
-      for (let index = 0; index < count; index += 1) {
-        let created: KubernetesObject;
-        try {
-          created = await this.store.create(podResource, podTemplate(context));
-        } catch (error) {
-          if (isNamespaceTerminating(error)) return true;
-          throw error;
-        }
-        claims.add(created);
-        if ((index + 1) % replicaWorkBatchSize === 0 && index + 1 < count &&
-          !(await this.continueReplicaWork(context))) return false;
+      try {
+        return await slowStartBatch(count, async () => {
+          claims.add(await this.store.create(podResource, podTemplate(context)));
+        }, () => this.continueReplicaWork(context));
+      } catch (error) {
+        if (isNamespaceTerminating(error)) return true;
+        throw error;
       }
-      return true;
     }
     if (active.length <= context.desiredReplicas) return true;
     const podResource = this.registry.getByPlural("pods", "", "v1");
@@ -707,12 +714,8 @@ export class ReplicaController {
     const count = Math.min(active.length - context.desiredReplicas, this.burstReplicas);
     const victims = count === active.length ? active :
       sortPodsForDeletion(active, relatedPodsFor(context, controllers, claims), Date.now(), this.podDeletionCost).slice(0, count);
-    for (const [index, victim] of victims.entries()) {
-      await this.deletePod(victim, claims, podResource);
-      if ((index + 1) % replicaWorkBatchSize === 0 && index + 1 < victims.length &&
-        !(await this.continueReplicaWork(context))) return false;
-    }
-    return true;
+    return parallelBatch(victims.length, (index) => this.deletePod(victims[index]!, claims, podResource),
+      () => this.continueReplicaWork(context));
   }
 
   private async continueReplicaWork(context: ControllerContext): Promise<boolean> {

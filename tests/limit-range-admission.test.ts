@@ -54,7 +54,7 @@ test("LimitRange checks Pod totals with restartable init containers and PVC stor
     const pod = f.pod("default", { containers: [{ name: "app", resources: { requests: { cpu: "400m" }, limits: { cpu: "400m" } } }],
       initContainers: [
         { name: "sidecar", restartPolicy: "Always", resources: { requests: { cpu: "200m" }, limits: { cpu: "200m" } } },
-        { name: "setup", resources: { requests: { cpu: "800m" }, limits: { cpu: "800m" } } },
+        { name: "setup", resources: { requests: { cpu: "900m" }, limits: { cpu: "900m" } } },
       ], overhead: { cpu: "100m" } });
     await assert.rejects(f.admission.validateWrite(f.pods, pod, undefined, "create"), (error: unknown) => {
       assert.ok(error instanceof ApiError);

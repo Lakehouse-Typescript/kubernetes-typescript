@@ -2,11 +2,14 @@ import { record, records } from "../api/json.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type Server as HttpServer } from "node:http";
-import { networkInterfaces } from "node:os";
+import { mkdtemp, open, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList } from "./kubernetes-api-client.js";
 import { ipAddressNumber, ipFamily, type IpFamily } from "./ip-address.js";
+import { assertNetfilterRules, hostAddress } from "./host-address.js";
 import { conntrackEndpointKey, reconcileUdpConntrack, type UdpConntrackPlan } from "./service-conntrack.js";
-import type { KubernetesObject } from "../api/types.js";
+import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 
 export { ipAddressNumber, ipFamily, type IpFamily } from "./ip-address.js";
 
@@ -45,14 +48,19 @@ function addressCidr(address: string): string {
 }
 
 export function parseIpCidr(value: string): IpCidr | undefined {
-  const match = /^([^/]+)\/(\d+)$/.exec(value);
+  const match = /^([^/]+)\/(\d+)$/.exec(value.trim());
   if (match === null) return undefined;
-  const address = match[1];
-  const family = address === undefined ? undefined : ipFamily(address);
-  const prefix = Number(match[2]);
-  const maxPrefix = family === 4 ? 32 : family === 6 ? 128 : -1;
-  if (family === undefined || !Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) return undefined;
+  const parsed = hostAddress(match[1]);
+  if (parsed === undefined) return undefined;
+  const { family, address } = parsed;
+  // An IPv4-mapped network counts its prefix from the start of the IPv6 address.
+  const prefix = Number(match[2]) - (family === 4 && match[1]!.includes(":") ? 96 : 0);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > (family === 4 ? 32 : 128)) return undefined;
   return { family, cidr: `${address}/${prefix}`, prefix };
+}
+
+function hostAddresses(values: readonly string[]): string[] {
+  return [...new Set(values.flatMap((value) => hostAddress(value)?.address ?? []))];
 }
 
 function nodePortDestinationMatches(family: IpFamily, addresses: IpCidr[]): string[] {
@@ -115,8 +123,7 @@ function servicePortIdentity(service: KubernetesObject, port: JsonRecord, protoc
 export function serviceClusterIps(service: KubernetesObject): string[] {
   const spec = record(service.spec) ?? {};
   const values = stringValues(spec.clusterIPs);
-  const candidates = values.length > 0 ? values : [stringValue(spec.clusterIP) ?? ""];
-  return [...new Set(candidates.filter((address) => address !== "" && address !== "None" && ipFamily(address) !== undefined))];
+  return hostAddresses(values.length > 0 ? values : [stringValue(spec.clusterIP) ?? ""]);
 }
 
 export function serviceUsesDefaultProxy(service: KubernetesObject): boolean {
@@ -126,10 +133,7 @@ export function serviceUsesDefaultProxy(service: KubernetesObject): boolean {
 
 export function serviceExternalIps(service: KubernetesObject): string[] {
   const spec = record(service.spec) ?? {};
-  return [...new Set([
-    ...stringValues(spec.externalIPs).filter((address) => ipFamily(address) !== undefined),
-    ...serviceLoadBalancerIps(service),
-  ])];
+  return hostAddresses([...stringValues(spec.externalIPs), ...serviceLoadBalancerIps(service)]);
 }
 
 export function serviceLoadBalancerIps(service: KubernetesObject): string[] {
@@ -138,9 +142,9 @@ export function serviceLoadBalancerIps(service: KubernetesObject): string[] {
   const ingressIps = records(loadBalancer.ingress).flatMap((ingress) => {
     const address = stringValue(ingress.ip);
     return (ingress.ipMode === undefined || ingress.ipMode === null || ingress.ipMode === "VIP") &&
-      address !== undefined && ipFamily(address) !== undefined ? [address] : [];
+      address !== undefined ? [address] : [];
   });
-  return [...new Set(ingressIps)];
+  return hostAddresses(ingressIps);
 }
 
 function serviceProtocol(port: JsonRecord): string | undefined {
@@ -201,8 +205,9 @@ export function endpointSetsForPort(
     });
     if (ports.length === 0) continue;
     for (const endpoint of records(slice.endpoints)) {
-      const address = stringValues(endpoint.addresses)[0];
-      if (address === undefined || ipFamily(address) !== family) continue;
+      const parsed = hostAddress(stringValues(endpoint.addresses)[0]);
+      if (parsed?.family !== family) continue;
+      const address = parsed.address;
       const conditions = record(endpoint.conditions) ?? {};
       const hints = record(endpoint.hints) ?? {};
       const nodeName = stringValue(endpoint.nodeName);
@@ -519,6 +524,8 @@ export function buildFamilyPlan(
 ): FamilyPlan {
   const plan = emptyFamilyPlan(family);
   const slicesByService = indexEndpointSlices(endpointSlices);
+  const nodePortMatches = nodePortsDisabled ? [] : nodePortDestinationMatches(family, nodePortAddresses);
+  let hasNodePorts = false;
 
   const orderedServices = [...services].sort((left, right) => {
     const leftKey = `${stringValue(left.metadata.namespace) ?? ""}/${stringValue(left.metadata.name) ?? ""}`;
@@ -543,11 +550,10 @@ export function buildFamilyPlan(
     const hasLoadBalancerSourceRanges = sourceRangeValues.length > 0;
     const serviceKey = `${stringValue(service.metadata.namespace) ?? ""}/${stringValue(service.metadata.name) ?? ""}`;
     const ports = records(spec.ports);
-    const nodePortMatches = nodePortsDisabled ? [] : nodePortDestinationMatches(family, nodePortAddresses);
     const familyNodePorts = ports.some((port) => {
       const nodePort = port.nodePort;
       return (spec.type === "NodePort" || spec.type === "LoadBalancer") &&
-        typeof nodePort === "number" && Number.isInteger(nodePort) && nodePort > 0 &&
+        typeof nodePort === "number" && Number.isInteger(nodePort) && nodePort > 0 && nodePort <= 65_535 &&
         nodePortMatches.length > 0 && clusterIps.some((address) => ipFamily(address) === family);
     });
     if (familyClusterIps.length === 0 && familyExternalIps.length === 0 && !familyNodePorts) continue;
@@ -637,8 +643,8 @@ export function buildFamilyPlan(
 
       const nodePort = servicePort.nodePort;
       if ((spec.type === "NodePort" || spec.type === "LoadBalancer") &&
-        typeof nodePort === "number" && Number.isInteger(nodePort) && nodePort > 0 &&
-        nodePortFamilies?.has(family) && nodePortMatches.length > 0) {
+        typeof nodePort === "number" && Number.isInteger(nodePort) && nodePort > 0 && nodePort <= 65_535 &&
+        nodePortFamilies.has(family) && nodePortMatches.length > 0) {
         appendRule(plan.nat, natNodePortChain, `-p ${protocol} --dport ${nodePort} -j ${externalTraffic}`);
         if (externalTargets.length === 0) {
           for (const destinationMatch of nodePortMatches) {
@@ -649,18 +655,22 @@ export function buildFamilyPlan(
       }
     });
 
-    if (familyNodePorts) {
-      for (const destinationMatch of nodePortMatches) {
-        appendRule(plan.nat, natServiceChain, `${destinationMatch} -j ${natNodePortChain}`);
-      }
-    }
+    if (familyNodePorts) hasNodePorts = true;
   }
 
+  // One jump serves every Service. It comes last so that Service addresses
+  // assigned to this node win over node ports.
+  if (hasNodePorts) {
+    for (const destinationMatch of nodePortMatches) {
+      appendRule(plan.nat, natServiceChain, `${destinationMatch} -j ${natNodePortChain}`);
+    }
+  }
   return plan;
 }
 
 interface CommandOptions {
   input?: string;
+  inputFromFile?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -672,11 +682,37 @@ class MissingBinaryError extends Error {
   }
 }
 
+// Node connects a child's stdin through a socket, and nft 1.0.x refuses to read
+// rules from one. An unlinked private file works with every release. /run is
+// preferred because a full disk must not stop rule updates.
+async function openInputFile(contents: string): Promise<FileHandle> {
+  let directory: string;
+  try { directory = await mkdtemp("/run/kubernetes-typescript-"); }
+  catch { directory = await mkdtemp(join(tmpdir(), "kubernetes-typescript-")); }
+  try {
+    const path = join(directory, "input");
+    await writeFile(path, contents, { mode: 0o600, flag: "wx" });
+    return await open(path, "r");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 export async function runCommand(command: string, args: string[], options: CommandOptions = {}): Promise<string> {
+  if (options.inputFromFile !== true) return executeCommand(command, args, options);
+  const file = await openInputFile(options.input ?? "");
+  try {
+    return await executeCommand(command, args, options, file.fd);
+  } finally {
+    await file.close();
+  }
+}
+
+async function executeCommand(command: string, args: string[], options: CommandOptions, inputFd?: number): Promise<string> {
   if (options.signal?.aborted) throw new DOMException("service proxy command was aborted", "AbortError");
   const timeoutMs = options.timeoutMs ?? 30_000;
   return new Promise<string>((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(command, args, { stdio: [inputFd ?? "pipe", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
     let stdoutBytes = 0;
@@ -713,22 +749,23 @@ export async function runCommand(command: string, args: string[], options: Comma
       return { value: chunk.toString(), bytes };
     };
 
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    // Without free file descriptors the child has no streams, only an error event.
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code === "ENOENT" ? new MissingBinaryError(command, error) : error);
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
       const retained = retainOutput(chunk, stdoutBytes);
       stdout += retained.value;
       stdoutBytes += retained.bytes;
     });
-    child.stderr.on("data", (chunk: string) => {
+    child.stderr?.on("data", (chunk: string) => {
       const retained = retainOutput(chunk, stderrBytes);
       stderr += retained.value;
       stderrBytes += retained.bytes;
     });
-    child.stdin.on("error", () => undefined);
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      finish(error.code === "ENOENT" ? new MissingBinaryError(command, error) : error);
-    });
+    child.stdin?.on("error", () => undefined);
     child.once("close", (code, signal) => {
       if (timedOut) {
         finish(new Error(`${command} timed out after ${timeoutMs} milliseconds`));
@@ -744,7 +781,7 @@ export async function runCommand(command: string, args: string[], options: Comma
     });
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
-    child.stdin.end(options.input);
+    child.stdin?.end(options.input);
   });
 }
 
@@ -766,7 +803,11 @@ function tableScript(
     .filter((chain) => !existing.has(chain))
     .map((chain) => `:${chain} - [0:0]`);
   const flushes = [...new Set([...managedExisting, ...desiredNames])].sort().map((chain) => `-F ${chain}`);
-  const rules = desiredNames.flatMap((chain) => (desired.get(chain) ?? []).map((rule) => `-A ${chain} ${rule}`));
+  const rules = desiredNames.flatMap((chain) => {
+    const chainRules = desired.get(chain) ?? [];
+    assertNetfilterRules(chain, chainRules);
+    return chainRules.map((rule) => `-A ${chain} ${rule}`);
+  });
   const deletions = managedExisting
     .filter((chain) => !desired.has(chain) && chain !== natServiceChain && chain !== filterServiceChain)
     .map((chain) => `-X ${chain}`);
@@ -923,9 +964,21 @@ interface ServiceProxySnapshot {
   endpointSlices: KubernetesObject[];
   nodeZone?: string;
   nodeAddresses: string[];
-  serviceResourceVersion?: string;
-  endpointSliceResourceVersion?: string;
-  nodeResourceVersion?: string;
+}
+
+interface WatchedCollection {
+  path: string;
+  fieldSelector?: string;
+  objects: Map<string, KubernetesObject>;
+  resourceVersion?: string;
+}
+
+function collectionKey(object: KubernetesObject): string {
+  return (stringValue(object.metadata.namespace) ?? "") + "/" + (stringValue(object.metadata.name) ?? "");
+}
+
+function indexObjects(objects: KubernetesObject[]): Map<string, KubernetesObject> {
+  return new Map(objects.map((object) => [collectionKey(object), object]));
 }
 
 export interface KubernetesServiceProxyOptions {
@@ -1035,8 +1088,9 @@ function objectNodeAddresses(node: KubernetesObject | undefined): string[] {
   const result: string[] = [];
   for (const family of [4, 6] as const) {
     for (const type of ["InternalIP", "ExternalIP"]) {
-      const address = addresses.find((entry) => entry.type === type && typeof entry.address === "string" && ipFamily(entry.address) === family)?.address;
-      if (typeof address === "string") { result.push(address); break; }
+      const address = addresses.flatMap((entry) => entry.type === type ? hostAddress(entry.address) ?? [] : [])
+        .find((entry) => entry.family === family)?.address;
+      if (address !== undefined) { result.push(address); break; }
     }
   }
   return result;
@@ -1060,6 +1114,9 @@ export class KubernetesServiceProxy {
   private readonly minSyncPeriodMs: number;
   private readonly onError: (error: unknown) => void;
   private readonly udpRanges: IpCidr[] | undefined;
+  private readonly services: WatchedCollection = { path: servicesPath, objects: new Map() };
+  private readonly endpointSlices: WatchedCollection = { path: endpointSlicesPath, objects: new Map() };
+  private readonly nodes: WatchedCollection;
   private udpFingerprint?: string;
   private dirty = false;
   private reconcilePromise?: Promise<void>;
@@ -1079,6 +1136,7 @@ export class KubernetesServiceProxy {
       throw new Error("service proxy minimum sync period must be a positive integer number of milliseconds");
     }
     if (options.nodeName.trim() === "") throw new Error("service proxy node name must not be empty");
+    this.nodes = { path: "/api/v1/nodes", fieldSelector: `metadata.name=${options.nodeName}`, objects: new Map() };
     this.onError = options.onError ?? ((error) => console.error("service proxy synchronization failed", error));
     this.udpRanges = options.udpConntrack?.nodePortAddresses?.map((value) => {
       const range = parseIpCidr(value);
@@ -1092,15 +1150,13 @@ export class KubernetesServiceProxy {
   }
 
   async run(signal: AbortSignal): Promise<void> {
-    let initial: ServiceProxySnapshot | undefined;
     let retryDelayMs = 250;
-    while (!signal.aborted && initial === undefined) {
+    for (;;) {
+      if (signal.aborted) return;
       try {
-        const snapshot = await this.readSnapshot(signal);
-        await this.backend.sync(snapshot.services, snapshot.endpointSlices, this.options.nodeName, snapshot.nodeZone, signal, snapshot.nodeAddresses);
-        await this.syncUdpConntrack(snapshot, signal);
-        this.lastSyncAt = Date.now();
-        initial = snapshot;
+        await this.readCollections(signal);
+        await this.syncSnapshot(signal);
+        break;
       } catch (error) {
         if (signal.aborted) return;
         this.onError(error);
@@ -1108,30 +1164,42 @@ export class KubernetesServiceProxy {
         retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
       }
     }
-    if (initial === undefined || signal.aborted) return;
+    if (signal.aborted) return;
     await Promise.all([
-      this.runWatch(servicesPath, initial.serviceResourceVersion, signal),
-      this.runWatch(endpointSlicesPath, initial.endpointSliceResourceVersion, signal),
-      this.runWatch("/api/v1/nodes", initial.nodeResourceVersion, signal, `metadata.name=${this.options.nodeName}`),
+      this.runWatch(this.services, signal),
+      this.runWatch(this.endpointSlices, signal),
+      this.runWatch(this.nodes, signal),
       this.runPeriodicSync(signal),
     ]);
+    await this.reconcilePromise;
   }
 
-  private async readSnapshot(signal: AbortSignal): Promise<ServiceProxySnapshot> {
+  private async readCollections(signal: AbortSignal): Promise<void> {
     const [services, endpointSlices, node] = await Promise.all([
       this.api.list<KubernetesObject>(servicesPath, signal),
       this.api.list<KubernetesObject>(endpointSlicesPath, signal),
       this.readNode(signal),
     ]);
-    return {
-      services: services.items,
-      endpointSlices: endpointSlices.items,
+    this.services.objects = indexObjects(services.items);
+    this.services.resourceVersion = resourceVersion(services);
+    this.endpointSlices.objects = indexObjects(endpointSlices.items);
+    this.endpointSlices.resourceVersion = resourceVersion(endpointSlices);
+    this.nodes.objects = new Map(node === undefined ? [] : [[this.options.nodeName, node]]);
+    this.nodes.resourceVersion = objectResourceVersion(node);
+  }
+
+  private async syncSnapshot(signal: AbortSignal): Promise<void> {
+    const node = this.nodes.objects.values().next().value as KubernetesObject | undefined;
+    const nodeZone = objectNodeZone(node);
+    const snapshot: ServiceProxySnapshot = {
+      services: [...this.services.objects.values()],
+      endpointSlices: [...this.endpointSlices.objects.values()],
       nodeAddresses: objectNodeAddresses(node),
-      ...(objectNodeZone(node) === undefined ? {} : { nodeZone: objectNodeZone(node) }),
-      serviceResourceVersion: resourceVersion(services),
-      endpointSliceResourceVersion: resourceVersion(endpointSlices),
-      nodeResourceVersion: objectResourceVersion(node),
+      ...(nodeZone === undefined ? {} : { nodeZone }),
     };
+    await this.backend.sync(snapshot.services, snapshot.endpointSlices, this.options.nodeName, nodeZone, signal, snapshot.nodeAddresses);
+    await this.syncUdpConntrack(snapshot, signal);
+    this.lastSyncAt = Date.now();
   }
 
   private async syncUdpConntrack(snapshot: ServiceProxySnapshot, signal: AbortSignal): Promise<void> {
@@ -1169,10 +1237,7 @@ export class KubernetesServiceProxy {
         if (signal.aborted) return;
         this.dirty = false;
         try {
-          const snapshot = await this.readSnapshot(signal);
-          await this.backend.sync(snapshot.services, snapshot.endpointSlices, this.options.nodeName, snapshot.nodeZone, signal, snapshot.nodeAddresses);
-          await this.syncUdpConntrack(snapshot, signal);
-          this.lastSyncAt = Date.now();
+          await this.syncSnapshot(signal);
           retryDelayMs = 250;
         } catch (error) {
           if (signal.aborted) return;
@@ -1188,9 +1253,12 @@ export class KubernetesServiceProxy {
     return this.reconcilePromise;
   }
 
-  private async runWatch(path: string, initialResourceVersion: string | undefined, signal: AbortSignal, fieldSelector?: string): Promise<void> {
-    let resourceVersion = initialResourceVersion;
-    let relist = resourceVersion === undefined;
+  // Events only update the local copy. Waiting for the rules here would hold
+  // back later events, and a burst would run one full synchronization for each.
+  private async runWatch(collection: WatchedCollection, signal: AbortSignal): Promise<void> {
+    const { path, fieldSelector } = collection;
+    const requestSync = (): void => { void this.requestSync(signal).catch(() => undefined); };
+    let relist = collection.resourceVersion === undefined;
     let retryDelayMs = 250;
     while (!signal.aborted) {
       try {
@@ -1198,33 +1266,40 @@ export class KubernetesServiceProxy {
           const selectors = new URLSearchParams();
           if (fieldSelector !== undefined) selectors.set("fieldSelector", fieldSelector);
           const snapshot = await this.api.list<KubernetesObject>(path + (selectors.size ? "?" + selectors.toString() : ""), signal);
-          resourceVersion = stringValue(snapshot.metadata?.resourceVersion);
-          if (resourceVersion === undefined) throw new Error("Service proxy list is missing its resource version");
-          await this.requestSync(signal);
+          const version = resourceVersion(snapshot);
+          if (version === undefined) throw new Error("Service proxy list is missing its resource version");
+          collection.objects = indexObjects(snapshot.items);
+          collection.resourceVersion = version;
+          requestSync();
           relist = false;
         }
         const query: Record<string, string> = {};
-        if (resourceVersion !== undefined) query.resourceVersion = resourceVersion;
+        if (collection.resourceVersion !== undefined) query.resourceVersion = collection.resourceVersion;
         if (fieldSelector !== undefined) query.fieldSelector = fieldSelector;
-        for await (const event of this.api.watch(path, query, signal, { restartOnExpired: true })) {
+        for await (const event of this.api.watch(path, query, signal, { restartOnExpired: true, replayLastRevision: true })) {
           if (signal.aborted) return;
-          const metadata = record(record(event.object)?.metadata);
-          const nextResourceVersion = stringValue(metadata?.resourceVersion);
-          if (nextResourceVersion !== undefined) resourceVersion = nextResourceVersion;
-          if (event.type === "ADDED" || event.type === "MODIFIED" || event.type === "DELETED") {
-            await this.requestSync(signal);
-          }
+          if (event.type !== "ADDED" && event.type !== "MODIFIED" && event.type !== "DELETED") continue;
+          if (!isKubernetesObject(event.object)) throw new Error("Service proxy watch event is missing a valid object");
+          const key = collectionKey(event.object);
+          const previous = collection.objects.get(key);
+          if (event.type === "DELETED") collection.objects.delete(key);
+          else collection.objects.set(key, event.object);
+          // Nodes report their status every few seconds.
+          if (collection === this.nodes && event.type === "MODIFIED" && objectNodeZone(previous) === objectNodeZone(event.object) &&
+            objectNodeAddresses(previous).join() === objectNodeAddresses(event.object).join()) continue;
+          requestSync();
         }
         retryDelayMs = 250;
       } catch (error) {
         if (signal.aborted) return;
-        relist = true;
         if (error instanceof KubernetesApiError && error.statusCode === 410) {
+          relist = true;
           retryDelayMs = 250;
           continue;
         }
         this.onError(error);
       }
+      relist = true;
       if (!signal.aborted) await waitForRetry(signal, retryDelayMs);
       retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
     }

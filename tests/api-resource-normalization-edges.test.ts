@@ -33,8 +33,8 @@ test("normalization copies metadata independently and preserves field order", ()
 test("resource normalization covers generated names, DNS-label services and Secret string data", () => {
   const registry = new ResourceRegistry();
   const pod = registry.getByPlural("pods")!;
-  validateGenerateNameForCreate({ metadata: { generateName: "worker-" } }, pod);
-  validateGenerateNameForCreate({ metadata: { generateName: "" } }, pod);
+  validateGenerateNameForCreate({ apiVersion: "v1", kind: "Pod", metadata: { generateName: "worker-" } }, pod);
+  validateGenerateNameForCreate({ apiVersion: "v1", kind: "Pod", metadata: { generateName: "" } }, pod);
   assert.throws(() => validateGenerateNameForCreate(
     { metadata: { generateName: 42 } } as unknown as KubernetesObject,
     pod,
@@ -69,7 +69,7 @@ test("resource normalization fills RoleBinding API groups", () => {
     roleRef: { kind: "ClusterRole", name: "view" },
     subjects: [{ kind: "User", name: "alice" }, { kind: "Group", name: "developers" }],
   }, roleBinding, "default");
-  assert.equal(normalized.roleRef?.apiGroup, "rbac.authorization.k8s.io");
+  assert.equal((normalized.roleRef as { apiGroup?: string } | undefined)?.apiGroup, "rbac.authorization.k8s.io");
   assert.deepEqual((normalized.subjects as Array<Record<string, unknown>>).map((subject) => subject.apiGroup), [
     "rbac.authorization.k8s.io",
     "rbac.authorization.k8s.io",
@@ -110,7 +110,8 @@ test("resource normalization handles ingress status, Pod templates and Secret da
     networkPolicy, "default", { validateSchema: false, warnings: [] }));
 
   const podTemplate = registry.getByPlural("podtemplates")!;
-  assert.doesNotThrow(() => normalizeObject({ metadata: { name: "empty-template" } }, podTemplate, "default", { validateSchema: false }));
+  assert.ok(causeFields(() => normalizeObject({ metadata: { name: "empty-template" } },
+    podTemplate, "default", { validateSchema: false })).includes("template.spec.containers"));
   const replicationController = registry.getByPlural("replicationcontrollers")!;
   assert.ok(causeFields(() => normalizeObject({ metadata: { name: "empty-controller" } },
     replicationController, "default", { validateSchema: false })).includes("spec.template"));
@@ -177,7 +178,7 @@ test("StatefulSet normalization removes gated maxUnavailable while preserving st
   const registry = new ResourceRegistry(undefined, { maxUnavailableStatefulSet: false });
   const statefulSet = registry.getByPlural("statefulsets", "apps", "v1")!;
   const input: KubernetesObject = {
-    metadata: { name: "database" },
+    apiVersion: "apps/v1", kind: "StatefulSet", metadata: { name: "database" },
     spec: {
       serviceName: "database",
       selector: { matchLabels: { app: "database" } },
@@ -254,7 +255,7 @@ test("workload normalization defaults nested PodSpecs and validates CronJob rest
     metadata: { name: "template" },
     template: { metadata: { labels: { app: "demo" } }, spec: { containers: [{ name: "app", image: "example/app" }] } },
   }, templatePod, "default");
-  assert.equal((normalizedTemplate.template?.spec as { restartPolicy: string }).restartPolicy, "Always");
+  assert.equal(((normalizedTemplate.template as { spec?: unknown } | undefined)?.spec as { restartPolicy: string }).restartPolicy, "Always");
 
   const replicationController = registry.getByPlural("replicationcontrollers")!;
   const normalizedController = normalizeObject({
@@ -346,7 +347,7 @@ test("Lease normalization removes gated fields for creates and retains them on u
   const registry = new ResourceRegistry();
   const lease = registry.getByPlural("leases", "coordination.k8s.io", "v1")!;
   const input: KubernetesObject = {
-    metadata: { name: "leader" },
+    apiVersion: "coordination.k8s.io/v1", kind: "Lease", metadata: { name: "leader" },
     spec: {
       strategy: "OldestEmulationVersion",
       preferredHolder: "node-a",
@@ -359,7 +360,7 @@ test("Lease normalization removes gated fields for creates and retains them on u
   assert.equal(created.spec?.preferredHolder, undefined);
 
   const updated = normalizeObject(input, lease, "default", {
-    previous: { metadata: { name: "leader" }, spec: { strategy: "OldestEmulationVersion", preferredHolder: "node-a" } },
+    previous: { apiVersion: "coordination.k8s.io/v1", kind: "Lease", metadata: { name: "leader" }, spec: { strategy: "OldestEmulationVersion", preferredHolder: "node-a" } },
   });
   assert.equal(updated.spec?.strategy, "OldestEmulationVersion");
   assert.equal(updated.spec?.preferredHolder, "node-a");
@@ -532,7 +533,7 @@ test("Job selectors evaluate each label expression and report missing selectors"
     spec: { template, selector: { matchExpressions: [null] } },
   };
   assert.ok(causeFields(() => normalizeObject(invalidExpression, job, "default"))
-    .includes("spec.template.metadata.labels"));
+    .includes("spec.selector.matchExpressions[0].operator"));
   const missingSelector = { metadata: { name: "worker" }, spec: { manualSelector: true, template } };
   assert.ok(causeFields(() => normalizeObject(missingSelector, job, "default")).includes("spec.selector"));
   assert.ok(causeFields(() => normalizeObject({ metadata: { name: "worker" } }, job, "default"))

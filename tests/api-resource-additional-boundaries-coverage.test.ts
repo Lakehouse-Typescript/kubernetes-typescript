@@ -51,7 +51,7 @@ test("workload defaults fill null restart policies and reject zero rolling bound
     selector: { matchLabels: { app: "worker" } },
     template: podTemplate,
     updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: "0%" } },
-  })).includes("spec.updateStrategy.rollingUpdate"));
+  })).includes("spec.updateStrategy.rollingUpdate.maxUnavailable"));
 });
 
 test("Job and CronJob defaults preserve nested condition values and report nested failures", () => {
@@ -123,11 +123,11 @@ test("OpenAPI v3 forward documents use latest paths and tolerate missing forward
   const deployment = registry.getByPlural("deployments", "apps", "v1");
   assert.ok(deployment);
   const forwardRegistry = new ResourceRegistry([]);
-  const document = forwardRegistry.openApiV3("apps", "v1", "1.30", [{
+  const document = forwardRegistry.openApiV3("apps", "v1", "1.36", [{
     ...deployment,
     schemaName: "missing.forwarded.Deployment",
   }]) as { paths: Record<string, unknown>; components: { schemas: Record<string, unknown> } };
   assert.ok(document.paths["/apis/apps/v1/deployments"]);
   assert.equal(Object.hasOwn(document.components.schemas, "missing.forwarded.Deployment"), false);
-  assert.equal(forwardRegistry.openApiV3("missing.example", "v1", "1.30", [deployment]), undefined);
+  assert.equal(forwardRegistry.openApiV3("missing.example", "v1", "1.36", [deployment]), undefined);
 });

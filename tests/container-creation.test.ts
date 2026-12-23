@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import { PodRuntimeReconciler } from "../src/node/pod-runtime-reconciler.js";
+import { containerHash } from "../src/node/container-annotations.js";
 
 type Value = Record<string, unknown>;
 type Creation = { config: { metadata: { attempt: number }; mounts: Array<{ container_path: string; host_path: string }>; linux: {
@@ -87,6 +88,39 @@ test("container creation prepares Pod files, resources and running status", asyn
     assert.match(await readFile(hosts.host_path, "utf8"), /10\.2\.0\.3/);
     assert.ok(config.mounts.some((mount) => mount.container_path === "/dev/termination-log"));
   } finally { await f.close(); }
+});
+
+test("a CRI container gets the kubelet's annotations and none of the Pod's", async () => {
+  const f = await fixture();
+  try {
+    // containerd injects the host devices that a cdi.k8s.io annotation of a container names.
+    f.pod.metadata.annotations = { "cdi.k8s.io/stolen": "vendor.example/gpu=all", "io.kubernetes.container.hash": "forged", note: "mine" };
+    f.pod.metadata.deletionGracePeriodSeconds = 0;
+    f.configureDevices({ annotations: { "devices.example.com/active": "true", "io.kubernetes.container.restartCount": "forged" } }, []);
+    const preStop = { exec: { command: ["sh", "-c", "sleep 1"] } }, ports = [{ name: "http", containerPort: 80, protocol: "TCP" }];
+    await f.create({ terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File", lifecycle: { preStop }, ports });
+    await f.create();
+    const [full, plain] = f.creations.map((creation) => (creation.config as unknown as Value).annotations);
+    assert.deepEqual(full, {
+      "devices.example.com/active": "true",
+      "io.kubernetes.container.hash": "fb1c717f",
+      "io.kubernetes.container.restartCount": "0",
+      "io.kubernetes.container.terminationMessagePath": "/dev/termination-log",
+      "io.kubernetes.container.terminationMessagePolicy": "File",
+      "io.kubernetes.pod.deletionGracePeriod": "0",
+      "io.kubernetes.pod.terminationGracePeriod": "5",
+      "io.kubernetes.container.preStopHandler": JSON.stringify(preStop),
+      "io.kubernetes.container.ports": JSON.stringify(ports),
+    });
+    assert.equal(Object.keys(plain as Value).some((key) => /preStop|ports|cdi|note/.test(key)), false);
+  } finally { await f.close(); }
+});
+
+test("the container hash equals the kubelet's", () => {
+  // The first value is the constant of upstream's container_hash_test.go, the others come from its Go code.
+  assert.equal(containerHash("test_container", "foo/image:v1"), "8e45cbd0");
+  assert.equal(containerHash("app", "example/app:v1"), "fb1c717f");
+  assert.equal(containerHash("web", "registry.example/a/b@sha256:0123"), "df97a267");
 });
 
 test("container creation advances the restart count after the prior container disappears", async () => {

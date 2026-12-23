@@ -683,6 +683,17 @@ export class NodeAgent {
   }
 
   async run(signal: AbortSignal): Promise<void> {
+    // When one part fails for good, all of it stops: a node that only renews its Lease looks healthy.
+    const stop = new AbortController();
+    try {
+      await this.runUntilStopped(AbortSignal.any([signal, stop.signal]));
+    } finally {
+      stop.abort();
+      await Promise.allSettled([...this.podWork]);
+    }
+  }
+
+  private async runUntilStopped(signal: AbortSignal): Promise<void> {
     this.runSignal = signal;
     await this.podRuntime.initializeUserNamespaces();
     this.podRuntime.configureResourceHealth(this.resourceHealthOptions);
@@ -755,28 +766,24 @@ export class NodeAgent {
       cpuManager, memoryManager, this.deviceManager, this.draPlugins, this.podResourcesOptions);
     await this.podResources.start(signal);
     await this.statsServer.listen();
-    try {
-      await Promise.all([
-        this.runPodWatch(signal),
-        this.networkPolicies.run(signal),
-        this.staticPods.run(signal),
-        this.runLeaseLoop(signal),
-        this.runNodeStatusLoop(signal),
-        this.runProbeLoop(signal),
-        this.runActiveDeadlineLoop(signal),
-        this.runPodResyncLoop(signal),
-        this.runCsiVolumeReportLoop(signal),
-        this.runStorageLimitLoop(signal),
-        this.runImageGarbageCollectionLoop(signal),
-        this.runContainerLogRotationLoop(signal),
-        ...(cpuManager === undefined ? [] : [this.runPeriodic(signal, this.cpuManagerConfig.reconcilePeriodMs ?? 10_000,
-          "CPU Manager", async () => this.podRuntime.reconcileCpuSets(signal))]),
-        this.bundledDns ? this.clusterDns.run(signal) : this.clusterDns.runServiceCache(signal),
-        this.gracefulNodeShutdown.run(signal),
-      ]);
-    } finally {
-      await Promise.allSettled([...this.podWork]);
-    }
+    await Promise.all([
+      this.runPodWatch(signal),
+      this.networkPolicies.run(signal),
+      this.staticPods.run(signal),
+      this.runLeaseLoop(signal),
+      this.runNodeStatusLoop(signal),
+      this.runProbeLoop(signal),
+      this.runActiveDeadlineLoop(signal),
+      this.runPodResyncLoop(signal),
+      this.runCsiVolumeReportLoop(signal),
+      this.runStorageLimitLoop(signal),
+      this.runImageGarbageCollectionLoop(signal),
+      this.runContainerLogRotationLoop(signal),
+      ...(cpuManager === undefined ? [] : [this.runPeriodic(signal, this.cpuManagerConfig.reconcilePeriodMs ?? 10_000,
+        "CPU Manager", async () => this.podRuntime.reconcileCpuSets(signal))]),
+      this.bundledDns ? this.clusterDns.run(signal) : this.clusterDns.runServiceCache(signal),
+      this.gracefulNodeShutdown.run(signal),
+    ]);
   }
 
   private async initializeClusterDns(signal: AbortSignal): Promise<void> {
@@ -1197,7 +1204,7 @@ export class NodeAgent {
     if (event.type === "DELETED") {
       const uid = stringValue(pod.metadata.uid);
       if (uid !== undefined) {
-        const gracePeriod = record(pod.spec)?.terminationGracePeriodSeconds;
+        const gracePeriod = pod.metadata.deletionGracePeriodSeconds ?? record(pod.spec)?.terminationGracePeriodSeconds;
         if (this.pendingDeletedPods.has(uid)) return;
         this.pendingDeletedPods.set(uid, gracePeriod);
         this.trackPodWork(this.podRuntime.retirePod(uid, gracePeriod, signal).then(async () => {
@@ -1283,13 +1290,11 @@ export class NodeAgent {
     await this.podRuntime.refreshResourceHealth(signal);
     for (const [uid, gracePeriod] of this.pendingDeletedPods) {
       signal.throwIfAborted();
-      try {
-        await this.podRuntime.retirePod(uid, gracePeriod, signal);
+      // Not awaited: new Pods must not wait for the grace period of a deleted one.
+      this.trackPodWork(this.podRuntime.retirePod(uid, gracePeriod, signal).then(() => {
         this.pendingDeletedPods.delete(uid);
         this.podVersions.delete(uid);
-      } catch (error) {
-        console.error("Pod runtime cleanup retry failed", error);
-      }
+      }), signal, "Pod runtime cleanup retry");
     }
     const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
     const snapshot = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
@@ -1388,18 +1393,17 @@ export class NodeAgent {
     label: string,
     action: () => Promise<void>,
   ): Promise<void> {
-    let retryDelayMs = intervalMs;
     while (!signal.aborted) {
+      let delayMs = intervalMs;
       try {
         await action();
-        retryDelayMs = intervalMs;
       } catch (error) {
         if (signal.aborted) return;
-        if (!this.isRetryable(error)) throw error;
+        // Never fatal: the container runtime and the API server both come back after a restart.
         console.error(`node ${label} update failed`, error);
-        retryDelayMs = Math.min(Math.max(1_000, retryDelayMs * 2), 30_000);
+        delayMs = Math.min(intervalMs, 30_000);
       }
-      await waitForInterval(signal, retryDelayMs);
+      await waitForInterval(signal, delayMs);
     }
   }
 

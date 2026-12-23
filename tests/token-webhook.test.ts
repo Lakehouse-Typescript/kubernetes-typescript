@@ -270,18 +270,18 @@ test("exec credential providers reject failed, malformed and expired credentials
   const config = join(dir, "config.json");
   const validApiVersion = "client.authentication.k8s.io/v1beta1";
   const cases: Array<[string, string | undefined]> = [
-    ["process failure", undefined, undefined],
-    ["invalid JSON", "not-json", undefined],
-    ["wrong response version", JSON.stringify({ apiVersion: "v1", kind: "ExecCredential", status: { token: "x" } }), undefined],
-    ["invalid token type", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: { token: 42 } }), undefined],
-    ["incomplete TLS identity", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: { clientCertificateData: "cert" } }), undefined],
-    ["missing credentials", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: {} }), undefined],
+    ["process failure", undefined],
+    ["invalid JSON", "not-json"],
+    ["wrong response version", JSON.stringify({ apiVersion: "v1", kind: "ExecCredential", status: { token: "x" } })],
+    ["invalid token type", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: { token: 42 } })],
+    ["incomplete TLS identity", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: { clientCertificateData: "cert" } })],
+    ["missing credentials", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: {} })],
     ["invalid expiration", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: {
       token: "x", expirationTimestamp: "not-a-date",
-    } }), undefined],
+    } })],
     ["expired credentials", JSON.stringify({ apiVersion: validApiVersion, kind: "ExecCredential", status: {
       token: "x", expirationTimestamp: new Date(Date.now() - 60_000).toISOString(),
-    } }), undefined],
+    } })],
   ];
   try {
     for (const [name, output] of cases) {

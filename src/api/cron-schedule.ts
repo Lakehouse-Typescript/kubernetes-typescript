@@ -6,6 +6,8 @@ export interface CronSchedule {
   dayOfWeek: Set<number>;
   dayOfMonthWildcard: boolean;
   dayOfWeekWildcard: boolean;
+  /** Whole-second interval of an `@every` schedule, in milliseconds; the calendar fields are empty when it is set. */
+  everyMilliseconds?: number;
 }
 
 const monthNames = new Map([
@@ -30,7 +32,10 @@ function parseField(
   names?: Map<string, number>,
   sundayAlias = false,
 ): { values: Set<number>; wildcard: boolean } {
-  const wildcard = field === "*" || field === "?";
+  // Like robfig/cron, a field counts as a wildcard when any entry is an unstepped (or step 1) "*" or "?".
+  let wildcard = false;
+  // Explicit Sunday aliases (7) are accepted, but implicit ranges end at Saturday like upstream.
+  const implicitMaximum = sundayAlias ? maximum - 1 : maximum;
   const values = new Set<number>();
   const parseValue = (value: string): number => {
     const named = names?.get(value.toUpperCase());
@@ -52,7 +57,8 @@ function parseField(
     let last: number;
     if (base === "*" || base === "?") {
       first = minimum;
-      last = maximum;
+      last = implicitMaximum;
+      if (step === 1) wildcard = true;
     } else {
       const range = /^([^-]+)-([^-]+)$/.exec(base);
       if (range !== null) {
@@ -61,7 +67,7 @@ function parseField(
         if (last < first && !sundayAlias) throw new Error("cron ranges cannot run backwards");
       } else {
         first = parseValue(base);
-        last = stepParts[1] === undefined ? first : maximum;
+        last = stepParts[1] === undefined ? first : Math.max(first, implicitMaximum);
       }
     }
     if (last >= first) {
@@ -75,7 +81,110 @@ function parseField(
   return { values, wildcard };
 }
 
+const durationUnits = new Map<string, bigint>([
+  ["ns", 1n], ["us", 1_000n], ["\u00b5s", 1_000n], ["\u03bcs", 1_000n], ["ms", 1_000_000n],
+  ["s", 1_000_000_000n], ["m", 60_000_000_000n], ["h", 3_600_000_000_000n],
+]);
+const maxDuration = 1n << 63n;
+
+function leadingInteger(value: string): { integer: bigint; rest: string } | undefined {
+  let integer = 0n;
+  let index = 0;
+  for (; index < value.length && value[index]! >= "0" && value[index]! <= "9"; index += 1) {
+    if (integer > maxDuration / 10n) return undefined;
+    integer = integer * 10n + BigInt(value[index]!);
+    if (integer > maxDuration) return undefined;
+  }
+  return { integer, rest: value.slice(index) };
+}
+
+function leadingFraction(value: string): { fraction: bigint; scale: number; rest: string } {
+  let fraction = 0n;
+  let scale = 1;
+  let overflow = false;
+  let index = 0;
+  for (; index < value.length && value[index]! >= "0" && value[index]! <= "9"; index += 1) {
+    if (overflow) continue;
+    const next = fraction * 10n + BigInt(value[index]!);
+    if (fraction > (maxDuration - 1n) / 10n || next > maxDuration) {
+      overflow = true;
+      continue;
+    }
+    fraction = next;
+    scale *= 10;
+  }
+  return { fraction, scale, rest: value.slice(index) };
+}
+
+// A port of Go's time.ParseDuration, returning nanoseconds.
+export function parseGoDuration(original: string): bigint {
+  const invalid = () => new Error("time: invalid duration " + JSON.stringify(original));
+  let value = original;
+  let negative = false;
+  if (value.startsWith("-") || value.startsWith("+")) {
+    negative = value.startsWith("-");
+    value = value.slice(1);
+  }
+  if (value === "0") return 0n;
+  if (value === "") throw invalid();
+  let total = 0n;
+  while (value !== "") {
+    if (!/^[.0-9]/.test(value)) throw invalid();
+    const before = value.length;
+    const leading = leadingInteger(value);
+    if (leading === undefined) throw invalid();
+    let amount = leading.integer;
+    value = leading.rest;
+    const digitsBefore = before !== value.length;
+    let fraction = 0n;
+    let scale = 1;
+    let digitsAfter = false;
+    if (value.startsWith(".")) {
+      value = value.slice(1);
+      const length = value.length;
+      ({ fraction, scale, rest: value } = leadingFraction(value));
+      digitsAfter = length !== value.length;
+    }
+    if (!digitsBefore && !digitsAfter) throw invalid();
+    const unitLength = value.search(/[.0-9]/);
+    const unitName = unitLength < 0 ? value : value.slice(0, unitLength);
+    if (unitName === "") throw new Error("time: missing unit in duration " + JSON.stringify(original));
+    value = value.slice(unitName.length);
+    const unit = durationUnits.get(unitName);
+    if (unit === undefined) {
+      throw new Error("time: unknown unit " + JSON.stringify(unitName) + " in duration " + JSON.stringify(original));
+    }
+    if (amount > maxDuration / unit) throw invalid();
+    amount *= unit;
+    if (fraction > 0n) {
+      amount += BigInt(Math.trunc(Number(fraction) * (Number(unit) / scale)));
+      if (amount > maxDuration) throw invalid();
+    }
+    // Go adds in uint64, so two segments of exactly 2^63ns wrap around to zero.
+    total = BigInt.asUintN(64, total + amount);
+    if (total > maxDuration) throw invalid();
+  }
+  if (!negative && total > maxDuration - 1n) throw invalid();
+  return negative ? -total : total;
+}
+
+function everySchedule(descriptor: string): CronSchedule {
+  let nanoseconds: bigint;
+  try {
+    nanoseconds = parseGoDuration(descriptor.slice("@every ".length));
+  } catch (error) {
+    throw new Error("failed to parse duration " + descriptor + ": " + (error as Error).message, { cause: error });
+  }
+  // Like robfig/cron's Every: at least one second, rounded down to whole seconds.
+  const seconds = nanoseconds < 1_000_000_000n ? 1n : nanoseconds / 1_000_000_000n;
+  return {
+    minute: new Set(), hour: new Set(), dayOfMonth: new Set(), month: new Set(), dayOfWeek: new Set(),
+    dayOfMonthWildcard: false, dayOfWeekWildcard: false, everyMilliseconds: Number(seconds) * 1000,
+  };
+}
+
 export function parseCronSchedule(value: string): CronSchedule {
+  if (value.startsWith("@every ")) return everySchedule(value);
   let normalized = value.trim();
   const macro = macros.get(normalized.toUpperCase());
   if (macro !== undefined) normalized = macro;
@@ -193,11 +302,19 @@ function localDateStart(
   return undefined;
 }
 
+/** For an `@every` schedule, `anchor` is the time the schedule counts from, such as the last run or creation. */
 export function previousCronOccurrence(
   schedule: CronSchedule,
   beforeOrAt: number,
   timeZone: string,
+  anchor?: number,
 ): number | undefined {
+  if (schedule.everyMilliseconds !== undefined) {
+    if (anchor === undefined) return undefined;
+    const start = Math.floor(anchor / 1000) * 1000;
+    const steps = Math.floor((beforeOrAt - start) / schedule.everyMilliseconds);
+    return steps >= 1 ? start + steps * schedule.everyMilliseconds : undefined;
+  }
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
     calendar: "gregory",
@@ -240,6 +357,8 @@ export function nextCronOccurrence(
   afterExclusive: number,
   timeZone: string,
 ): number | undefined {
+  // robfig/cron's ConstantDelaySchedule drops the sub-second part and adds the delay.
+  if (schedule.everyMilliseconds !== undefined) return Math.floor(afterExclusive / 1000) * 1000 + schedule.everyMilliseconds;
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone,
     calendar: "gregory",

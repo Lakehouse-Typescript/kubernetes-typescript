@@ -88,8 +88,8 @@ test("aggregated API authorization parses namespaced paths and falls back by met
   }
   assert.equal((await attributes("GET", "/apis/external.example/v1/widgets?watch=true", undefined, serviceFor)).verb, "watch");
   assert.equal((await attributes("DELETE", "/apis/external.example/v1/widgets/one", undefined, serviceFor)).verb, "delete");
-  await assert.rejects(attributes("GET", "/apis/external.example/v1/widgets"), /not found/);
-  await assert.rejects(attributes("GET", "/apis/missing.example/v1/widgets", undefined, serviceFor), /not found/);
+  await assert.rejects(attributes("GET", "/apis/external.example/v1/widgets"), /could not find the requested resource/);
+  await assert.rejects(attributes("GET", "/apis/missing.example/v1/widgets", undefined, serviceFor), /could not find the requested resource/);
 });
 
 test("invalid resource routes and invalid metadata-name selectors do not invent names", async () => {
@@ -97,5 +97,5 @@ test("invalid resource routes and invalid metadata-name selectors do not invent 
     "metadata.name=has%percent"]) {
     assert.equal((await attributes("GET", "/api/v1/pods?fieldSelector=" + encodeURIComponent(selector))).name, undefined, selector);
   }
-  await assert.rejects(attributes("GET", "/api/v1/unknown-resource"), /not found/);
+  await assert.rejects(attributes("GET", "/api/v1/unknown-resource"), /could not find the requested resource/);
 });

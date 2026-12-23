@@ -147,7 +147,7 @@ test("endpoint reconciliation removes stale leases, skips invalid addresses, and
       apiVersion: leaseResource.apiVersion, kind: leaseResource.kind, metadata: { name }, spec,
     });
   }
-  for (const [name, manager] of [["obsolete", "kube-apiserver"], ["foreign", "other"]]) {
+  for (const [name, manager] of [["obsolete", "kube-apiserver"], ["foreign", "other"]] as const) {
     await store.create(sliceResource, {
       apiVersion: sliceResource.apiVersion, kind: sliceResource.kind,
       metadata: { name, namespace: "default", labels: {
@@ -300,7 +300,7 @@ test("endpoint upserts swallow conflicts and surface other storage failures", as
 
   const createStore = new MemoryObjectStore();
   const createEndpointManager = new KubernetesServiceEndpoints(createStore, registry, "127.0.0.1", 6443);
-  let createFailure: unknown = new ApiError("AlreadyExists", "another controller created the endpoints");
+  let createFailure: Error | undefined = new ApiError("AlreadyExists", "another controller created the endpoints");
   const create = createStore.create.bind(createStore);
   context.mock.method(createStore, "create", async (...args: Parameters<typeof createStore.create>) => {
     if (args[0].plural === resource.plural && createFailure !== undefined) throw createFailure;
@@ -314,7 +314,7 @@ test("endpoint upserts swallow conflicts and surface other storage failures", as
   const updateStore = new MemoryObjectStore();
   const updateEndpointManager = new KubernetesServiceEndpoints(updateStore, registry, "127.0.0.1", 6443);
   await updateStore.create(resource, { ...desired, subsets: [] });
-  let updateFailure: unknown = new ApiError("Conflict", "another controller updated the endpoints");
+  let updateFailure: Error | undefined = new ApiError("Conflict", "another controller updated the endpoints");
   const update = updateStore.update.bind(updateStore);
   context.mock.method(updateStore, "update", async (...args: Parameters<typeof updateStore.update>) => {
     if (args[0].plural === resource.plural && updateFailure !== undefined) throw updateFailure;

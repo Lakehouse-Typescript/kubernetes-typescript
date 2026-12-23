@@ -43,7 +43,7 @@ test("normalized workload validation covers rollout strategy boundaries", () => 
 
   assert.ok(causesFrom(() => normalizeWorkload("apps", "daemonsets", "DaemonSet", {
     selector, template: template(), updateStrategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: "0%" } },
-  })).includes("spec.updateStrategy.rollingUpdate"));
+  })).includes("spec.updateStrategy.rollingUpdate.maxUnavailable"));
 });
 
 test("workload defaulting preserves explicit restart policies", () => {

@@ -126,7 +126,8 @@ test("structured JWT authentication maps claims, rotates keys and reloads config
     const config = (prefix: string, discoveryURL?: string) => ({ apiVersion: "apiserver.config.k8s.io/v1", kind: "AuthenticationConfiguration",
       anonymous: { enabled: true, conditions: [{ path: "/healthz" }] },
       jwt: [{ issuer: { url: issuer, certificateAuthority: cert, audiences: ["api"], ...(discoveryURL === undefined ? {} : { discoveryURL }) },
-        claimValidationRules: [{ claim: "tenant", requiredValue: "team" }, { expression: "claims.email_verified == true" }],
+        claimValidationRules: [{ claim: "tenant", requiredValue: "team" }, { expression: "claims.email_verified == true" },
+          { expression: "claims.?groups.orValue([]).existsOne(group, group.lowerAscii() == group) || ['team', claims.tenant].isSorted()" }],
         claimMappings: { username: { claim: "sub", prefix }, groups: { claim: "groups", prefix: "team:" },
           uid: { claim: "uid" }, extra: [{ key: "example.com/department", valueExpression: "claims.department" }] },
         userValidationRules: [{ expression: `user.username.startsWith('${prefix}')` }] }] });

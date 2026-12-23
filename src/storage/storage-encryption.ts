@@ -12,6 +12,8 @@ export interface StorageValueTransformer {
   encode(plaintext: Buffer, context: string): Buffer | Promise<Buffer>;
   decode(encoded: Buffer, context: string): Buffer | Promise<Buffer>;
   requiresMigration(encoded: Buffer, context: string): boolean | Promise<boolean>;
+  // Whether an update must rewrite this value even when its object is unchanged. Defaults to requiresMigration.
+  isStale?(encoded: Buffer, context: string): boolean | Promise<boolean>;
   close?(): void | Promise<void>;
 }
 

@@ -9,6 +9,15 @@ import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
 type Message = Record<string, unknown>;
 type Callback = (error: Error | null, response: Message) => void;
+type ClaimStateUpdate = {
+  targetClassName?: string;
+  modifyState?: string;
+  clearModifyStatus?: boolean;
+  currentClassName?: string;
+  clearCurrentClassName?: boolean;
+  removeConditions?: readonly string[];
+  condition?: Message;
+};
 const driver = "example.csi.test";
 
 function unary(handler: (request: Message) => Message) {
@@ -26,7 +35,7 @@ async function fixture(expansion = "ONLINE", nodeExpansionRequired = false,
   const requests: Array<[string, Message]> = [];
   let invalidCapacity = false;
   let modifyError: Error | undefined;
-  let expandError: Error | undefined;
+  let expandError: unknown;
   const client = {
     controllerGetCapabilities: unary(() => ({ capabilities: capabilities.map((type) => ({ rpc: { type } })) })),
     controllerExpandVolume: unary((request) => { requests.push(["expand", request]);
@@ -48,8 +57,13 @@ async function fixture(expansion = "ONLINE", nodeExpansionRequired = false,
       volumeItems: KubernetesObject[], classes: KubernetesObject[], pods: KubernetesObject[], attachments: KubernetesObject[], signal: AbortSignal): Promise<void>;
     updatePersistentVolumeCapacity(resource: ResourceDefinition, volume: KubernetesObject, driver: string,
       volumeHandle: string, capacityBytes: bigint): Promise<KubernetesObject | undefined>;
+    updatePersistentVolumeAttributesClassName(resource: ResourceDefinition, volume: KubernetesObject, driver: string,
+      volumeHandle: string, className: string): Promise<KubernetesObject | undefined>;
+    updateVolumeAttributesClassClaimState(resource: ResourceDefinition, claim: KubernetesObject,
+      update: ClaimStateUpdate): Promise<KubernetesObject | undefined>;
     reconcileVolumeAttributesClassChanges(claims: ResourceDefinition, volumes: ResourceDefinition, claimItems: KubernetesObject[],
       volumeItems: KubernetesObject[], classes: KubernetesObject[], signal: AbortSignal): Promise<void>;
+    retryAfter: Map<string, number>;
   };
   internal.clients.set(driver, client);
   internal.identityClients.set(driver, identity);
@@ -67,13 +81,19 @@ async function fixture(expansion = "ONLINE", nodeExpansionRequired = false,
   const signal = new AbortController().signal;
   const expand = async (pods: KubernetesObject[] = [], attachmentItems: KubernetesObject[] = []) => internal.reconcileVolumeExpansion(claims, volumes,
     await items(claims), await items(volumes), await items(classes), pods, attachmentItems, signal);
-  const modify = async (attributes: KubernetesObject[]) => internal.reconcileVolumeAttributesClassChanges(claims, volumes,
-    await items(claims), await items(volumes), attributes, signal);
+  const modify = async (attributes: KubernetesObject[], modifySignal = signal) => internal.reconcileVolumeAttributesClassChanges(
+    claims, volumes, await items(claims), await items(volumes), attributes, modifySignal);
   return { store, registry, claims, volumes, claim, volume, expand, modify, requests, errors,
     updateCapacity: (current: KubernetesObject, bytes: bigint) => internal.updatePersistentVolumeCapacity(
       volumes, current, driver, "handle", bytes),
+    updateVolumeClass: (current: KubernetesObject, className: string, volumeHandle = "handle") =>
+      internal.updatePersistentVolumeAttributesClassName(volumes, current, driver, volumeHandle, className),
+    updateClaimState: (current: KubernetesObject, update: ClaimStateUpdate) =>
+      internal.updateVolumeAttributesClassClaimState(claims, current, update),
+    blockModifyRetry: () => { internal.retryAfter.set("modify:test/data", Date.now() + 60_000); },
+    clearModifyRetry: () => { internal.retryAfter.delete("modify:test/data"); },
     setInvalidCapacity: () => { invalidCapacity = true; }, setModifyError: (error?: Error) => { modifyError = error; },
-    setExpandError: (error?: Error) => { expandError = error; } };
+    setExpandError: (error?: unknown) => { expandError = error; } };
 }
 
 test("CSI expansion updates capacities and reports node work when required", async () => {
@@ -221,6 +241,98 @@ test("CSI volume attribute reconciliation repairs a volume already reported by t
   } finally { await f.store.close(); }
 });
 
+test("CSI volume attribute class updates verify the live PersistentVolume identity", async () => {
+  const f = await fixture();
+  try {
+    const volume = await f.volume();
+    assert.equal(await f.updateVolumeClass({ ...volume, metadata: { ...volume.metadata, name: "" } }, "gold"), undefined);
+    assert.equal(await f.updateVolumeClass({ ...volume, metadata: { ...volume.metadata, name: "missing" } }, "gold"), undefined);
+    assert.equal(await f.updateVolumeClass(volume, "gold", "stale-handle"), undefined);
+
+    const same = await f.updateVolumeClass(volume, "");
+    assert.equal(same?.metadata.resourceVersion, volume.metadata.resourceVersion);
+    const updated = await f.updateVolumeClass(volume, "gold");
+    assert.equal(updated?.spec?.volumeAttributesClassName, "gold");
+    const cleared = await f.updateVolumeClass(updated!, "");
+    assert.equal(cleared?.spec?.volumeAttributesClassName, undefined);
+
+    const noCsi = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "no-csi" } });
+    assert.equal(await f.updateVolumeClass(noCsi, "gold"), undefined);
+    const deleting = await f.store.create(f.volumes, { apiVersion: "v1", kind: "PersistentVolume",
+      metadata: { name: "deleting", deletionTimestamp: "2026-12-22T00:00:00Z" },
+      spec: { csi: { driver, volumeHandle: "handle" } } });
+    assert.equal(await f.updateVolumeClass(deleting, "gold"), undefined);
+  } finally { await f.store.close(); }
+});
+
+test("CSI volume attribute status updates validate identities and retain condition timestamps", async () => {
+  const f = await fixture();
+  try {
+    const claim = await f.claim();
+    assert.equal(await f.updateClaimState({ ...claim, metadata: { ...claim.metadata, name: "" } }, {}), undefined);
+    assert.equal(await f.updateClaimState({ ...claim, metadata: { name: claim.metadata.name, uid: claim.metadata.uid } }, {}), undefined);
+    assert.equal(await f.updateClaimState({ ...claim, metadata: { ...claim.metadata, name: "missing" } }, {}), undefined);
+    assert.equal(await f.updateClaimState({ ...claim, metadata: { ...claim.metadata, uid: "stale" } }, {}), undefined);
+
+    const ignored = await f.updateClaimState(claim, { condition: { status: "True" } });
+    assert.equal(ignored?.metadata.resourceVersion, claim.metadata.resourceVersion);
+
+    const condition: Message = { type: "VolumeReady", status: "True", reason: "Mounted", message: "ready" };
+    const added = await f.updateClaimState(claim, { condition });
+    assert.equal((added?.status?.conditions as Message[])[0]?.message, "ready");
+    const unchanged = await f.updateClaimState(added!, { condition });
+    assert.equal(unchanged?.metadata.resourceVersion, added?.metadata.resourceVersion);
+
+    const changed = await f.updateClaimState(unchanged!, { condition: { ...condition, message: "ready again" } });
+    assert.equal((changed?.status?.conditions as Message[])[0]?.message, "ready again");
+    const cleared = await f.updateClaimState(changed!, { removeConditions: ["VolumeReady"] });
+    assert.equal(cleared?.status?.conditions, undefined);
+
+    const noStatus = await f.store.create(f.claims, { apiVersion: "v1", kind: "PersistentVolumeClaim",
+      metadata: { name: "no-status", namespace: "test" } });
+    const initialized = await f.updateClaimState(noStatus, { modifyState: "Pending" });
+    assert.deepEqual(initialized?.status?.modifyVolumeStatus,
+      { targetVolumeAttributesClassName: "", status: "Pending" });
+
+    const latest = await f.claim();
+    const deleting = await f.store.update(f.claims, { ...latest,
+      metadata: { ...latest.metadata, deletionTimestamp: "2026-12-22T00:00:00Z" } }, latest.metadata.resourceVersion);
+    assert.equal(await f.updateClaimState(deleting, { modifyState: "Pending" }), undefined);
+  } finally { await f.store.close(); }
+});
+
+test("CSI volume attribute updates stop safely when live claim or volume disappears", async () => {
+  const attributes: KubernetesObject = { apiVersion: "storage.k8s.io/v1", kind: "VolumeAttributesClass",
+    metadata: { name: "gold" }, driverName: driver, parameters: { iops: "5000" } };
+
+  const claimFixture = await fixture();
+  try {
+    const claim = await claimFixture.claim();
+    await claimFixture.store.update(claimFixture.claims,
+      { ...claim, spec: { ...claim.spec, volumeAttributesClassName: "gold" } }, claim.metadata.resourceVersion);
+    const originalGet = claimFixture.store.get.bind(claimFixture.store);
+    claimFixture.store.get = async (resource, namespace, name) => resource.kind === "PersistentVolumeClaim"
+      ? undefined : originalGet(resource, namespace, name);
+    await claimFixture.modify([attributes]);
+    assert.equal(claimFixture.requests.length, 0);
+  } finally { await claimFixture.store.close(); }
+
+  const volumeFixture = await fixture();
+  try {
+    const claim = await volumeFixture.claim();
+    await volumeFixture.store.update(volumeFixture.claims,
+      { ...claim, spec: { ...claim.spec, volumeAttributesClassName: "gold" } }, claim.metadata.resourceVersion);
+    const originalGet = volumeFixture.store.get.bind(volumeFixture.store);
+    volumeFixture.store.get = async (resource, namespace, name) => resource.kind === "PersistentVolume"
+      ? undefined : originalGet(resource, namespace, name);
+    await volumeFixture.modify([attributes]);
+    assert.equal(volumeFixture.requests.length, 1);
+    assert.deepEqual((await volumeFixture.claim())?.status?.modifyVolumeStatus,
+      { targetVolumeAttributesClassName: "gold", status: "InProgress" });
+  } finally { await volumeFixture.store.close(); }
+});
+
 test("CSI volume attribute reconciliation reports malformed migrated PersistentVolumes", async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore(), errors: unknown[] = [];
   const claims = registry.getByPlural("persistentvolumeclaims")!;
@@ -255,6 +367,10 @@ test("CSI volume attribute changes retry temporary failures and record terminal 
     assert.equal((await f.claim()).status?.modifyVolumeStatus &&
       ((await f.claim()).status?.modifyVolumeStatus as Message).status, "InProgress");
     assert.equal((await f.volume()).spec?.volumeAttributesClassName, undefined);
+    f.blockModifyRetry();
+    await f.modify([attributes]);
+    assert.equal(f.requests.length, 1);
+    f.clearModifyRetry();
     await delay(5);
     f.setModifyError(Object.assign(new Error("invalid parameters"), { code: grpcStatus.INVALID_ARGUMENT }));
     await f.modify([attributes]);
@@ -306,6 +422,20 @@ test("controller expansion retries transient failures and resumes after an infea
     assert.equal(f.requests.length, 3);
     assert.deepEqual((await f.claim()).status?.capacity, { storage: "3221225472" });
     assert.equal(f.errors.length, 2);
+  } finally { await f.store.close(); }
+});
+
+test("controller expansion formats a non-Error terminal response", async () => {
+  const f = await fixture();
+  try {
+    f.setExpandError({ code: grpcStatus.OUT_OF_RANGE, toString: () => "capacity rejected" });
+
+    await f.expand();
+
+    const status = (await f.claim()).status!;
+    assert.deepEqual(status.allocatedResourceStatuses, { storage: "ControllerResizeInfeasible" });
+    assert.ok((status.conditions as Array<{ type: string; message: string }>).some((entry) =>
+      entry.type === "ControllerResizeError" && entry.message === "capacity rejected"));
   } finally { await f.store.close(); }
 });
 
