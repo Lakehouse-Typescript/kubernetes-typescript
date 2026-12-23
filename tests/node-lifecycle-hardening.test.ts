@@ -45,7 +45,7 @@ function reconciler(cri: object = {}) {
 }
 
 async function within<T>(milliseconds: number, work: Promise<T>): Promise<T> {
-  return Promise.race([work, delay(milliseconds, undefined, { ref: false }).then(() => { throw new Error("the operation was held up"); })]);
+  return Promise.race([work, delay(milliseconds).then(() => { throw new Error("the operation was held up"); })]);
 }
 
 test("a slow Pod does not hold up the probes of other Pods", async () => {
