@@ -12,6 +12,27 @@ remove existing finalizers as cleanup finishes.
 Metadata validation runs after mutating admission. Managed field entries
 record the operation and field manager used for each write.
 
+The server owns `uid`, `deletionTimestamp`, and `deletionGracePeriodSeconds`.
+A replacement that names another UID returns 409, and a patch that changes one
+of these fields returns 422. Leave `resourceVersion` unset when creating an
+object.
+
+A server-side apply conflict lists each conflicting manager and the fields it
+owns.
+
+## Deleting objects
+
+A delete accepts its options in the query or in a `DeleteOptions` body. A dry
+run requested in either place leaves the object stored. Repeat a delete with
+another propagation policy to change how dependents are handled.
+
+Jobs and ReplicationControllers orphan their Pods when the request names no
+propagation policy; the Job response carries a warning. Other resources use
+background deletion. The `default`, `kube-system`, and `kube-public` namespaces
+cannot be deleted, and namespaces have no collection delete.
+
+## Managed fields
+
 Ordinary updates can supply decodable managed fields or clear ownership with
 an empty list. Live ownership is the fallback for updates and the source for
 subresource writes.

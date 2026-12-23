@@ -273,7 +273,7 @@ When a Node stops reporting, the controller marks Ready and pressure conditions 
 
 ## Eviction
 
-The controller applies readiness NoExecute taints using zone health and a rate of 0.1 Nodes per second. A partially disrupted zone with at most 50 Nodes pauses these evictions. Larger partially disrupted zones use 0.01 Nodes per second. When every zone is fully disrupted, the controller removes its readiness NoExecute taints and pauses their eviction.
+The controller applies readiness NoExecute taints using zone health and a rate of 0.1 Nodes per second. A partially disrupted zone with at most 50 Nodes pauses these evictions. Larger partially disrupted zones use 0.01 Nodes per second. When every zone is fully disrupted, the controller removes its readiness NoExecute taints and pauses their eviction. A Node that changes between not-ready and unreachable gets the matching taint at once, outside the rate limit.
 
 Pod admission adds 300-second tolerations for the not-ready and unreachable taints when the Pod has no matching toleration. An explicit toleration can set a different duration or tolerate the taint indefinitely. The taint eviction controller tracks deadlines, cancels pending eviction when taints are removed, and records a DisruptionTarget condition before requesting graceful deletion.
 

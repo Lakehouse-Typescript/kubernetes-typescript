@@ -26,8 +26,11 @@ defaulting also use the control plane's implemented behavior.
 
 The API server supports Kubernetes Protobuf for built-in resources, including lists and
 watch streams. Metadata-only responses also support Protobuf for custom resources.
+Objects and lists are also available as YAML through `Accept: application/yaml`. A
+request body with an unsupported content type returns 415, and an `Accept` header the
+server cannot satisfy returns 406.
 Server-side tables support custom resource printer columns and the core and workload
-resources listed in the table catalog. Custom resources use JSON for their full objects.
+resources listed in the table catalog. Custom resources use JSON or YAML for their full objects.
 The server publishes its address through the `default/kubernetes` Service and its
 endpoints. Set `KUBERNETES_API_ADVERTISE_ADDRESS` and `KUBERNETES_API_ADVERTISE_PORT` to
 select the reachable address and port for each replica. Include the Service IP and

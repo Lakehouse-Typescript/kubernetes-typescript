@@ -76,6 +76,7 @@ reconciliation after restart, and resync cleans mounts for UIDs absent from the 
 configured static Pod sources. The control plane assigns the newest default StorageClass
 to claims and binds compatible static PersistentVolumes to Immediate claims by class,
 capacity, access modes, selectors, and volume mode, recording both sides of the binding.
+Claims that name a volume and volumes reserved for a claim bind in either binding mode.
 Each reconciliation indexes volume names and claim reservations. Stable bindings reuse
 their snapshots, and changes refresh the volume and claim lists before reclamation.
 The scheduler checks persistent-volume node affinity, selects topology-compatible static
@@ -412,7 +413,7 @@ reservations, prepare resources before creating the Pod sandbox, persist prepare
 state across restarts, route request-specific CDI device IDs into CRI container
 creation, and unprepare shared claims after their last Pod stops.
 
-LimitRange applies container request and limit defaults to new Pods, then checks
+LimitRange applies container request and limit defaults to new and resized Pods, then checks
 per-container and per-Pod minimums, maximums, and limit-to-request ratios. PVC requests
 are checked against namespace storage bounds. API requests and controller-created
 objects use the same admission rules.
@@ -421,6 +422,9 @@ The policy/v1 PodDisruptionBudget controller calculates scale-aware expected Pod
 healthy replicas, disruption allowances, and pending eviction accounting. The
 `pods/eviction` endpoint applies matching budgets, supports unhealthy Pod eviction
 policy, records `DisruptionTarget`, and honors dry-run and deletion preconditions.
+Budgets with `maxUnavailable` or a percentage need owners that serve the scale
+subresource. Pods owned by a DaemonSet or a Job have none, so their evictions are
+refused and the budget reports `SyncFailed`; use an absolute `minAvailable` for them.
 Scheduled Pods remain stored through their configured termination grace period;
 unscheduled and terminal Pods complete deletion immediately, and pending deletions
 resume after server restart. Workload controllers use the same deletion handling for Pod
@@ -498,8 +502,8 @@ Resource decoding uses upstream OpenAPI schemas across the catalog and CRD struc
 schemas for custom resources, applying declared types, pruning, schema defaults, and
 Kubernetes Warn, Ignore, and Strict field-validation modes. CRDs register served
 versions, share the selected storage version, support `None` and webhook conversion
-through HTTPS URLs or Services, appear in discovery and OpenAPI v2 and v3, and remove
-their custom objects during deletion. Mutating and validating admission webhooks process
+through HTTPS URLs or Services, appear in discovery and OpenAPI v2 and v3, and delete
+their custom objects, respecting finalizers, before they are removed. Mutating and validating admission webhooks process
 creates, updates, and deletes through AdmissionReview, with rule matching, selectors,
 CEL match conditions, JSONPatch mutations, reinvocation, failure policies, dry-run
 behavior, warnings, and HTTPS URL or Service clients.

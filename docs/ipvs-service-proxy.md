@@ -18,6 +18,10 @@ allows reconciliation to resume after a restart and protects virtual services
 owned by other processes. Set
 `KUBERNETES_SERVICE_PROXY_IPVS_STATE_DIRECTORY` to change the directory.
 
+When two Services claim the same address, protocol, and port, or another
+process already owns that virtual service, the proxy logs the conflict, skips
+that entry, and keeps programming all other Services.
+
 The default scheduler is `rr`. Set
 `KUBERNETES_SERVICE_PROXY_IPVS_SCHEDULER` to a kernel IPVS scheduler name.
 Set `KUBERNETES_SERVICE_PROXY_IPVS_STRICT_ARP=true` to apply strict ARP

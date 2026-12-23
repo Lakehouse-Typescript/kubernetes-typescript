@@ -6,6 +6,10 @@ Set a Service's `spec.trafficDistribution` to `PreferSameZone` or
 every ready endpoint has them and the local node is represented. It then
 considers zone hints and falls back to the full endpoint set.
 
+Annotate a Service with `service.kubernetes.io/topology-mode: Auto` to spread
+zone hints in proportion to each zone's allocatable CPU. The annotation takes
+precedence over `spec.trafficDistribution`.
+
 `internalTrafficPolicy: Local` and `externalTrafficPolicy: Local` select
 local endpoints for their respective traffic. When no ready endpoints remain
 in the selected scope, the proxy uses serving, terminating endpoints in that
@@ -40,4 +44,13 @@ EndpointSlices from watches. Service changes queue the affected Service.
 Pod changes queue Services matching the old or new labels, and Node zone
 changes refresh topology information. Managed resources are reconciled
 independently for each Service.
+
+A Service being deleted keeps its endpoints current until it is gone, and its
+Endpoints object is then removed even if a user created it. When the
+controller starts, it also removes Endpoints left without a Service. Services
+that lose their selector or become ExternalName keep their last slices.
+
+Endpoints objects hold up to 1,000 addresses. Larger sets are truncated and
+annotated with `endpoints.kubernetes.io/over-capacity: truncated`.
+EndpointSlices always carry the full set.
 

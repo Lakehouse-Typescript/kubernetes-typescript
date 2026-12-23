@@ -24,3 +24,12 @@ bookmark carries the `k8s.io/initial-events-end` annotation. Later bookmarks
 carry storage progress in stream order. Their timing depends on the storage
 backend. Set `sendInitialEvents=false` to start watching without an initial
 list, including when the resource version is empty or zero.
+
+A watch that reads too slowly ends with a 410 `ERROR` event once 4,096 events
+or 8 MiB are waiting. Relist and start a new watch.
+
+An update that changes nothing returns the stored object with its current
+resource version. It sends no watch event. An object encrypted with an old key
+is still rewritten, so replacing Secrets with themselves completes a key
+rotation. Objects larger than the etcd request limit, 1.5 MiB by default, are
+rejected with HTTP 413.

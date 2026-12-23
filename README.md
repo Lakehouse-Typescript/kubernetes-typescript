@@ -85,6 +85,27 @@ When `port` is `0`, `server.address` reports the assigned TCP address after
 startup. `KubeApiServerOptions` and the `ObjectStore` contract are exported
 from their matching subpaths as well.
 
+### Recover a create after a connection interruption
+
+A timeout leaves the outcome open. The API server may have stored the object
+before the connection closed. For a retryable create, choose a stable
+`metadata.name` such as `order-799` and save a unique operation ID in an
+annotation such as `orders.example.com/request-id` before the first POST.
+Keep the name, namespace, operation ID and intended fields together across retries.
+
+1. After a timeout or an `AlreadyExists` response, GET the named object in
+   the original namespace.
+2. If the operation ID and intended fields match, record the returned UID and
+   resource version. Treat a different operation or payload as a conflict.
+3. For a 404, retry the same named create with bounded backoff when recreation
+   is safe. For an unavailable API, keep the operation pending and read again.
+4. For an update, read the latest object and compare the desired state before
+   submitting a change with its current `metadata.resourceVersion`.
+
+For operations that trigger external effects, store the operation ID and
+receipt in a durable ledger. This also covers a create followed by deletion
+before the recovery read.
+
 ## Commands
 
 | Command | Purpose |

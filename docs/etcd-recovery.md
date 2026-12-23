@@ -41,4 +41,10 @@ Before starting the restored cluster, stop or isolate the original members and c
 
 For recovery details and version guidance, see the [etcd recovery guide](https://etcd.io/docs/v3.6/op-guide/recovery/).
 
-Etcd watch streams stay open while resources are idle and close when the caller cancels. After a connection interruption, the API resumes from the last observed revision or relists when compaction has advanced past it.
+## Endpoint failures
+
+List every etcd member in `ETCD_ENDPOINTS`. The API server prefers members that answer and checks unavailable ones in the background. Every 30 seconds without other traffic, it also checks each member that serves a watch with a linearizable read. A member that is stopped, partitioned or without quorum fails that check within ten seconds, and its watches move to another member.
+
+Etcd watch streams stay open while resources are idle and close when the caller cancels. After an interruption, a watch resumes after the last event it delivered, without missing or repeating events. When compaction has removed those events, clients receive HTTP 410 and relist. Start etcd with `--watch-progress-notify-interval=60s` to keep quiet watches ahead of compaction and to send clients regular bookmarks. The etcd default is ten minutes, which is longer than the default compaction interval.
+
+If a connection fails after a write was sent, the API server reads the object back to learn whether etcd applied it. It repeats a write only when that cannot apply it twice. When the result cannot be determined, the request returns HTTP 504. Read the object before trying again.

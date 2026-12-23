@@ -20,6 +20,15 @@ removing a previously stored version from `spec.versions`. Deprecated versions r
 warning header. API server replicas synchronize CRD registrations through the shared
 store.
 
+A CRD is served once its `Established` condition is true. If another CRD in the same
+group already uses one of its names, `NamesAccepted` is false and names the conflict;
+the CRD is established when that name is free. CRDs in `k8s.io` and `kubernetes.io`
+groups need the `api-approved.kubernetes.io` annotation.
+
+Deleting a CRD deletes its custom resources first. The CRD stays, with a `Terminating`
+condition, until the finalizers on those objects have been removed, and new objects are
+refused in the meantime.
+
 The controller manager runs `storageversionmigrations` from `storagemigration.k8s.io/v1`
 by default. Create a StorageVersionMigration to rewrite a collection using the current
 storage schema and encryption configuration. See the [storage migration
@@ -422,6 +431,10 @@ their initial state is sent. Set `KUBERNETES_APF_MAX_REQUESTS_INFLIGHT` (default
 and `KUBERNETES_APF_MAX_MUTATING_REQUESTS_INFLIGHT` (default `200`) to change the
 allocation budget. Each accepts zero when their sum is positive. Set
 `KUBERNETES_APF_QUEUE_WAIT_MS` (default `60000`) to set the maximum queue wait.
+
+The API server's `/healthz`, `/livez`, and `/readyz` endpoints list their checks with
+`?verbose`, skip a check with `?exclude=<name>`, and serve each check under its own path,
+such as `/readyz/etcd`.
 
 Graceful API shutdown marks `/readyz` unavailable immediately and waits
 `KUBERNETES_SHUTDOWN_DELAY_MS` (default `0`) for traffic managers to observe readiness.

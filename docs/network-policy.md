@@ -25,6 +25,10 @@ Each watch resumes from a fresh list after its resource version expires.
 Failed rule updates retry with backoff, and Pod startup waits for protection
 to be installed. Pod label and port changes refresh the rules.
 
+Pod addresses and CIDRs are parsed and written in canonical form before they
+reach a rule, and values that are not addresses are left out. IPv6 neighbor
+discovery is always allowed, so isolated Pods keep their gateway.
+
 The API behavior follows the Kubernetes v1.37
 [networking validation](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/apis/networking/validation/validation.go)
 and [defaulting rules](https://github.com/kubernetes/kubernetes/blob/v1.37.0/pkg/apis/networking/v1/defaults.go).

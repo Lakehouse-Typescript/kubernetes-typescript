@@ -106,9 +106,14 @@ minutes, and a watch reconnect wakes all waiting Pods. Extender failures and
 failures without a recorded filter use a conservative retry path.
 
 The scheduler publishes `Scheduled` and `FailedScheduling` Events for each
-Pod. Failed placement messages summarize the rejecting filters and resource
+Pod, and a `Preempted` Event for each victim. Failed placement messages summarize the rejecting filters and resource
 requests. Repeated occurrences are grouped into an Event series, available
 through the core/v1 and events.k8s.io/v1 APIs.
+
+Pods without unbound volumes or device claims are bound in the background, up
+to 16 at a time, while the next Pods are scheduled. If a binding fails, the Pod
+gives its room back and retries. A Pod with a higher priority that arrives
+during a pass goes before the remaining Pods.
 
 Group placement evaluates members together and records their combined filter
 results. Changes to group membership, group configuration, or relevant cluster
@@ -146,6 +151,7 @@ refreshed after five minutes.
 The optional `leaderElection` section sets `leaderElect`, `resourceLock`,
 `resourceName`, `resourceNamespace`, `leaseDuration`, `renewDeadline`, and
 `retryPeriod` for the scheduler. Lease locks use `resourceLock: leases`.
+A scheduler that loses its lease or stops starts no further API writes.
 The section's settings take precedence over the corresponding
 `KUBERNETES_LEADER_ELECTION` environment settings. Other components continue
 to use the environment settings.

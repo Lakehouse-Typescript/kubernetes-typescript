@@ -106,15 +106,15 @@ The validating admission policy status controller reports the observed generatio
 
 The checker types admission requests, namespace metadata, parameters, and composed variables alongside the matched resource. It uses the same Kubernetes CEL extensions as policy evaluation and reports the source location of each warning.
 
-Admission and device-selection CEL expressions support Kubernetes quantity parsing, arithmetic, comparisons, and numeric conversion. Semantic version expressions support strict parsing, normalization, component access, and prerelease ordering. IP and CIDR expressions support canonical formatting, address classification, and prefix containment. List expressions support sorting checks, sums, extrema, and element searches.
+Admission policies, custom resource rules, device selectors, and JWT authentication share one set of CEL functions. They support Kubernetes quantity parsing, arithmetic, comparisons, and numeric conversion. Semantic version expressions support strict parsing, normalization, component access, and prerelease ordering. IP and CIDR expressions support canonical formatting, address classification, and prefix containment. List expressions support ranges, slices, sorting, flattening, sums, extrema, and element searches. Comprehensions can use one or two variables, and lists and maps can have optional elements.
 
 String extensions support Unicode character positions, ASCII case conversion, trimming, replacement, splitting, formatting, and quoting. Set expressions support containment, equivalence, and intersection using CEL equality.
 
-CEL matching and custom resource schema patterns use RE2. CEL expressions also support finding the first match and collecting matches with an optional limit.
+CEL matching and custom resource schema patterns use RE2. An expression that does not fit in the memory of the RE2 engine is rejected. CEL expressions also support finding the first match and collecting matches with an optional limit.
 
 URL expressions expose the scheme, host, port, escaped path, and query values using Kubernetes request URL parsing rules.
 
-Named format expressions validate DNS names, labels, UUIDs, base64 values, dates, and request URLs. Custom resource schemas evaluate CEL validation rules on writes, including transition rules, optional old values, field paths, and dynamic messages. Unchanged values support validation ratcheting when schemas evolve.
+Named format expressions validate DNS names, labels, UUIDs, base64 values, dates, and request URLs. Custom resource schemas evaluate CEL validation rules on writes, including transition rules, optional old values, field paths, and dynamic messages. Unchanged values support validation ratcheting when schemas evolve. Rules follow the schema: set and map lists compare without regard to order, and fields that the schema does not describe cannot be read. Rules have fixed evaluation limits instead of upstream's cost estimates. String formats in custom resource schemas are checked like upstream, and unknown formats accept every value.
 
 ## Pod Security Admission
 
