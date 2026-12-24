@@ -83,9 +83,9 @@ function* parseTokens(text: string, lines: LineCounter): Generator<CST.Token, vo
   for (const token of new Lexer().lex(text)) {
     if (token === "[" || token === "{") brackets++;
     else if (token === "]" || token === "}") brackets--;
-    else if (token === "-" || token === "?" || token === ":") indicators++;
     else if (token.includes("\n")) indicators = 0;
-    if (brackets > maximumDepth || indicators > maximumDepth && brackets === 0) throw new Error("exceeded max depth of " + maximumDepth);
+    else if (brackets === 0 && (token === "-" || token === "?" || token === ":")) indicators++;
+    if (brackets > maximumDepth || indicators > maximumDepth) throw new Error("exceeded max depth of " + maximumDepth);
     yield* parser.next(token);
   }
   yield* parser.end();
@@ -102,4 +102,16 @@ export function parseGoYaml(text: string): GoYamlDocument {
   const document = first.value;
   if (document.errors.length > 0) throw document.errors[0]!;
   return { value: document.toJS() as unknown, duplicateKeys: duplicateKeys(document.contents, (offset) => lines.linePos(offset).line) };
+}
+
+/** Reads a configuration file like the Go components of Kubernetes do, which refuse a file that repeats a key. */
+export function parseGoYamlConfiguration(text: string): unknown {
+  const { value, duplicateKeys } = parseGoYaml(text);
+  if (duplicateKeys.length > 0) throw new Error(duplicateKeys.join(", "));
+  return value;
+}
+
+/** Reads every document of a manifest file. */
+export function parseGoYamlDocuments(text: string): unknown[] {
+  return text.split(/^(?=---(?:\s|$))/m).map(parseGoYamlConfiguration);
 }

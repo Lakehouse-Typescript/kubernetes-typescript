@@ -132,7 +132,7 @@ test("one broken static Pod source does not affect the others", async (context) 
   const api = { async list() { throw new KubernetesApiError(503, "ServiceUnavailable", "the API server is itself a static Pod"); } };
   const runtime = {
     async reconcile(current: KubernetesObject) { reconciled.push(current.metadata.name!); },
-    async terminatePod(uid: string) { terminated.push(uid); },
+    async stopPod(uid: string) { terminated.push(uid); },
   };
   const manager = new StaticPodManager(api as unknown as KubernetesApiClient, runtime as unknown as PodRuntimeReconciler,
     { nodeName: "node", manifestPath: directory, manifestUrl: "http://127.0.0.1:1/pods" });
@@ -177,7 +177,7 @@ test("the node agent survives a container runtime restart", async (context) => {
 test("a permanent failure stops the whole node agent, including its Lease", async () => {
   let leaseSignal: AbortSignal | undefined;
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
-    podWork: new Set(), podRuntime: { async initializeUserNamespaces() {
+    podWork: new Set(), podRuntime: { configureVolumesInUse() {}, async initializeUserNamespaces() {
       leaseSignal = (agent as unknown as { runSignal: AbortSignal }).runSignal;
       throw new Error("permanent");
     } },

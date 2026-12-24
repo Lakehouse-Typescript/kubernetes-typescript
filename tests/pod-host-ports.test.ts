@@ -51,6 +51,7 @@ test("node admission rejects a conflicting directly assigned Pod once", async ()
   let releaseStatus!: () => void;
   const statusGate = new Promise<void>((resolve) => { releaseStatus = resolve; });
   const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "worker", activePods, pendingPods, admissionRejections: new Map(), reconciliations: new Map(),
     retiredPods: new Map(), retirements: new Map(), evictionsInProgress: new Set(), evictedPods: new Set(), deadlineExceededPods: new Set(),
     shutdownPodStatuses: new Map(),

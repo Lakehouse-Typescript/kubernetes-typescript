@@ -104,10 +104,10 @@ test("transient runtime failures back off and preserve previous container status
   }]);
   const retry = [...state.retryStates.values()][0]!;
   retry.retryAt = 0;
-  retry.delayMs = 240_000;
+  retry.delayMs = 8_000;
   await state.instance.reconcilePod(current);
   assert.equal(attempts, 2);
-  assert.equal([...state.retryStates.values()][0]?.delayMs, 300_000);
+  assert.equal([...state.retryStates.values()][0]?.delayMs, 10_000);
 });
 
 test("a failed restart-all preserves initialization and the restarting condition", async () => {

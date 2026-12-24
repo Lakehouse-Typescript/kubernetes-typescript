@@ -26,6 +26,7 @@ function fixture() {
     { id: "second", state: "CONTAINER_RUNNING", labels: { [nameLabel]: "second", [typeLabel]: "init", [restartLabel]: "Always", [indexLabel]: "1" } },
   ];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "node", activePods: new Map([["uid", current]]), reconciliations: new Map(), pendingPods: new Map(),
     retirements: new Map(), retiredPods: new Map(), shutdownPodStatuses: new Map(), deadlineExceededPods: new Set(),
     evictionsInProgress: new Set(), evictedPods: new Set(),
@@ -191,6 +192,7 @@ test("Pod termination stops workloads before sidecars and cleans every resource 
   const calls: string[] = [];
   const manager = (label: string) => ({ async removePod(uid: string) { calls.push(`${label}:${uid}`); } });
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map([["uid", current]]),
     csiVolumeReportsByPod: new Map([["uid", []]]),
     volumeSetupFailures: new Map([["uid", []]]), retryStates: new Map([["uid/app", {}], ["other/app", {}]]),
@@ -244,6 +246,7 @@ test("Pod termination handles unavailable sandbox status and missing sandbox lis
   const calls: string[] = [];
   let items: Array<{ id: string }> | undefined = [{ id: "gone" }];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map(),
     csiVolumeReportsByPod: new Map(),
     volumeSetupFailures: new Map(), retryStates: new Map(),

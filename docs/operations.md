@@ -417,7 +417,8 @@ an in-memory certificate when no pair is configured.
 Lease acquisition and release of leadership produce `LeaderElection` Events on the
 Lease. If renewal reaches its deadline, the component stops its work and waits for it to
 finish before attempting another election. The API server continues serving during this
-recovery.
+recovery. A component also checks its lease before every write, so an instance that was
+paused or cut off refuses its own late writes while another instance leads.
 
 API Priority and Fairness starts with the Kubernetes v1.37 FlowSchema and
 PriorityLevelConfiguration defaults and follows changes through storage watches.

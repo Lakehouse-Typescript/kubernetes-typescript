@@ -1,6 +1,6 @@
 import { record } from "../api/json.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 import { readFileSync } from "node:fs";
-import { parse as parseYaml } from "yaml";
 
 export type AuditLevel = "None" | "Metadata" | "Request" | "RequestResponse";
 export type AuditStage = "RequestReceived" | "ResponseStarted" | "ResponseComplete" | "Panic";
@@ -141,7 +141,7 @@ function parseRule(value: unknown, index: number): AuditPolicyRule {
 export function loadAuditPolicy(path: string): AuditPolicy {
   let value: unknown;
   try {
-    value = parseYaml(readFileSync(path, "utf8"), { maxAliasCount: 100 });
+    value = parseGoYamlConfiguration(readFileSync(path, "utf8"));
   } catch (error) {
     const detail = error instanceof Error ? error.message : "invalid YAML";
     throw new Error("could not read audit policy " + path + ": " + detail, { cause: error });

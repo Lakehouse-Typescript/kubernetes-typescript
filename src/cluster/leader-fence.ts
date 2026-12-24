@@ -17,6 +17,25 @@ export class LeadershipLostError extends ApiError {
 // Used when leader election is disabled.
 export const permanentLeadership: Leadership = { assertLeading: () => undefined };
 
+/**
+ * The leadership of a component for its whole life. Controllers that check their configuration at start-up are built
+ * before the first election. An election waits for the work of one term before it starts the next, so no write crosses terms.
+ */
+export class ComponentLeadership implements Leadership {
+  private term: Leadership | undefined;
+
+  constructor(private readonly component: string) {}
+
+  begin(term: Leadership): void {
+    this.term = term;
+  }
+
+  assertLeading(): void {
+    if (this.term === undefined) throw new LeadershipLostError(this.component);
+    this.term.assertLeading();
+  }
+}
+
 interface LeaderCall {
   leadership: Leadership;
   open: boolean;
@@ -58,6 +77,7 @@ export function fenceBackingStore(store: ObjectStore): ObjectStore {
 
 function interceptWrites(store: ObjectStore, around: <Result>(write: () => Promise<Result>) => Promise<Result>): ObjectStore {
   const methods: Required<ObjectStore> = {
+    preferredBootstrapBatchSize: store.preferredBootstrapBatchSize ?? 1,
     initialize: () => store.initialize!(),
     close: () => store.close!(),
     currentRevision: (...values) => store.currentRevision(...values),

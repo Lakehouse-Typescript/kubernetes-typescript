@@ -1,6 +1,6 @@
 import type { ResourceDefinition } from "../api/resources.js";
 import type { KubernetesObject } from "../api/types.js";
-import type { ObjectStore, StoreListPage, StoreListSnapshot, StoreListSnapshotOptions } from "./object-store.js";
+import type { ObjectStore, StoreList, StoreListPage, StoreListSnapshot, StoreListSnapshotOptions } from "./object-store.js";
 import { withAbortSignal } from "./abortable.js";
 
 export async function openStoreListSnapshot(
@@ -27,4 +27,12 @@ export async function openStoreListSnapshot(
     }
   })();
   return { revision, pages };
+}
+
+/** Lists what storage holds at this moment. The cached list may not have the last writes of other API servers yet. */
+export async function listCurrent(store: ObjectStore, resource: ResourceDefinition, namespace: string | undefined): Promise<StoreList> {
+  const { revision, pages } = await openStoreListSnapshot(store, resource, namespace, { limit: 500 });
+  const items: KubernetesObject[] = [];
+  for await (const page of pages) for (const item of page) items.push(item);
+  return { revision, items };
 }

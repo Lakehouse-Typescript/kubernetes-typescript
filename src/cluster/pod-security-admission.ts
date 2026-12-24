@@ -1,7 +1,6 @@
 import { AdmissionReadBatch } from "./admission-read-batch.js";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { parse } from "yaml";
 import { ApiError, invalid } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
 import { isRecord, type KubernetesObject } from "../api/types.js";
@@ -11,6 +10,7 @@ import {
   evaluatePodSecurity, exemptNamespaceWarning, podSecurityPolicy, significantPodUpdate,
   type PodSecurityConfiguration, type PodSecurityPolicy, type PodSecurityViolation,
 } from "./pod-security-policy.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 interface AdmissionResult { warnings: string[]; annotations: Record<string, string> }
 const emptyResult = (): AdmissionResult => ({ warnings: [], annotations: {} });
@@ -23,7 +23,7 @@ const controllerGroups: Record<string, string[]> = {
 function record(value: unknown): Record<string, unknown> { return isRecord(value) ? value : {}; }
 
 export function readPodSecurityConfiguration(path: string): PodSecurityConfiguration {
-  const config: unknown = parse(readFileSync(path, "utf8"));
+  const config = parseGoYamlConfiguration(readFileSync(path, "utf8"));
   if (!isRecord(config) || config.apiVersion !== "pod-security.admission.config.k8s.io/v1" || config.kind !== "PodSecurityConfiguration") {
     throw new Error("pod security configuration must be a v1 PodSecurityConfiguration");
   }

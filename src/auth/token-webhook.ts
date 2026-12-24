@@ -5,9 +5,9 @@ import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { parse as parseYaml } from "yaml";
 import { ApiError } from "../api/errors.js";
 import type { TokenAuthenticationResult, UserInfo } from "./authentication.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 export type TokenWebhookReviewVersion = "v1" | "v1beta1";
 
@@ -165,7 +165,7 @@ function clusterExecConfig(cluster: Record<string, unknown>): unknown {
 function loadTokenWebhookTarget(configFile: string): TokenWebhookTarget {
   let config: unknown;
   try {
-    config = parseYaml(readFileSync(configFile, "utf8"), { maxAliasCount: 100 });
+    config = parseGoYamlConfiguration(readFileSync(configFile, "utf8"));
   } catch (error) {
     const detail = error instanceof Error ? error.message : "invalid YAML";
     throw new Error("could not read token webhook kubeconfig " + configFile + ": " + detail, { cause: error });

@@ -18,6 +18,7 @@ test("runtime reconciles due probes, restarts and image pulls", async (context) 
       { containerStatuses: [{ name: "app", containerID: "cri://1", started: true, state: { running: {} } }] })];
   const reconciled: string[] = [];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map(items.map((item) => [item.metadata.uid, item])), reconciliations: new Map(),
     imagePullCoordinator: { duePods: () => new Set(["image"]) },
     probeStates: new Map([["ready/app/readiness", { containerId: "cri://1", nextProbeAt: now + 1_000, target: { type: "readiness", pod: items[4] } }]]),
@@ -102,6 +103,7 @@ test("runtime reconciliation coalesces active work and clears state for reassign
   const pendingPods = new Map<string, unknown>();
   const activeTask = Promise.resolve();
   const activeRuntime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "node",
     nodeShuttingDown: false,
     retiredPods: new Map(),
@@ -124,6 +126,7 @@ test("runtime reconciliation coalesces active work and clears state for reassign
   const cleared: string[] = [];
   const reassignedPending = new Map<string, unknown>();
   const reassignedRuntime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "node",
     nodeShuttingDown: false,
     retiredPods: new Map(),
@@ -153,6 +156,7 @@ test("queued reconciliations retry pending Pods and report follow-up failures", 
   const pendingPods = new Map<string, { pod: KubernetesObject; signal?: AbortSignal }>();
   let processCount = 0;
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "node", nodeShuttingDown: false, retiredPods: new Map(), retirements: new Map(),
     deadlineExceededPods: new Set(), evictionsInProgress: new Set(), shutdownPodStatuses: new Map(),
     evictedPods: new Set(), admissionRejections: new Map(), activePods: new Map(), pendingPods,
@@ -177,6 +181,7 @@ test("active deadline reconciliation reports asynchronous failures", async (cont
   context.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
   const expired = pod("expired", { activeDeadlineSeconds: 0 }, { startTime: "2020-01-01T00:00:00Z" });
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map([["expired", expired]]), reconciliations: new Map(),
     async reconcile() { throw new Error("deadline update failed"); },
   }) as unknown as PodRuntimeReconciler;

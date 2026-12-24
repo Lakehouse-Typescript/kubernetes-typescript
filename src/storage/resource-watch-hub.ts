@@ -74,13 +74,18 @@ export class ResourceWatchHub {
     if (options.allowBookmarks) this.bookmarks.add(subscriber);
     this.subscriberCount++;
     const only = new Set([subscriber]);
+    let bookmark = options.allowBookmarks === true && subscriber.bookmarkCompleteRevisions && this.completedRevision > revision;
+    const complete = (): void => {
+      if (bookmark) subscriber.queue.push({ type: "BOOKMARK", revision: this.completedRevision.toString() });
+      bookmark = false;
+    };
     for (let index = this.historyStart; index < this.history.length && !this.closed; index++) {
-      const { change } = this.history[index]!;
-      if (BigInt(change.revision) > revision && matchesNode(subscriber, change)) this.deliver(only, change, BigInt(change.revision));
+      const { change } = this.history[index]!, changeRevision = BigInt(change.revision);
+      // More events of the newest revision may still arrive, so the bookmark goes before it.
+      if (changeRevision > this.completedRevision) complete();
+      if (changeRevision > revision && matchesNode(subscriber, change)) this.deliver(only, change, changeRevision);
     }
-    if (options.allowBookmarks && subscriber.bookmarkCompleteRevisions && this.completedRevision > revision) {
-      subscriber.queue.push({ type: "BOOKMARK", revision: this.completedRevision.toString() });
-    }
+    complete();
     return { events: subscriber.queue, close: () => this.remove(subscriber) };
   }
 

@@ -3,13 +3,13 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
 import { hasStreams } from "./child-streams.js";
 import type { KubernetesApiClient } from "./kubernetes-api-client.js";
 import type { KubernetesObject } from "../api/types.js";
 import type { AuthConfig } from "../runtime/generated/runtime/v1/AuthConfig.js";
 import { imageRepositoryReference, matchingRegistryEntries, registryKeyMatchesImage } from "./registry-credentials.js";
 import type { ImageCredentialSource, TrackedImageCredential } from "./image-pull-credentials.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -326,7 +326,7 @@ export class ImageCredentialProviders {
 
     let config: unknown;
     try {
-      config = parseYaml(readFileSync(configFile, "utf8"), { maxAliasCount: 100 }) as unknown;
+      config = parseGoYamlConfiguration(readFileSync(configFile, "utf8"));
     } catch {
       throw new Error(`Image credential provider config ${configFile} is invalid YAML`);
     }

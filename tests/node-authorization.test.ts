@@ -668,7 +668,7 @@ test("node credentials can register, renew leases and request only bound tokens 
     const manifest = join(directory, "static.json");
     await writeFile(manifest, JSON.stringify({ apiVersion: "v1", kind: "Pod", metadata: { name: "static", namespace: "default" },
       spec: { containers: [{ name: "app", image: "example/app" }] } }));
-    const runtime = { reconcile: async () => undefined, terminatePod: async () => undefined } as unknown as PodRuntimeReconciler;
+    const runtime = { reconcile: async () => undefined, stopPod: async () => undefined } as unknown as PodRuntimeReconciler;
     const staticPods = new StaticPodManager(new KubernetesApiClient(base, "node-token"), runtime, { nodeName: "worker", manifestPath: manifest });
     const signal = new AbortController().signal;
     await staticPods.sync(signal);

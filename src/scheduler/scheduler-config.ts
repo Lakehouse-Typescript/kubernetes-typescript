@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { parseDocument } from "yaml";
 import { record } from "../api/json.js";
 import { parseSchedulerExtenders, type SchedulerExtenderConfig } from "./scheduler-extenders.js";
 import {
@@ -8,6 +7,7 @@ import {
   type ResolvedSchedulerPlugins,
   type SchedulerPluginFeatures,
 } from "./scheduler-plugins.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 export interface ResourceScoring {
   type: "LeastAllocated" | "MostAllocated" | "RequestedToCapacityRatio";
@@ -264,9 +264,11 @@ function leaderElectionArgs(value: unknown): SchedulerLeaderElection | undefined
 }
 
 export function parseSchedulerComponentConfiguration(source: string, features: SchedulerPluginFeatures = {}): SchedulerConfiguration {
-  const document = parseDocument(source, { uniqueKeys: true });
-  if (document.errors.length > 0) throw new Error("invalid scheduler configuration: " + document.errors[0]?.message);
-  const config = objectAt(document.toJS() as unknown, "scheduler configuration");
+  let value: unknown;
+  try { value = parseGoYamlConfiguration(source); } catch (error) {
+    throw new Error("invalid scheduler configuration: " + (error instanceof Error ? error.message : String(error)), { cause: error });
+  }
+  const config = objectAt(value, "scheduler configuration");
   fields(config, ["apiVersion", "kind", "profiles", "leaderElection", "percentageOfNodesToScore",
     "podInitialBackoffSeconds", "podMaxBackoffSeconds", "extenders"], "scheduler configuration");
   if (config.apiVersion !== "kubescheduler.config.k8s.io/v1" || config.kind !== "KubeSchedulerConfiguration") {

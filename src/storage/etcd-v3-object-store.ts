@@ -284,6 +284,7 @@ function precondition(write: StorageWrite): Record<string, unknown> {
 }
 
 export class EtcdV3ObjectStore implements ObjectStore {
+  readonly preferredBootstrapBatchSize = 32;
   private readonly endpoints: string[];
   private readonly prefix: string;
   private readonly authorization: string | undefined;
@@ -825,8 +826,8 @@ export class EtcdV3ObjectStore implements ObjectStore {
 
     this.directWatches.add(close);
 
-    // Progress keeps the resume point of a quiet watch ahead of compaction, even when the client
-    // does not ask for bookmarks.
+    // Progress moves the resume point of a quiet watch forward, even when the client does not ask for bookmarks.
+    // It stays ahead of compaction when etcd sends progress more often than the history is compacted.
     const sink: WatchEventSink = options.allowBookmarks ? queue : { push: (event) => event.type === "BOOKMARK" || queue.push(event) };
     void this.consumeWatch({ ...options, allowBookmarks: true,
       bookmarkCompleteRevisions: options.allowBookmarks === true && options.bookmarkCompleteRevisions === true,

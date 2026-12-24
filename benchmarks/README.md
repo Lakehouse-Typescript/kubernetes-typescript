@@ -61,7 +61,9 @@ node --expose-gc --import tsx benchmarks/scheduler-volume-filters.mjs --scenario
 node --expose-gc --import tsx benchmarks/scheduler-volume-filters.mjs --scenario rwop --nodes 200 --pods 10000 --cycles 30 --assign-each-cycle
 node --expose-gc --import tsx benchmarks/scheduler-volume-filters.mjs --scenario csi --attachments-per-node 2
 node --expose-gc --import tsx benchmarks/scheduler-volume-filters.mjs --scenario inline
+node --expose-gc --import tsx benchmarks/scheduler-workloads.mjs --case preemption --nodes 300 --pods 3000 --pending 300
 node --expose-gc --import tsx benchmarks/pod-binding.mjs --pods 500 --env 32
+node --import tsx benchmarks/watch-fan-out.mjs --watchers 100 --changes 200
 node --expose-gc --import tsx benchmarks/performance.mjs --scenario json-times --pods 12000 --iterations 20
 node --expose-gc --import tsx benchmarks/api-lists.mjs --objects 12000 --clients 3 --bytes 4096
 node --expose-gc --import tsx benchmarks/api-lists.mjs --representation metadata --selector app=even
@@ -116,6 +118,13 @@ The scheduler snapshot churn benchmark delays watch delivery and measures snapsh
 and resource accounting after each batch. Use `--build /path/to/project` to
 compare compiled revisions and `--payload` to vary container environment size.
 The cached-store option simulates backing read latency and reports backing reads.
+
+The scheduler workload benchmark schedules a backlog of Pods that use one feature
+each. Select it with `--case plain|spread|affinity|unschedulable|preemption|local-volumes|devices`,
+or leave the option out to run them all.
+
+The watch fan-out benchmark measures the time until every HTTP client has every
+change. Use `--dist /path/to/project/dist` to compare compiled revisions.
 
 The cached node list scenario measures projected lists and includes the retained node index in its heap change.
 

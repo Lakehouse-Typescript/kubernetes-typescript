@@ -230,6 +230,26 @@ test("a failed binding gives the claim back, and another node may get it later",
   assert.deepEqual((await status())?.reservedFor, [{ resource: "pods", name: "web", uid: "pod-web" }]);
 }));
 
+test("an allocation protects its claim, and a claim that is being deleted gets none", () => withFixture(async (f) => {
+  await f.deviceClass();
+  await f.slice("pool", [{ name: "d" }, { name: "e" }]);
+  await f.store.create(nodes, f.node("a"));
+  const reserve = async (name: string) => {
+    const claim = await f.claim(name), pod = f.pod(name);
+    const state = await f.allocator.listState(), plans = await f.allocator.planForNode(pod, f.node("a"), state);
+    return { claim, run: () => f.allocator.reserve(pod, plans!, state) };
+  };
+  const stored = async (name: string) => (await f.store.get(claims, "default", name))!;
+  await (await reserve("kept")).run();
+  assert.deepEqual((await stored("kept")).metadata.finalizers, ["resource.kubernetes.io/delete-protection"]);
+
+  const { claim, run } = await reserve("deleted");
+  await f.store.update(claims, { ...claim, metadata: { ...claim.metadata, finalizers: ["example.com/hold"],
+    deletionTimestamp: new Date().toISOString() } }, claim.metadata.resourceVersion);
+  await assert.rejects(run(), /deleted got deleted in the meantime/);
+  assert.equal((await stored("deleted")).status?.allocation, undefined);
+}));
+
 test("a claim that another Pod uses keeps its allocation", () => withFixture(async (f) => {
   await f.store.create(nodes, f.node("a"));
   await f.store.create(nodes, f.node("b"));

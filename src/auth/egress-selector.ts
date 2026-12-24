@@ -1,4 +1,5 @@
 import { isRecord } from "../api/types.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { randomInt } from "node:crypto";
@@ -9,7 +10,6 @@ import { resolve } from "node:path";
 import { Duplex } from "node:stream";
 import { checkServerIdentity as verifyTlsHostname, connect as connectTls, createSecureContext, type ConnectionOptions } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 
 type JsonRecord = Record<string, unknown>;
 type ProxyProtocol = "Direct" | "HTTPConnect" | "GRPC";
@@ -157,7 +157,7 @@ function parseEgressConfig(source: Buffer, configFile: string): Map<string, Egre
   if (source.byteLength > maximumConfigBytes) throw new Error(configFile + " exceeds the 4 MiB configuration limit");
   let parsed: unknown;
   try {
-    parsed = parseYaml(source.toString("utf8"));
+    parsed = parseGoYamlConfiguration(source.toString("utf8"));
   } catch (error) {
     const detail = error instanceof Error ? error.message : "invalid YAML";
     throw new Error(configFile + " is not valid YAML: " + detail, { cause: error });

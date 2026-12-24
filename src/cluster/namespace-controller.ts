@@ -8,6 +8,7 @@ import type { KubernetesObject } from "../api/types.js";
 import type { ObjectStore } from "../storage/object-store.js";
 import { storageResourceKey as storageKey, storageKeyGroup, storageKeyVersion } from "../storage/resource-key.js";
 import { runWatchLoop, waitForAbort } from "../storage/watch-loop.js";
+import { listCurrent } from "../storage/list-snapshot.js";
 import { RetryBackoff } from "./retry-backoff.js";
 import { parallelBatch } from "./slow-start-batch.js";
 
@@ -332,7 +333,7 @@ export class NamespaceController {
         if (pods !== undefined) {
           await this.requestDeletion(pods, name, deletionErrors);
           try {
-            const podItems = (await this.store.list(pods, name)).items;
+            const podItems = (await listCurrent(this.store, pods, name)).items;
             collectRemainingContent(pods, podItems, remainingResources, remainingFinalizers);
             podsRemain = podItems.length > 0;
             podGraceEstimateMs = estimatePodGracePeriodMs(podItems, namespace.metadata.deletionTimestamp);
@@ -356,7 +357,7 @@ export class NamespaceController {
 
           for (const resource of resources) {
             try {
-              const objects = (await this.store.list(resource, name)).items;
+              const objects = (await listCurrent(this.store, resource, name)).items;
               collectRemainingContent(resource, objects, remainingResources, remainingFinalizers);
               if (objects.length > 0 && !hasContentFinalizers(objects)) {
                 deletionErrors.add("unexpected " + resourceLabel(resource) + " remaining in namespace " + name);
@@ -430,7 +431,7 @@ export class NamespaceController {
   private async requestDeletion(resource: ResourceDefinition, namespace: string, errors: Set<string>): Promise<void> {
     let objects: KubernetesObject[];
     try {
-      objects = (await this.store.list(resource, namespace)).items;
+      objects = (await listCurrent(this.store, resource, namespace)).items;
     } catch (error) {
       errors.add("failed to list " + resource.plural + " in namespace " + namespace + ": " + errorMessage(error));
       return;

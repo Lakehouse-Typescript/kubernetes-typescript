@@ -47,21 +47,23 @@ test("probe reconciliation uses the active Pod and reports failed work", async (
   latest.metadata.resourceVersion = "2";
   const seen: KubernetesObject[] = [];
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map([["uid", latest]]),
     async reconcile(current: KubernetesObject) { seen.push(current); },
   }) as unknown as Runtime;
   runtime.requestReconciliation(requested);
   assert.deepEqual(seen, [latest]);
 
-  const withoutUid = pod();
-  delete withoutUid.metadata.uid;
-  runtime.requestReconciliation(withoutUid);
-  assert.equal(seen[1], withoutUid);
+  const gone = pod();
+  gone.metadata.uid = "gone";
+  runtime.requestReconciliation(gone);
+  assert.deepEqual(seen, [latest], "a Pod that this node no longer runs must not start again");
 
   const errors: unknown[][] = [];
   context.mock.method(console, "error", (...values: unknown[]) => { errors.push(values); });
   const failing = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
-    activePods: new Map(),
+    stoppingPods: new Set(),
+    activePods: new Map([["uid", latest]]),
     async reconcile() { throw new Error("reconcile failed"); },
   }) as unknown as Runtime;
   failing.requestReconciliation(requested);
@@ -76,6 +78,7 @@ test("deleted Pod cleanup failures are logged for retry", async (context) => {
   const current = pod();
   current.spec = { nodeName: "node-1", containers: [{ name: "app" }] };
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "node-1", activePods: new Map([["uid", current]]), retiredPods: new Map(), retirements: new Map(),
     deadlineExceededPods: new Set(), evictionsInProgress: new Set(), shutdownPodStatuses: new Map(), evictedPods: new Set(),
     admissionRejections: new Map(), pendingPods: new Map(), reconciliations: new Map(), reconciliationControllers: new Map(),

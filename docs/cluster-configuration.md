@@ -28,7 +28,12 @@ The API server supports Kubernetes Protobuf for built-in resources, including li
 watch streams. Metadata-only responses also support Protobuf for custom resources.
 Objects and lists are also available as YAML through `Accept: application/yaml`. A
 request body with an unsupported content type returns 415, and an `Accept` header the
-server cannot satisfy returns 406.
+server cannot satisfy returns 406. Request bodies can hold up to 3 MiB; larger ones
+return 413.
+YAML in requests, static Pod manifests, and configuration files is read like Kubernetes
+reads it: `0644` is octal, and `yes`, `no`, `on`, and `off` are booleans. Repeated keys
+produce a warning in requests, or an error with `fieldValidation=Strict`. Files with
+repeated keys are rejected.
 Server-side tables support custom resource printer columns and the core and workload
 resources listed in the table catalog. Custom resources use JSON or YAML for their full objects.
 The server publishes its address through the `default/kubernetes` Service and its

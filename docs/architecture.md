@@ -108,6 +108,10 @@ The checker types admission requests, namespace metadata, parameters, and compos
 
 Admission policies, custom resource rules, device selectors, and JWT authentication share one set of CEL functions. They support Kubernetes quantity parsing, arithmetic, comparisons, and numeric conversion. Semantic version expressions support strict parsing, normalization, component access, and prerelease ordering. IP and CIDR expressions support canonical formatting, address classification, and prefix containment. List expressions support ranges, slices, sorting, flattening, sums, extrema, and element searches. Comprehensions can use one or two variables, and lists and maps can have optional elements.
 
+Every evaluation has the Kubernetes cost limits: 1,000,000 units for one expression, 10,000,000 for all expressions of a policy or custom resource, and 2,500,000 for the match conditions of a webhook or policy. An expression that exceeds its limit counts as failed.
+
+Policies, webhooks, LimitRanges, and quotas also apply to the objects that built-in controllers create, such as the Pods of a ReplicaSet.
+
 String extensions support Unicode character positions, ASCII case conversion, trimming, replacement, splitting, formatting, and quoting. Set expressions support containment, equivalence, and intersection using CEL equality.
 
 CEL matching and custom resource schema patterns use RE2. An expression that does not fit in the memory of the RE2 engine is rejected. CEL expressions also support finding the first match and collecting matches with an optional limit.

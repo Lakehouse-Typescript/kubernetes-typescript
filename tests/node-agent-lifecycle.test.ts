@@ -37,7 +37,7 @@ test("node startup initializes resource managers before starting watches", async
     devicePluginRegistry: "unused", resourceHealthOptions: {}, enforcePodAllocatable: true, podPidsLimit: -1,
     hostCgroupReservations: [], memoryQoS: { enabled: false }, podWork: new Set(), bundledDns: false,
     cri: { async runtimeConfig() { return { linux: { cgroup_driver: "CGROUPFS" } }; } },
-    podRuntime: { async initializeUserNamespaces() { calls.push("user-namespaces"); }, configureResourceHealth() {}, configureSwap() {},
+    podRuntime: { async initializeUserNamespaces() { calls.push("user-namespaces"); }, configureVolumesInUse() {}, configureResourceHealth() {}, configureSwap() {},
       configureCpuManager() {}, configureMemoryManager() {}, configureDeviceManager() {}, configureCgroups() {}, configureMemoryQoS() {} },
     async initializeClusterDns() { calls.push("dns"); }, networkPolicies: { async initialize() { calls.push("network"); }, run: noop },
     staticPods: { async sync() { calls.push("static"); }, run: noop }, async bootstrapNode() { calls.push("bootstrap"); },
@@ -76,7 +76,7 @@ test("node startup schedules CPU reconciliation and bundled DNS work", { skip: p
     podWork: new Set(), bundledDns: true,
     cri: { async runtimeConfig() { return { linux: { cgroup_driver: "CGROUPFS" } }; } },
     podRuntime: {
-      async initializeUserNamespaces() {}, configureResourceHealth() {}, configureSwap() {}, configureCpuManager() {},
+      async initializeUserNamespaces() {}, configureVolumesInUse() {}, configureResourceHealth() {}, configureSwap() {}, configureCpuManager() {},
       configureMemoryManager() {}, configureDeviceManager() {}, configureCgroups() {}, configureMemoryQoS() {},
       async reconcileCpuSets() { calls.push("cpu-reconcile"); },
     },

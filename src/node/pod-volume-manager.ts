@@ -98,6 +98,8 @@ interface CsiMountState {
   volumeId: string;
   targetPath: string;
   stagePath?: string;
+  /** The volume needs no attachment to this Node. */
+  unattached?: true;
 }
 
 interface CsiClaimResizeState {
@@ -389,6 +391,10 @@ export class PodVolumeManager {
     this.envFiles = enabled;
   }
   private readonly csiMountsByPod = new Map<string, Map<string, CsiMountState>>();
+  private csiMountsLoaded = false;
+  private csiMountsError = "";
+  private volumesInUseReporter?: (signal?: AbortSignal) => Promise<void>;
+  private readonly reportedVolumes = new Map<string, Set<string>>();
   private readonly csiExpandedCapacityBytes = new Map<string, bigint>();
   private readonly csiExpansionOperations = new Map<string, Promise<void>>();
   private readonly volumeOperations = new Map<string, Promise<void>>();
@@ -562,6 +568,7 @@ export class PodVolumeManager {
 
   private async cleanupPodVolumes(uid: string, signal?: AbortSignal): Promise<void> {
     this.podCertificates.cleanupPod(uid);
+    this.reportedVolumes.delete(uid);
     const podRoot = join(this.podDataDirectory, encodeURIComponent(uid));
     const subpathRoot = join(podRoot, "subpaths");
     const volumeRoot = join(podRoot, "volumes");
@@ -714,8 +721,45 @@ export class PodVolumeManager {
       ...(prepared.block ? { block: true } : {}) };
   }
 
-  async flexVolumesInUse(): Promise<string[]> {
-    return this.flexMounter.volumesInUse();
+  configureVolumesInUse(report: (signal?: AbortSignal) => Promise<void>): void {
+    this.volumesInUseReporter = report;
+  }
+
+  /** Controllers detach a volume that no Node reports, so its first mount in a Pod waits for the Node status. */
+  private async reportVolumeInUse(uid: string, name: string, signal?: AbortSignal): Promise<boolean> {
+    const reported = this.reportedVolumes.get(uid) ?? new Set();
+    if (this.volumesInUseReporter === undefined || reported.has(name)) return false;
+    await this.volumesInUseReporter(signal);
+    this.reportedVolumes.set(uid, reported.add(name));
+    return true;
+  }
+
+  /** The attached volumes that Pods of this Node may still use, under the names that controllers look for before they detach. */
+  async volumesInUse(): Promise<string[]> {
+    if (!this.csiMountsLoaded) {
+      let failure = "";
+      // Mounts of an earlier run of the agent count as well.
+      const entries = await readdir(this.podDataDirectory, { withFileTypes: true }).catch((error: unknown) => {
+        if (isErrno(error, "ENOENT")) return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        try {
+          const uid = decodeURIComponent(entry.name);
+          if (!this.csiMountsByPod.has(uid) && (await lstat(this.csiStatePath(uid))).isFile()) await this.csiMountState(uid);
+        } catch (error) {
+          if (isErrno(error, "ENOENT")) continue;
+          failure = "CSI volumes in use could not be read for " + entry.name + ": " + String(error);
+        }
+      }
+      if (failure !== "" && failure !== this.csiMountsError) console.error(failure);
+      this.csiMountsError = failure;
+      this.csiMountsLoaded = failure === "";
+    }
+    const csi = [...this.csiMountsByPod.values()].flatMap((mounts) => [...mounts.values()])
+      .filter((mount) => mount.unattached !== true).map((mount) => `kubernetes.io/csi/${mount.driver}^${mount.volumeId}`);
+    return [...new Set([...csi, ...await this.flexMounter.volumesInUse()])].sort();
   }
 
   private async prepareFlexVolume(
@@ -749,6 +793,7 @@ export class PodVolumeManager {
       spec, podUID: uid, volumeName, podName, namespace,
       serviceAccount: stringValue(record(context.pod.spec)?.serviceAccountName) ?? "",
       attachedDevice: async (uniqueName) => {
+        await this.reportVolumeInUse(uid, volumeName, context.signal);
         const node = await this.api.get<KubernetesObject>(`/api/v1/nodes/${encodeURIComponent(this.nodeName)}`, context.signal);
         const attachment = records(record(node.status)?.volumesAttached).find((entry) => entry.name === uniqueName);
         return attachment === undefined ? undefined : stringValue(attachment.devicePath) ?? "";
@@ -1771,9 +1816,9 @@ export class PodVolumeManager {
     }
 
     const attachRequired = sourceKind !== "csi" && driverSpec.attachRequired !== false;
-    const publishContext = attachRequired
-      ? await this.readVolumeAttachmentContext(resolved.persistentVolumeName, resolved.driver, resolved.volumeId, context.signal)
-      : {};
+    const readPublishContext = () => this.readVolumeAttachmentContext(
+      resolved.persistentVolumeName, resolved.driver, resolved.volumeId, context.signal);
+    let publishContext = attachRequired ? await readPublishContext() : {};
     return this.withVolumeOperation(this.csiOperationKey(resolved.driver, resolved.volumeId), async () => {
       const stagePath = driver.supports("STAGE_UNSTAGE_VOLUME")
         ? this.csiStagePath(resolved.driver, resolved.volumeId)
@@ -1785,11 +1830,14 @@ export class PodVolumeManager {
         volumeId: resolved.volumeId,
         targetPath,
         ...(stagePath === undefined ? {} : { stagePath }),
+        ...(attachRequired ? {} : { unattached: true as const }),
       };
       const podUid = stringValue(pod.metadata.uid) ?? "";
       const mounted = await this.csiMountState(podUid);
       mounted.set(name, state);
       await this.persistCsiMountState(podUid, mounted);
+      // The controller may have started to detach the volume before the Node reported it.
+      if (attachRequired && await this.reportVolumeInUse(podUid, name, context.signal)) publishContext = await readPublishContext();
 
       const accessMode = this.csiAccessMode(resolved.accessModes[0]);
       const driverFsGroupPolicy = stringValue(driverSpec.fsGroupPolicy) ?? "ReadWriteOnceWithFSType";
@@ -2321,6 +2369,7 @@ export class PodVolumeManager {
           volumeId,
           targetPath,
           ...(stagePath === undefined ? {} : { stagePath }),
+          ...(entry.unattached === true ? { unattached: true as const } : {}),
         });
       }
     } catch (error) {

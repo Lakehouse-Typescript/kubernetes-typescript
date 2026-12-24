@@ -181,9 +181,9 @@ test("namespace reconciliation handles missing registries, pod list failures, an
   const store = new class extends MemoryObjectStore {
     failPodLists = false;
 
-    override list(resource: ResourceDefinition, namespace?: string) {
-      if (this.failPodLists && resource.plural === "pods") throw new Error("pod list unavailable");
-      return super.list(resource, namespace);
+    override openListSnapshot(...args: Parameters<MemoryObjectStore["openListSnapshot"]>) {
+      if (this.failPodLists && args[0].plural === "pods") throw new Error("pod list unavailable");
+      return super.openListSnapshot(...args);
     }
   }();
   await store.create(namespaces, {
@@ -440,11 +440,11 @@ test("namespace list failures and persistent status conflicts are reported", asy
   const store = new class extends MemoryObjectStore {
     configMapLists = 0;
 
-    override async list(...args: Parameters<MemoryObjectStore["list"]>): ReturnType<MemoryObjectStore["list"]> {
+    override async openListSnapshot(...args: Parameters<MemoryObjectStore["openListSnapshot"]>): ReturnType<MemoryObjectStore["openListSnapshot"]> {
       if (args[0].plural === "configmaps" && args[1] === "retiring" && ++this.configMapLists === 2) {
         throw new Error("verification list unavailable");
       }
-      return super.list(...args);
+      return super.openListSnapshot(...args);
     }
   }();
   await store.create(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: {

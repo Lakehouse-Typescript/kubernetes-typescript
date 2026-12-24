@@ -330,6 +330,8 @@ export interface StoreGetOptions {
 }
 
 export interface ObjectStore {
+  // Backends can opt into bounded transactions for initial RBAC creation.
+  readonly preferredBootstrapBatchSize?: number;
   // Returned objects and watch events belong to the caller and may be mutated.
   initialize?(): Promise<void>;
   close?(): Promise<void>;

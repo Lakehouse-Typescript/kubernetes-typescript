@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Accept one-line YAML mappings with more than 256 keys, which 0.4.0 refuses.
+- Check the lease before every write of the scheduler and the controllers, so an instance that was paused or cut off cannot write while another one leads.
+- Stop static Pods for good when their manifest is gone. A container that stopped first could start again, and an old version could run beside the new one.
+- Keep the status of running Pods while the container runtime is unreachable, and retry every second.
+- Report `Running` for a Pod whose containers wait for their next restart, and `Pending` until every container has run once, like the kubelet.
+- Stop Pods within the shutdown period of the node, also during an image pull or a deletion with a longer grace period.
+- Report CSI volumes in `volumesInUse` before they are mounted, so controllers detach them only after they are unmounted.
+- Apply `fsGroup` to files whose names are not valid UTF-8, and to volumes with up to 2,048 nested directories.
+- Schedule waiting Pods at once when a Pod is deleted while it is being bound, let them preempt a Pod that has waited for its volume, and evict nothing when enough room becomes free first.
+- Protect ResourceClaims from deletion while their devices are in use.
+- Read static Pod manifests and configuration files like Kubernetes reads YAML, and reject files with repeated keys.
+- Store an object without its field ownership when it is too large otherwise.
+- List directly from storage when deleting namespaces and collections, so objects that another API server just created are included.
+- Return a list from the cache only with the revision that it contains completely.
+- Encode each watch event once for all watches that use the same format, which halves the time to reach 100 clients.
+
 ## 0.4.0 — 2026-12-23
 
 - Return JSON Patch errors like upstream: 400 for an undecodable patch, 413 above 10,000 operations, and 422 for a patch that cannot be applied, including a failed `test` operation.
@@ -70,6 +88,45 @@
 - Default ReplicaSets and ReplicationControllers to one replica.
 - Report all changes to immutable fields together in the Kubernetes error format.
 - Typecheck the tests with `npm run typecheck`, and run the public API test in CI.
+
+### Security
+
+- Keep the server running when a client resets an unauthenticated upgrade request; this used to stop the process.
+- Apply admission policies, webhooks, LimitRanges, and quotas to the objects that controllers create.
+- Limit the cost of CEL expressions like Kubernetes: 1,000,000 units for an expression and 10,000,000 for a policy or custom resource.
+- Validate Pod, Node, Service, and endpoint addresses before they are stored or reach firewall rules.
+- Refuse certificate requests for `system:masters` with the `kube-apiserver-client` signer.
+- Accept request bodies up to 3 MiB, return 413 above that, and refuse deeply nested JSON and YAML quickly.
+- Keep Pod annotations out of CRI container annotations, where they could request host devices.
+- Stop `fsGroup` ownership changes from following links out of a volume.
+- Harden cluster DNS against reflected, malformed, and slow requests.
+
+### Correctness
+
+- Track field ownership exactly like Kubernetes for updates and server-side apply, including `before-first-apply`, the limit of ten update entries, the handover from client-side `kubectl apply`, and stale `resourceVersion` conflicts.
+- Leave `resourceVersion` unchanged when a write changes nothing.
+- Enforce `oneOf`, `anyOf`, `allOf`, `not`, and `multipleOf` in custom resource schemas.
+- Read YAML in requests like Kubernetes: `0644` is octal, and `yes` and `off` are booleans. Report repeated keys.
+- Bind Pods only to the UID and `resourceVersion` that the binding names, respect scheduling gates, copy labels, annotations, and the Node's zone and region, and serve the `bindings` collection.
+- Match owners by API group, kind, and UID, so controllers leave the Pods of other APIs alone.
+- Allocate all devices of a Pod together, and release them when binding fails.
+- Attach a single-node volume to one Node at a time.
+- Restart crashed containers at once and then back off from 10 seconds to 5 minutes, and run every probe on its own schedule.
+- Keep the node agent running through container runtime restarts, and isolate broken static Pod manifests and hung drivers.
+- Honor shortened grace periods and forced deletes, and interrupt image pulls and hooks when a Pod is deleted.
+- Continue with the other objects when a controller cannot write one of them.
+- Send `Preempted` Events, and wake waiting Pods when reserved room is released.
+- Remove old CertificateSigningRequests.
+- Return 504 when the result of an etcd write cannot be determined, instead of a false conflict, and 413 for objects that are too large to store.
+- Move watches away from stalled etcd members without missing or repeating events.
+- Keep reading KMS-encrypted data with cached keys while the plugin is unavailable.
+
+### Speed
+
+- Track field ownership and process server-side apply several times faster.
+- Schedule from a live snapshot and bind in the background, which speeds up large clusters, preemption, Pod affinity, and local volumes.
+- Bind volumes, start StatefulSets, assign Node CIDRs, and update disruption budgets much faster in large clusters.
+- Page through lists faster while objects change, and clear large watch backlogs about ten times faster.
 
 ## 0.3.0 — 2026-12-22
 

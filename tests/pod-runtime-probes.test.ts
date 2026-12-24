@@ -33,6 +33,7 @@ function fixture(probes: Record<string, object>, answer: (probe: Probe) => boole
     pod.status = { containerStatuses: [outcome.status] };
   };
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     probeStates, reconciliations, retryStates: new Map(), activePods: new Map([["uid", pod]]),
     imagePullCoordinator: { duePods: () => new Set() },
     cri: { async listContainers() { return { containers: [{ id: "runtime-id", state: "CONTAINER_RUNNING" }] }; } },
@@ -167,6 +168,7 @@ test("a container that stopped by itself is noticed without probes", async (cont
   const reconciled: string[] = [];
   let failure: Error | undefined, lists = 0;
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     activePods: new Map(pods.map((item) => [item.metadata.uid, item])), probeStates: new Map(), retryStates: new Map(),
     reconciliations: new Map([["ns/busy/busy", new Promise(() => {})]]), imagePullCoordinator: { duePods: () => new Set() },
     cri: { async listContainers() {

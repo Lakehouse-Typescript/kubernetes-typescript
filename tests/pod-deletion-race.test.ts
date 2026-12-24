@@ -14,6 +14,7 @@ for (const concurrentRetirement of [false, true]) test(`a deleted Pod is retired
   const cleaning = new Promise<void>((resolve) => { cleanupStarted = resolve; });
   let stops = 0;
   const runtime = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+    stoppingPods: new Set(),
     nodeName: "worker", hostIp: "192.0.2.1", hostIps: ["192.0.2.1"],
     retiredPods: new Map(), retirements: new Map(), evictionsInProgress: new Set(), evictedPods: new Set(), deadlineExceededPods: new Set(),
     activePods: new Map(), admissionRejections: new Map(), pendingPods: new Map(), reconciliations: new Map(),

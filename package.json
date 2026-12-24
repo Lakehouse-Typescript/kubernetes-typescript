@@ -28,9 +28,14 @@
     "./storage": {
       "types": "./dist/storage/index.d.ts",
       "import": "./dist/storage/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
     }
   },
   "bin": {
+    "kubectl-typescript": "bin/kubectl-typescript.js",
     "kubernetes-typescript": "bin/kubernetes-typescript.js",
     "kubernetes-typescript-node": "bin/kubernetes-typescript-node.js",
     "kubernetes-typescript-proxy": "bin/kubernetes-typescript-proxy.js",

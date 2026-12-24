@@ -2,10 +2,10 @@ import { record, records } from "../api/json.js";
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { parseAllDocuments } from "yaml";
 import type { KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
 import type { PodRuntimeReconciler } from "./pod-runtime-reconciler.js";
+import { parseGoYamlDocuments } from "../util/go-yaml.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -146,12 +146,7 @@ export class StaticPodManager {
       const desired = desiredPods.get(key);
       if (desired !== undefined && desired.metadata.uid === current.metadata.uid) continue;
       try {
-        await this.runtime.terminatePod(
-          stringValue(current.metadata.uid) ?? "",
-          record(current.spec)?.terminationGracePeriodSeconds,
-          undefined,
-          signal,
-        );
+        await this.runtime.stopPod(stringValue(current.metadata.uid) ?? "", record(current.spec)?.terminationGracePeriodSeconds, signal);
       } catch (error) {
         failures.push(error);
         desiredPods.delete(key);
@@ -280,11 +275,12 @@ export class StaticPodManager {
   }
 
   private decodeSource(source: StaticPodSource): unknown[] {
-    const documents = parseAllDocuments(String(source.value), { uniqueKeys: true });
+    let documents: unknown[];
+    try { documents = parseGoYamlDocuments(String(source.value)); } catch (error) {
+      throw new Error(`${source.identity}: ${error instanceof Error ? error.message : "invalid YAML"}`, { cause: error });
+    }
     const values: unknown[] = [];
-    for (const document of documents) {
-      if (document.errors.length > 0) throw new Error(`${source.identity}: ${document.errors[0]?.message ?? "invalid YAML"}`);
-      const value = document.toJSON() as unknown;
+    for (const value of documents) {
       if (value === null || value === undefined) continue;
       const object = record(value);
       if (object?.kind === "Pod") {

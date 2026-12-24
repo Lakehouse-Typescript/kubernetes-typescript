@@ -65,7 +65,7 @@ export class WatchedObjects {
   }
 
   /** Replaces the objects of a resource with the first state of a new watch. The caller derives its state again. */
-  seed(resource: ResourceDefinition, changes: StoreChange[]): void {
+  seed(resource: ResourceDefinition, changes: StoreChange[], revision = changes[0]?.revision): void {
     const collection = this.collections.get(resource);
     if (collection === undefined) return;
     collection.objects = new Map();
@@ -74,7 +74,7 @@ export class WatchedObjects {
       if (typeof name === "string") collection.objects.set(watchedObjectKey(resource, object.metadata.namespace, name), object);
     }
     collection.items = undefined;
-    collection.revision = changes[0]?.revision;
+    collection.revision = revision;
     collection.state = "synced";
     // The new state contains the events of the old watch. An own write may be newer.
     this.queue = this.queue.filter((change) => change.resource !== resource || change.own && collection.objects.has(change.key));

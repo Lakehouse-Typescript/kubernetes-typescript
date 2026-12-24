@@ -1,13 +1,12 @@
 import { constants, type Stats } from "node:fs";
 import { chmod, chown, lchown, lstat, open, readdir, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
 
 // Absent from node:fs constants. An O_PATH handle pins an inode without opening it, so a FIFO cannot block and a device sees no open.
 const O_PATH = 0o10000000;
 const pinnedFlags = O_PATH | constants.O_NOFOLLOW;
 const metadataConcurrency = 8;
-// Every level holds a descriptor, and the tree belongs to the workload.
-const maxDepth = 512;
+// Every level holds a descriptor, and the tree belongs to the workload. Deeper trees also exceed the longest path of Linux.
+const maxDepth = 2_048;
 
 interface Walk {
   group: number;
@@ -48,7 +47,7 @@ async function applyToHandle(handle: FileHandle, info: Stats, walk: Walk): Promi
   await attempt(walk, () => chmod(path, groupMode(info, walk.readOnly)));
 }
 
-async function openPinned(path: string): Promise<FileHandle | undefined> {
+async function openPinned(path: string | Buffer): Promise<FileHandle | undefined> {
   try { return await open(path, pinnedFlags); }
   catch (error) {
     if (isMissing(error)) return undefined;
@@ -56,40 +55,50 @@ async function openPinned(path: string): Promise<FileHandle | undefined> {
   }
 }
 
-/** Applies ownership to one entry and returns the handle of a directory that still has to be walked. */
-async function applyToEntry(path: string, walk: Walk): Promise<FileHandle | undefined> {
+/** Applies ownership to one entry. Returns true for a directory, which still has to be walked. */
+async function applyToEntry(path: Buffer, walk: Walk): Promise<boolean> {
   let known: Stats;
   try { known = await lstat(path); }
   catch (error) {
-    if (isMissing(error)) return undefined;
+    if (isMissing(error)) return false;
     throw error;
   }
-  if (!known.isDirectory() && isApplied(known, walk)) return undefined;
+  if (known.isDirectory()) return true;
+  if (isApplied(known, walk)) return false;
   const handle = await openPinned(path);
-  if (handle === undefined) return undefined;
-  let descend = false;
+  if (handle === undefined) return false;
   try {
     // The entry can have been replaced since lstat, so only the pinned inode decides.
     const info = await handle.stat();
-    if (info.isDirectory()) descend = true;
-    else if (info.isSymbolicLink()) await attempt(walk, () => lchown(path, -1, walk.group));
+    if (info.isDirectory()) return true;
+    if (info.isSymbolicLink()) await attempt(walk, () => lchown(path, -1, walk.group));
     else await applyToHandle(handle, info, walk);
-  } finally { if (!descend) await handle.close(); }
-  return descend ? handle : undefined;
+    return false;
+  } finally { await handle.close(); }
 }
 
 async function applyToDirectory(directory: FileHandle, depth: number, walk: Walk): Promise<void> {
   if (depth > maxDepth) throw new Error(`volume directories are nested more than ${maxDepth} levels deep`);
   const path = pinnedPath(directory);
-  const names = await readdir(path);
-  for (let offset = 0; offset < names.length; offset += metadataConcurrency) {
-    const results = await Promise.allSettled(names.slice(offset, offset + metadataConcurrency)
-      .map((name) => applyToEntry(join(path, name), walk)));
-    const children = results.flatMap((result) => result.status === "fulfilled" && result.value !== undefined ? [result.value] : []);
-    try {
-      for (const result of results) if (result.status === "rejected") throw result.reason;
-      for (const child of children) await applyToDirectory(child, depth + 1, walk);
-    } finally { await Promise.all(children.map((child) => child.close())); }
+  // Names are bytes. One that is not valid UTF-8 cannot be opened again as a string.
+  const entries = (await readdir(path, { encoding: "buffer" })).map((name) => Buffer.concat([Buffer.from(path + "/"), name]));
+  for (let offset = 0; offset < entries.length; offset += metadataConcurrency) {
+    const batch = entries.slice(offset, offset + metadataConcurrency);
+    // All of them end before the descriptor in their path can be closed and reused.
+    const results = await Promise.allSettled(batch.map((entry) => applyToEntry(entry, walk)));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    for (const [index, entry] of batch.entries()) {
+      const result = results[index];
+      if (result?.status !== "fulfilled" || !result.value) continue;
+      const child = await openPinned(entry);
+      if (child === undefined) continue;
+      try {
+        // Only the pinned inode decides, as above.
+        const info = await child.stat();
+        if (info.isDirectory()) await applyToDirectory(child, depth + 1, walk);
+        else await applyToEntry(entry, walk);
+      } finally { await child.close(); }
+    }
   }
   await applyToHandle(directory, await directory.stat(), walk);
 }

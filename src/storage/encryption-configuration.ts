@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, type CipherGCMTypes } from "node:crypto";
-import { parse as parseYaml } from "yaml";
 import { KmsV2StorageTransformer } from "./kms-v2-transformer.js";
 import type { StorageValueTransformer } from "./storage-encryption.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 const encryptedMarker = Buffer.from("k8s:enc:", "utf8");
 const aesGcmPrefix = "k8s:enc:aesgcm:v1:";
@@ -311,7 +311,7 @@ export class EncryptionConfigurationTransformer implements StorageValueTransform
   static fromYaml(text: string, legacy?: StorageValueTransformer): EncryptionConfigurationTransformer {
     let value: unknown;
     try {
-      value = parseYaml(text) as unknown;
+      value = parseGoYamlConfiguration(text);
     } catch (error) {
       const detail = error instanceof Error ? ": " + error.message : "";
       throw new Error("could not parse encryption provider configuration" + detail, { cause: error });

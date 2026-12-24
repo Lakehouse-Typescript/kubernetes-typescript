@@ -8,7 +8,7 @@ export function openWatch(store: ObjectStore, options: WatchOptions, signal: Abo
 
 export interface WatchLoopCallbacks {
   onChange(change: StoreChange): Promise<void> | void;
-  onInitial?(changes: StoreChange[]): Promise<void> | void;
+  onInitial?(changes: StoreChange[], revision: string | undefined): Promise<void> | void;
   onReconnect?(): Promise<void> | void;
   onError(error: unknown): Promise<void> | void;
 }
@@ -35,7 +35,7 @@ export async function runWatchLoop(
         if (connected && callbacks.onReconnect !== undefined) await withAbortSignal(Promise.resolve(callbacks.onReconnect()), signal);
         connected = true;
         if (callbacks.onInitial !== undefined) {
-          await withAbortSignal(Promise.resolve(callbacks.onInitial(subscription.initial)), signal);
+          await withAbortSignal(Promise.resolve(callbacks.onInitial(subscription.initial, subscription.resourceVersion)), signal);
         } else {
           for (const change of subscription.initial) {
             if (signal.aborted) return;

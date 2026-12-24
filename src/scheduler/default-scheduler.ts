@@ -2192,6 +2192,8 @@ export class DefaultScheduler {
   private readonly dynamicResourceAllocator: DynamicResourceAllocator;
   private readonly volumeBindings: VolumeBindingTimeouts;
   private readonly volumeReservations = new Map<string, { candidate: CandidateNode; key: string }>();
+  // Pods that keep a place on a node until their volumes or devices are ready. No other Pod can preempt them until they are bound.
+  private readonly heldPods = new Set<string>();
   private readonly scoringRequests = new WeakMap<KubernetesObject, ResourceVector>();
   private readonly hostPortCache = new WeakMap<KubernetesObject, readonly HostPortReservation[]>();
   private readonly schedulingRequestCache = new WeakMap<KubernetesObject, ResourceVector>();
@@ -2274,7 +2276,14 @@ export class DefaultScheduler {
     const reservation = this.volumeReservations.get(identity);
     if (reservation === undefined) return;
     this.volumeReservations.delete(identity);
+    this.heldPods.delete(identity);
     this.roomReleased(identity, reservation.candidate.name);
+  }
+
+  private reservePlace(pod: KubernetesObject, candidate: CandidateNode, podResource: ResourceDefinition): void {
+    const identity = podIdentity(pod);
+    this.volumeReservations.set(identity, { candidate, key: watchedObjectKey(podResource, pod.metadata.namespace, pod.metadata.name ?? "") });
+    this.heldPods.add(identity);
   }
 
   // A Pod gave up a node before it was bound there. No watch reports that, but other Pods may wait for the room.
@@ -2688,8 +2697,8 @@ export class DefaultScheduler {
       await Promise.all(watched.map((resource) => runWatchLoop(this.store, {
         resource, includeInitialState: true, sharedEvents: true,
       }, signal, {
-        onInitial: (changes) => {
-          live.objects.seed(resource, changes);
+        onInitial: (changes, revision) => {
+          live.objects.seed(resource, changes, revision);
           live.snapshot = undefined;
           // Events may have been lost since the previous watch.
           backoff.reconnect();
@@ -2714,6 +2723,7 @@ export class DefaultScheduler {
     } finally {
       this.volumeBindings.close();
       this.volumeReservations.clear();
+      this.heldPods.clear();
       backoff.close();
       this.backoff = undefined;
       this.live = undefined;
@@ -2790,12 +2800,20 @@ export class DefaultScheduler {
       live.waiting.set(key, current);
       if (waited === undefined) live.arrivedPriority = Math.max(live.arrivedPriority, podPriority(current));
     } else live.waiting.delete(key);
+    let released: { identity: string; nodeName: string } | undefined;
     if (waited !== undefined) {
       const identity = podIdentity(waited), waiting = live.waiting.get(key);
       if (waiting === undefined || podIdentity(waiting) !== identity) {
         if (!this.genericWorkload || schedulingGroupKey(waited) === undefined) this.backoff?.forget(identity);
         this.volumeBindings.finish(identity);
+        const assumed = live.assumed.get(identity)?.name, held = this.heldPods.has(identity);
+        const nodeName = current !== undefined && podIdentity(current) === identity ? stringValue(record(current.spec)?.nodeName) : undefined;
+        // The Pod went away while its binding was under way, or was bound elsewhere.
+        if (assumed !== undefined && assumed !== nodeName) released = { identity, nodeName: assumed };
+        // Pods of higher priority can preempt it from now on.
+        else if (held && nodeName !== undefined && (this.genericWorkload || this.outrankedByWaiting(live, current))) released = { identity, nodeName };
         this.dropReservation(identity);
+        this.heldPods.delete(identity);
         live.reserved.delete(identity);
         live.assumed.delete(identity);
       } else {
@@ -2806,6 +2824,13 @@ export class DefaultScheduler {
       }
     }
     this.replacePod(live, snapshot, key, current);
+    if (released !== undefined) this.roomReleased(released.identity, released.nodeName);
+  }
+
+  private outrankedByWaiting(live: LiveState, pod: KubernetesObject | undefined): boolean {
+    const priority = pod === undefined ? Infinity : podPriority(pod);
+    for (const waiting of live.waiting.values()) if (podPriority(waiting) > priority) return true;
+    return false;
   }
 
   private replacePod(live: LiveState, snapshot: SchedulingSnapshot, key: string, next: KubernetesObject | undefined): void {
@@ -2958,6 +2983,7 @@ export class DefaultScheduler {
     const identities = new Set([...live.waiting.values()].map(podIdentity));
     this.volumeBindings.retain(identities);
     for (const identity of this.volumeReservations.keys()) if (!identities.has(identity)) this.dropReservation(identity);
+    for (const identity of this.heldPods) if (!identities.has(identity)) this.heldPods.delete(identity);
     if (!this.genericWorkload) this.backoff?.retain(identities);
   }
 
@@ -3292,6 +3318,10 @@ export class DefaultScheduler {
               .catch(this.onError);
           }
           throw error;
+        } finally {
+          // The Pod may have been deleted or bound during the attempt.
+          const current = live?.waiting.get(watchedObjectKey(live.resources.pods, pod.metadata.namespace, pod.metadata.name ?? ""));
+          if (live !== undefined && (current === undefined || podIdentity(current) !== identity)) this.backoff?.forget(identity);
         }
       } catch (error) {
         if (this.stopped()) return;
@@ -4287,6 +4317,21 @@ export class DefaultScheduler {
       this.backoff?.fail(identity, attempt, true);
       return;
     }
+    const mayPreempt = (this.onPreempt !== undefined || this.genericWorkload && this.onPreemptWorkload !== undefined) &&
+      record(pod.spec)?.preemptionPolicy !== "Never" && pluginEnabled(this.profileFor(pod).plugins, "postFilter", "DefaultPreemption");
+    if (candidates.length === 0 && mayPreempt && this.live?.busy === true && this.live.bindings.size > 0) {
+      // A Pod whose binding is under way is no victim yet. If its binding fails, its room is free without any preemption.
+      await this.settleBindings(this.live);
+      if (!await this.stillPending(pod)) {
+        this.backoff?.forget(identity);
+        return;
+      }
+      if (this.backoff?.helpedSince(attempt, { pod, plugins: rejections }) === true) {
+        rejections.clear();
+        failureCounts.clear();
+        candidates = await findCandidates(false, undefined, rejections, failureCounts);
+      }
+    }
     if (candidates.length === 0 && usesDevices &&
       await this.dynamicResourceAllocator.deallocateUnavailable(pod, dynamicResourceState, nodes)) {
       this.backoff?.fail(identity, attempt, true);
@@ -4296,15 +4341,10 @@ export class DefaultScheduler {
     if (candidates.length === 0) {
       this.backoff?.fail(identity, attempt, false, { pod, plugins: rejections });
       await this.recordSchedulingFailure(pod, schedulingFailureMessage(nodes.length, failureCounts));
-      const preemptionPolicy = stringValue(record(pod.spec)?.preemptionPolicy);
       const hasTerminatingVictim = nominatedNodeName !== undefined && !this.nodeUnresolvable(pod, nominatedNodeName, nodes) &&
         pods.some((candidate) => record(candidate.spec)?.nodeName === nominatedNodeName &&
           this.effectivePodPriority(candidate, planning) < podPriority(pod) && podTerminatingBySchedulerPreemption(candidate));
-      if ((this.onPreempt !== undefined || this.genericWorkload && this.onPreemptWorkload !== undefined) &&
-        preemptionPolicy !== "Never" && !hasTerminatingVictim &&
-        pluginEnabled(this.profileFor(pod).plugins, "postFilter", "DefaultPreemption")) {
-        // A Pod whose binding is under way is no victim yet, and its binding can still fail.
-        if (this.live?.busy === true) await this.settleBindings(this.live);
+      if (mayPreempt && !hasTerminatingVictim) {
         const preemption = await this.findPreemptionCandidate(pod, planning, disruptionBudgets);
         if (preemption !== undefined) {
           if (this.genericWorkload && this.onPreemptWorkload !== undefined) {
@@ -4685,7 +4725,6 @@ export class DefaultScheduler {
   ): Promise<boolean> {
     const podResource = this.registry.getByPlural("pods");
     const name = pod.metadata.name;
-    const namespace = pod.metadata.namespace;
     if (podResource === undefined || name === undefined) return false;
     const live = this.live?.busy === true ? this.live : undefined;
     const latest = await this.latestPod(pod);
@@ -4789,7 +4828,7 @@ export class DefaultScheduler {
     }
     if (!volumesReady) {
       this.volumeBindings.begin(podIdentity(pod), candidate.name, this.profileFor(latest).volumeBindingTimeoutSeconds ?? 600);
-      this.volumeReservations.set(podIdentity(pod), { candidate, key: watchedObjectKey(podResource, namespace, name) });
+      this.reservePlace(pod, candidate, podResource);
       return false;
     }
     this.volumeBindings.finish(podIdentity(pod));
@@ -4803,7 +4842,7 @@ export class DefaultScheduler {
       if (!ready) {
         // Waits like for volumes: the Pod keeps its place on the node while the drivers attach the devices.
         this.volumeBindings.begin(podIdentity(pod), candidate.name, seconds);
-        this.volumeReservations.set(podIdentity(pod), { candidate, key: watchedObjectKey(podResource, namespace, name) });
+        this.reservePlace(pod, candidate, podResource);
         if (plans.some((plan) => plan.allocation !== undefined)) {
           await this.eventRecorder.record(latest, this.profileFor(latest).schedulerName, "Normal", "BindingConditionsPending", "Scheduling",
             "waiting for binding conditions for device on node " + candidate.name).catch(this.onError);

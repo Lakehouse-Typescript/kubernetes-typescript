@@ -5,7 +5,7 @@ import { decodeJson, decodeYaml, duplicateFields } from "../src/api/request-deco
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { copyPlainObject } from "../src/util/clone.js";
-import { parseGoYaml } from "../src/util/go-yaml.js";
+import { parseGoYaml, parseGoYamlConfiguration, parseGoYamlDocuments } from "../src/util/go-yaml.js";
 
 const yaml = (text: string): unknown => parseGoYaml(text).value;
 
@@ -37,6 +37,15 @@ test("repeated YAML keys have the line of their value, inner maps first", () => 
   assert.deepEqual(repeated("a: 1\nb: {a: 1}\nc: [{a: 1}, {a: 2}]"), []);
 });
 
+test("configuration files and manifests are read like Go reads them, without repeated keys", () => {
+  assert.deepEqual(parseGoYamlConfiguration("mode: 0644\nenabled: yes"), { mode: 420, enabled: true });
+  assert.throws(() => parseGoYamlConfiguration("a: 1\na: 2"), /line 2: key "a" already set in map/);
+  assert.deepEqual(parseGoYamlDocuments("# first\n---\na: 0400\ntext: |\n  ---\n  b\n--- # second\nb: off\n---\n"),
+    [null, { a: 256, text: "---\nb\n" }, { b: false }, null]);
+  assert.deepEqual(parseGoYamlDocuments('{"a": 1}'), [{ a: 1 }]);
+  assert.throws(() => parseGoYamlDocuments("a: 1\n---\nb: ["));
+});
+
 test("repeated JSON fields are found where text looks like a field too", () => {
   const repeated = (text: string): string[] => duplicateFields(decodeJson(text, "Record"));
   assert.deepEqual(repeated('{"a":"x\\":y","b":{"c" : 1,"d":[{"e":1,"e":2}],"c":2}}'), ["b.d[0].e", "b.c"]);
@@ -56,6 +65,9 @@ test("hostile bodies are refused quickly", () => {
       assert.ok(process.cpuUsage(started).user < 5_000_000, text.slice(0, 8) + " must not hold up other requests");
     }
   }
+  const pairs = Array.from({ length: 1_000 }, (_, index) => `k${index}: ${index}`).join(", ");
+  assert.equal(Object.keys((decodeYaml(`a: {${pairs}}`, "Record") as { a: object }).a).length, 1_000);
+  assert.equal(Object.keys(decodeYaml(`{${pairs}}`, "Record") as object).length, 1_000, "a wide line is not a deep one");
   const nested = (depth: number): string => "[".repeat(depth) + "]".repeat(depth);
   assert.doesNotThrow(() => decodeJson(nested(256), "Record"));
   assert.throws(() => decodeJson(nested(258), "Ignore"), /nesting exceeds the limit/);

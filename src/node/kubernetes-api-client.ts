@@ -128,6 +128,15 @@ export class KubernetesApiClient {
     }, signal);
   }
 
+  async apply<T = KubernetesObject>(path: string, value: unknown, fieldManager: string, signal?: AbortSignal): Promise<T> {
+    const query = new URLSearchParams({ fieldManager });
+    return this.request<T>(path + "?" + query, {
+      method: "PATCH",
+      headers: { "content-type": "application/apply-patch+yaml" },
+      body: JSON.stringify(value),
+    }, signal);
+  }
+
   async patchStatus<T = KubernetesObject>(
     path: string,
     resourceVersion: string | undefined,

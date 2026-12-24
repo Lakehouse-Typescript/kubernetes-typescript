@@ -10,11 +10,11 @@ import { readFileSync, watchFile, unwatchFile, type Stats } from "node:fs";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { createSecureContext } from "node:tls";
 import type { ASTNode, ParseResult } from "@marcbachmann/cel-js";
-import { parse as parseYaml } from "yaml";
 import type { TokenAuthenticationResult, UserInfo } from "./authentication.js";
 import { OidcEgressHttpsAgent, OidcEgressSelector } from "./egress-selector.js";
 import { kubernetesCELEnvironment } from "../server/kubernetes-cel-environment.js";
 import { parseKubernetesExpression } from "../server/kubernetes-cel-expression.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 type JsonRecord = Record<string, unknown>;
 type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512";
@@ -403,7 +403,7 @@ function parseAuthenticationConfiguration(
   }
   let decoded: unknown;
   try {
-    decoded = parseYaml(source.toString("utf8"), { maxAliasCount: 50 });
+    decoded = parseGoYamlConfiguration(source.toString("utf8"));
   } catch (error) {
     const detail = error instanceof Error ? error.message : "invalid YAML";
     throw new Error("could not parse authentication configuration file " + configFile + ": " + detail, { cause: error });

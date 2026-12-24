@@ -80,7 +80,7 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
     },
     cri,
     podRuntime: {
-      async flexVolumesInUse() { return ["example.com/storage/pv"]; },
+      async volumesInUse() { return ["example.com/storage/pv"]; },
       setNodeStatusAddresses(addresses: unknown) { addressUpdates.push(addresses); },
     },
     deviceManager: { capacity: () => ({ capacity: { "example.com/device": "2" }, allocatable: { "example.com/device": "1" } }) },
@@ -95,7 +95,7 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
       runtimeStatus(): Promise<Record<string, unknown>>;
       listImages(): Promise<Record<string, unknown>>;
     };
-    podRuntime: { flexVolumesInUse(): Promise<string[]> };
+    podRuntime: { volumesInUse(): Promise<string[]> };
   };
 
   const signal = new AbortController().signal;
@@ -152,7 +152,7 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
       pid: { status: "False", reason: "KubeletHasSufficientPID", message: "PID capacity is available", active: false },
     }),
   });
-  agent.podRuntime.flexVolumesInUse = async () => [];
+  agent.podRuntime.volumesInUse = async () => [];
   await agent.writeNodeStatus(signal);
   const fallbackStatus = current.status as Record<string, unknown>;
   assert.deepEqual(fallbackStatus.images, []);
@@ -170,7 +170,7 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
   assert.equal(agent.nodeStatusReportDelayMs, 0);
 });
 
-test("NodeAgent serializes status refresh requests", async () => {
+test("status refreshes run one after another, and those that wait share one write", async () => {
   let releaseFirst!: () => void;
   let markFirstStarted!: () => void;
   const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
@@ -188,11 +188,12 @@ test("NodeAgent serializes status refresh requests", async () => {
   }) as unknown as { updateNodeStatus(signal: AbortSignal): Promise<void> };
   const signal = new AbortController().signal;
   const first = agent.updateNodeStatus(signal);
-  const second = agent.updateNodeStatus(signal);
   await firstStarted;
+  const waiting = [agent.updateNodeStatus(signal), agent.updateNodeStatus(signal), agent.updateNodeStatus(signal)];
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(writes, 1);
   releaseFirst();
-  await Promise.all([first, second]);
+  await Promise.all([first, ...waiting]);
   assert.equal(writes, 2);
 });
 

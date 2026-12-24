@@ -57,6 +57,7 @@ test("shared CSI stages survive concurrent recovery and cleanup", async () => {
     const prepared = await Promise.all([initial.prepare(pod("one")), initial.prepare(pod("two"))]);
     const target = prepared[0]!.volumes.get("data")!.path;
     assert.equal(published.size, 2);
+    assert.deepEqual(await initial.volumesInUse(), [], "this driver needs no attachment");
     const recovered = new PodVolumeManager(api, podDirectory, plugins, "node");
     leaveData = true;
     await assert.rejects(recovered.cleanupPod("one"));
@@ -116,8 +117,13 @@ test("CSI waits for a matching attachment and forwards its publish context", asy
       await assert.rejects(manager.prepare(pod), expected);
     }
     assert.equal(published.length, 0);
+    assert.deepEqual(await manager.volumesInUse(), []);
     state = "attached";
     assert.ok((await manager.prepare(pod)).volumes.has("data"));
+    // The attach controller must not detach what is mounted here, not even after a restart of the agent.
+    for (const agent of [manager, new PodVolumeManager(api, join(directory, "pods"), plugins, "node")]) {
+      assert.deepEqual(await agent.volumesInUse(), ["kubernetes.io/csi/example.csi^handle"]);
+    }
     assert.deepEqual(published[0]?.publish_context, { device: "/dev/test" });
     state = "inline";
     assert.ok((await manager.prepare(pod)).volumes.has("data"));
@@ -125,6 +131,7 @@ test("CSI waits for a matching attachment and forwards its publish context", asy
     assert.ok((await manager.prepare(pod)).volumes.has("data"));
     assert.equal(published.length, 3);
     await manager.cleanupPod("pod");
+    assert.deepEqual(await manager.volumesInUse(), []);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -278,4 +285,45 @@ test("CSI cleanup checks in-memory and persisted references to shared stages", a
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a volume is reported in use before it is mounted, and only then trusts its attachment", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "csi-reported-volume-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const steps: string[] = [];
+  let device = "/dev/old";
+  const attachment = csiAttachmentName("handle", "example.csi", "node");
+  const objects: Record<string, unknown> = {
+    persistentvolumeclaims: { metadata: { name: "claim", namespace: "ns", uid: "claim-uid" }, spec: { volumeName: "pv" } },
+    persistentvolumes: { metadata: { name: "pv" }, spec: { claimRef: { name: "claim", namespace: "ns", uid: "claim-uid" },
+      csi: { driver: "example.csi", volumeHandle: "handle" } } },
+    csidrivers: { metadata: { name: "example.csi" }, spec: {} },
+  };
+  const api = { async get(path: string) {
+    if (path.endsWith("/volumeattachments/" + attachment)) return { metadata: { name: attachment }, spec: { attacher: "example.csi", nodeName: "node",
+      source: { persistentVolumeName: "pv" } }, status: { attached: true, attachmentMetadata: { device } } };
+    return objects[path.split("/").at(-2)!];
+  } } as unknown as KubernetesApiClient;
+  const plugins = { getDriver: () => ({ supports: (capability: string) => capability === "STAGE_UNSTAGE_VOLUME",
+    async call(method: string, request: { publish_context?: { device?: string } }) {
+      steps.push(method + (request.publish_context?.device === undefined ? "" : " " + request.publish_context.device));
+      return {};
+    } }) } as unknown as CsiNodePluginManager;
+  const manager = new PodVolumeManager(api, join(directory, "pods"), plugins, "node");
+  let refuse = true;
+  manager.configureVolumesInUse(async () => {
+    steps.push("report " + (await manager.volumesInUse()).join());
+    if (refuse) throw new Error("the API server is away");
+    // The attachment was replaced while the Node did not report the volume yet.
+    device = "/dev/new";
+  });
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "ns", uid: "pod" },
+    spec: { containers: [{ name: "app" }], volumes: [{ name: "data", persistentVolumeClaim: { claimName: "claim" } }] } };
+  await assert.rejects(manager.prepare(pod), /the API server is away/);
+  assert.deepEqual(steps.splice(0), ["report kubernetes.io/csi/example.csi^handle"], "nothing is mounted without a report");
+  refuse = false;
+  await manager.prepare(pod);
+  assert.deepEqual(steps.splice(0), ["report kubernetes.io/csi/example.csi^handle", "NodeStageVolume /dev/new", "NodePublishVolume /dev/new"]);
+  await manager.prepare(pod);
+  assert.equal(steps.some((step) => step.startsWith("report")), false, "one report per Pod and volume is enough");
 });

@@ -62,7 +62,7 @@ function fixture() {
   } as unknown as KubernetesApiClient;
   const runtime = {
     async reconcile(pod: KubernetesObject) { reconciled.push(structuredClone(pod)); },
-    async terminatePod(uid: string) { terminated.push(uid); },
+    async stopPod(uid: string) { terminated.push(uid); },
   } as unknown as PodRuntimeReconciler;
   return { api, runtime, mirrors, reconciled, terminated, deletions };
 }
@@ -203,7 +203,7 @@ test("invalid static manifests leave the running Pod untouched", async () => {
       assert.equal(manager.getPods()[0]?.metadata.uid, uid);
     }
     await writeFile(file, "kind: Pod\nkind: Pod\n");
-    await assert.rejects(internal.syncOnce(signal), /unique/i);
+    await assert.rejects(internal.syncOnce(signal), /key "kind" already set in map/);
     assert.deepEqual(state.terminated, []);
   } finally {
     await rm(directory, { recursive: true, force: true });

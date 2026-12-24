@@ -85,6 +85,27 @@ When `port` is `0`, `server.address` reports the assigned TCP address after
 startup. `KubeApiServerOptions` and the `ObjectStore` contract are exported
 from their matching subpaths as well.
 
+### Embedded control plane
+
+Use `createCluster` to run the API server, scheduler and controllers together.
+Each cluster uses its own in-memory store by default and listens on an
+allocated loopback port.
+
+```ts
+import { createCluster } from "kubernetes-typescript";
+
+const cluster = await createCluster({ apiServer: { bearerToken: "local-token" } });
+console.log(cluster.server.address);
+await cluster.close();
+```
+
+Pass an `apiServer.store` to use another object store. The optional
+`environment` object configures control-plane components using the same
+settings as the CLI. Set `componentServers: true` to expose component health
+endpoints.
+
+The typed HTTP client is available from `kubernetes-typescript/client`.
+
 ### Recover a create after a connection interruption
 
 A timeout leaves the outcome open. The API server may have stored the object
@@ -114,6 +135,11 @@ before the recovery read.
 | `kubernetes-typescript-node` | Start node services for a worker. |
 | `kubernetes-typescript-proxy` | Start the Service proxy. |
 | `kubernetes-typescript-backup` | Save, verify, and restore etcd snapshots. |
+| `kubectl-typescript` | Discover, get, create, apply and delete resources, and check rollout status. |
+
+Configure `kubectl-typescript` with `KUBERNETES_API_URL` and
+`KUBERNETES_API_TOKEN`, or pass `--server` and `--token`. Run
+`kubectl-typescript --help` for commands and options.
 
 Run the first three commands with `--help` for a short usage message. Configure
 each service with environment variables described in the guides.

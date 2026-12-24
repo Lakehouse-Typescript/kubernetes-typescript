@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { parseDocument } from "yaml";
 import { record } from "../api/json.js";
 import { parseQuantityRatio, parseResourceQuantity } from "../scheduler/quantities.js";
 import { parseCgroupDriver, type CgroupDriver } from "./node-cgroups.js";
@@ -13,6 +12,7 @@ import { validateUserNamespaceIdsPerPod, type UserNamespaceConfiguration } from 
 import { SysctlAllowlist } from "./sysctl-allowlist.js";
 import type { MemoryQoSConfiguration } from "./memory-qos.js";
 import { clusterDnsAddresses } from "./pod-dns-config.js";
+import { parseGoYamlConfiguration } from "../util/go-yaml.js";
 
 export type ReservedResource = "cpu" | "memory" | "ephemeral-storage" | "pid";
 export type NodeReservations = Partial<Record<ReservedResource, string>>;
@@ -88,9 +88,11 @@ function reservationList(value: unknown, path: string): NodeReservations | undef
 }
 
 export function parseNodeKubeletConfiguration(source: string): NodeKubeletConfiguration {
-  const document = parseDocument(source, { uniqueKeys: true });
-  if (document.errors.length > 0) throw new Error(`invalid kubelet configuration: ${document.errors[0]?.message}`);
-  const config = record(document.toJS({ maxAliasCount: 0 }) as unknown);
+  let value: unknown;
+  try { value = parseGoYamlConfiguration(source); } catch (error) {
+    throw new Error(`invalid kubelet configuration: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  const config = record(value);
   if (config === undefined || config.apiVersion !== "kubelet.config.k8s.io/v1beta1" || config.kind !== "KubeletConfiguration") {
     throw new Error("node configuration must be a kubelet.config.k8s.io/v1beta1 KubeletConfiguration");
   }

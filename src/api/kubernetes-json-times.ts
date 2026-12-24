@@ -21,8 +21,11 @@ function timeCatalog(): TimeCatalog {
   return catalog ??= JSON.parse(readFileSync(new URL("../../upstream/v1.37/kubernetes-json-times.json", import.meta.url), "utf8")) as TimeCatalog;
 }
 
+// Nearly every time already has this form. The last days of a month take the longer way, since they may not exist.
+const normalTime = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|1\d|2[0-8])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\dZ$/;
+
 function jsonTime(value: unknown, micro: boolean): unknown {
-  if (typeof value !== "string") return value;
+  if (typeof value !== "string" || !micro && normalTime.test(value)) return value;
   const match = /^(.*?)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
   if (match === null) return value;
   const milliseconds = Date.parse((match[1] ?? "") + (match[3] ?? ""));

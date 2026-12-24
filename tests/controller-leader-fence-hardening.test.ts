@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import {
-  fenceBackingStore, fenceControllerStore, fenceWrite, LeadershipLostError, permanentLeadership, type Leadership,
+  ComponentLeadership, fenceBackingStore, fenceControllerStore, fenceWrite, LeadershipLostError, permanentLeadership, type Leadership,
 } from "../src/cluster/leader-fence.js";
 import { LeaseLeaderElection } from "../src/cluster/lease-leader-election.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
@@ -161,5 +161,21 @@ test("fenced stores keep the methods of the store they wrap", async () => {
     assert.deepEqual(await fenced.get(configMaps, "default", "one"), created);
     assert.equal((await fenced.list(configMaps)).items.length, 1);
     assert.equal(await fenced.currentRevision(), await store.currentRevision());
+  } finally { await store.close(); }
+});
+
+test("a component writes only between the start and the end of a term", async () => {
+  const store = new MemoryObjectStore(), leadership = new ComponentLeadership("kube-controller-manager");
+  const component = fenceControllerStore(store, leadership);
+  try {
+    await assert.rejects(component.create(configMaps, configMap("early")), /lease kube-controller-manager/);
+    let leading = true;
+    leadership.begin({ assertLeading: () => { if (!leading) throw new LeadershipLostError("first"); } });
+    await component.create(configMaps, configMap("first"));
+    leading = false;
+    await assert.rejects(component.create(configMaps, configMap("late")), LeadershipLostError);
+    leadership.begin(permanentLeadership);
+    await component.create(configMaps, configMap("second"));
+    assert.deepEqual((await store.list(configMaps, "default")).items.map((item) => item.metadata.name), ["first", "second"]);
   } finally { await store.close(); }
 });

@@ -179,6 +179,7 @@ function counterQuantityString(value: CounterQuantity): string | undefined {
 }
 
 const implicitDeviceClassResourcePrefix = "deviceclass.resource.kubernetes.io/";
+const claimProtectionFinalizer = "resource.kubernetes.io/delete-protection";
 const extendedResourceClaimAnnotation = "resource.kubernetes.io/extended-resource-claim";
 
 function isDraExtendedResourceName(name: string): boolean {
@@ -1097,6 +1098,12 @@ function claimSearch(claim: KubernetesObject, state: DynamicResourceAllocationSt
   return { claim, constraints, devices: new Set(), chosen: [] };
 }
 
+// A deleted claim stays until its devices are free. The resource claim controller removes the finalizer.
+function protectClaim(claim: KubernetesObject): void {
+  const finalizers = claim.metadata.finalizers ?? [];
+  if (!finalizers.includes(claimProtectionFinalizer)) claim.metadata.finalizers = [...finalizers, claimProtectionFinalizer];
+}
+
 function claimReservations(claim: KubernetesObject): RecordValue[] {
   return array(record(claim.status)?.reservedFor).map(record)
     .filter((reservation): reservation is RecordValue => reservation !== undefined);
@@ -1579,6 +1586,9 @@ export class DynamicResourceAllocator {
       if (claimName === undefined) throw new Error("ResourceClaim name is required for DRA allocation");
       const latest = await this.store.get(claimResource, objectNamespace(plan.claim), claimName);
       if (latest === undefined) throw new ApiError("Conflict", `ResourceClaim ${claimName} disappeared during scheduling`);
+      if (latest.metadata.deletionTimestamp !== undefined) {
+        throw new ApiError("Conflict", `ResourceClaim ${claimName} got deleted in the meantime`);
+      }
       const node = await this.store.get(nodeResource, undefined, plan.nodeName);
       if (node === undefined) throw new ApiError("Conflict", `Node ${plan.nodeName} disappeared during DRA allocation`);
       const status = record(latest.status) ?? {};
@@ -1603,6 +1613,7 @@ export class DynamicResourceAllocator {
       const resourceVersion = latest.metadata.resourceVersion;
       if (resourceVersion === undefined) throw new ApiError("Conflict", `ResourceClaim ${claimName} has no resourceVersion`);
       const updated = structuredClone(latest);
+      protectClaim(updated);
       updated.status = {
         ...status,
         allocation: { allocationTimestamp: now, ...existingAllocation ?? plan.allocation },
@@ -1633,6 +1644,7 @@ export class DynamicResourceAllocator {
           uid: randomUUID(),
           creationTimestamp: now,
           annotations: { [extendedResourceClaimAnnotation]: "true" },
+          finalizers: [claimProtectionFinalizer],
           ownerReferences: [{
             apiVersion: "v1",
             kind: "Pod",

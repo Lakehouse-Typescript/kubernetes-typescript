@@ -102,12 +102,17 @@ function reconcileRole(existing: KubernetesObject, entry: BootstrapEntry): void 
   }
 }
 
-async function reconcileEntry(store: ObjectStore, resource: ResourceDefinition, entry: BootstrapEntry): Promise<void> {
+async function reconcileEntry(
+  store: ObjectStore,
+  resource: ResourceDefinition,
+  entry: BootstrapEntry,
+  initial: { value: KubernetesObject | undefined },
+): Promise<void> {
   const { name, namespace } = entry.metadata;
   const binding = resource.kind === "ClusterRoleBinding" || resource.kind === "RoleBinding";
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const existing = await store.get(resource, namespace, name);
+      const existing = attempt === 0 ? initial.value : await store.get(resource, namespace, name);
       if (existing === undefined) {
         await store.create(resource, newObject(resource.kind, entry));
         return;
@@ -214,6 +219,34 @@ export async function bootstrapSystemRbac(store: ObjectStore, registry: Resource
   for (const kind of ["clusterRoles", "roles", "clusterRoleBindings", "roleBindings"] as const) {
     const resource = registry.getByPlural(resources[kind].plural, rbacGroup, "v1");
     if (resource === undefined) continue;
-    await parallelBatch(entries[kind].length, (index) => reconcileEntry(store, resource, entries[kind][index]!));
+    const key = (namespace: string | undefined, name: string | undefined) => JSON.stringify([namespace ?? "", name]);
+    // A single list supplies the initial versions. Conflicts still reload the individual object.
+    const existing = new Map((await store.list(resource)).items.map((object) =>
+      [key(object.metadata.namespace, object.metadata.name), object] as const));
+    const pending = [...entries[kind]];
+    const batchSize = store.preferredBootstrapBatchSize ?? 1;
+    const created = new Set<BootstrapEntry>();
+    if (batchSize > 1) {
+      const missing = pending.filter((entry) => !existing.has(key(entry.metadata.namespace, entry.metadata.name)));
+      for (let offset = 0; offset < missing.length; offset += batchSize) {
+        const batch = missing.slice(offset, offset + batchSize);
+        try {
+          await store.transact(batch.map((entry) => ({ type: "create", resource, object: newObject(resource.kind, entry) })));
+          for (const entry of batch) created.add(entry);
+        } catch (error) {
+          // Another server may have bootstrapped an object. Reconcile this batch individually.
+          if (!(error instanceof ApiError) ||
+            !["AlreadyExists", "Conflict", "RequestEntityTooLarge"].includes(error.reason) &&
+            !(error.reason === "ServiceUnavailable" &&
+              (error.message === "etcd cannot accept the request" ||
+                error.message === "etcd is unavailable: etcd cannot accept the request"))) throw error;
+        }
+      }
+    }
+    const remaining = pending.filter((entry) => !created.has(entry));
+    await parallelBatch(remaining.length, (index) => {
+      const entry = remaining[index]!;
+      return reconcileEntry(store, resource, entry, { value: existing.get(key(entry.metadata.namespace, entry.metadata.name)) });
+    });
   }
 }

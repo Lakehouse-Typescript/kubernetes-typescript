@@ -177,10 +177,11 @@ import {
 } from "./request-options.js";
 import { statusUpdateMetadata } from "../api/status-strategy.js";
 import { allowsCreateOnUpdate, allowsUnconditionalUpdate } from "./update-strategy.js";
+import { WatchEventEncodings } from "./watch-event-encodings.js";
 import { writeWatchChunk } from "./watch-response.js";
 import { writeJsonList, writeJsonListPages } from "./json-list-response.js";
 import { writeProtobufListPages } from "./protobuf-list-response.js";
-import { openStoreListSnapshot } from "../storage/list-snapshot.js";
+import { listCurrent, openStoreListSnapshot } from "../storage/list-snapshot.js";
 import { listWatchOptions } from "./list-watch-options.js";
 import { mergePodResizeFields, replacePodEphemeralContainers } from "./pod-update-validation.js";
 import { validateMirrorPodUpdate, validatePodEphemeralContainersUpdate, validatePodResize, validatePodResourcesImmutable, validatePodEphemeralContainersOnCreate, validatePodSpecUpdate } from "./pod-update-validation.js";
@@ -777,6 +778,21 @@ function watchEventFor(
   return undefined;
 }
 
+/**
+ * An object that storage refuses because of its size may still fit without its field ownership.
+ * Server-side apply, which passes no manager here, cannot do without it.
+ */
+async function retryWithoutManagedFields<T>(object: KubernetesObject, manager: unknown, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.reason !== "RequestEntityTooLarge" ||
+      manager === undefined || object.metadata.managedFields === undefined) throw error;
+    delete object.metadata.managedFields;
+    return write();
+  }
+}
+
 const kubernetesNameSuffixCharacters = "bcdfghjklmnpqrstvwxz2456789";
 const maximumGeneratedNameBaseLength = 58;
 const generatedNameSuffixLength = 5;
@@ -826,6 +842,7 @@ export class KubeApiServer {
   private readonly topologyAwareWorkloadScheduling: boolean;
   private readonly apiAudiences: string[];
   private readonly podBinder: PodBinder;
+  private readonly watchEncodings = new WatchEventEncodings();
   private readonly serviceAccountController: ServiceAccountController;
   private readonly embeddedServiceAccountController: boolean;
   private readonly serviceAccountAdmission: ServiceAccountAdmission;
@@ -4077,10 +4094,11 @@ export class KubeApiServer {
     if (resource.kind === "CustomResourceDefinition") {
       created = dryRun
         ? await this.assignPreviewMetadata(await this.definitionWithStatus(prepared))
-        : await this.refreshCustomResourceDefinition(await this.store.create(resource, prepared), false, false);
+        : await this.refreshCustomResourceDefinition(
+          await retryWithoutManagedFields(prepared, fieldManager, () => this.store.create(resource, prepared)), false, false);
     } else {
-      const storedObject = await this.objectForStorage(prepared, resource, route.namespace);
       const createStoredObject = async (): Promise<KubernetesObject> => {
+        const storedObject = await this.objectForStorage(prepared, resource, route.namespace);
         if (dryRun) {
           await this.resourceQuotaController.withNamespaceLock(route.namespace, () =>
             this.resourceQuotaController.admitWrite(resource, storedObject, undefined));
@@ -4094,7 +4112,7 @@ export class KubeApiServer {
           ? this.assignPreviewMetadata(prepared)
           : this.store.create(resource, storedObject, { ingressClassAdmissionApplied: true });
       };
-      created = await createStoredObject();
+      created = await retryWithoutManagedFields(prepared, fieldManager, createStoredObject);
     }
     const responseObject = await this.objectForRequest(created, resource, route.namespace);
     sendJson(response, 201, responseObject, {
@@ -4815,7 +4833,7 @@ export class KubeApiServer {
       return persistUpdate();
     };
     try {
-      return await commit();
+      return await retryWithoutManagedFields(prepared, fieldManager, commit);
     } catch (error) {
       const version = isRecord(value) && isRecord(value.metadata) ? value.metadata.resourceVersion : undefined;
       if (!(error instanceof ApiError) || error.reason !== "Conflict" || request.method === "PATCH" || retryAttempt >= 15 ||
@@ -5072,6 +5090,8 @@ export class KubeApiServer {
         includeInitialState,
         allowBookmarks,
         podNodeName,
+        // Selecting on the requested version converts the events first, so such a watch works on its own copies.
+        sharedEvents: !selectRequestedVersion,
       }, AbortSignal.any([opening.signal, this.definitionWatchAbort.signal]));
     } catch (error) {
       if (this.shuttingDown) throw new ApiError("ServiceUnavailable", "the API server is shutting down");
@@ -5182,6 +5202,22 @@ export class KubeApiServer {
         if (object !== undefined && !await writeWatchChunk(response, watchChunk(event.type, object), watchAbort.signal)) break;
       }
     };
+    // A table starts with its columns once per watch, so its events cannot be shared.
+    const sharesEncodings = !selectRequestedVersion && representation?.kind !== "Table";
+    const converts = resource.storageVersion !== undefined || isCoreEvent(resource) || builtinStorageVersion(resource) !== undefined;
+    const format = JSON.stringify([protobufWatch, representation]);
+    const sendLiveEvent = async (change: StoreChange): Promise<void> => {
+      const event = sharesEncodings ? watchEventFor(change, labels, fields) : undefined;
+      // An object that leaves the selection is sent as this watch last knew it.
+      if (!sharesEncodings || event !== undefined && event.object !== change.object) return sendEvents([change]);
+      if (event === undefined || response.writableEnded) return;
+      const chunk = await this.watchEncodings.get(event.object, resource, event.type + format, async () => {
+        const own = converts ? structuredClone(event.object) : event.object;
+        const [object] = await this.objectsForRequest([own], resource, route.namespace);
+        return Buffer.from(watchChunk(event.type, object));
+      });
+      await writeWatchChunk(response, chunk, watchAbort.signal);
+    };
     const writeInitialWatchEvents = async (): Promise<void> => {
       const initial: Array<StoreChange | undefined> = subscription.initial;
       subscription.initial = [];
@@ -5221,7 +5257,7 @@ export class KubeApiServer {
           if (allowBookmarks) await sendBookmark(change.revision);
           continue;
         }
-        await sendEvents([change]);
+        await sendLiveEvent(change);
       }
     } catch (error) {
       if (!response.writableEnded && !response.destroyed) {
@@ -5350,7 +5386,7 @@ export class KubeApiServer {
     const requestedPolicy = deletionPropagationPolicy(options);
     const labels = parseLabelSelector(url.searchParams.get("labelSelector"));
     const fields = parseFieldSelector(url.searchParams.get("fieldSelector"), resource);
-    const listed = await this.store.list(resource, route.namespace);
+    const listed = await listCurrent(this.store, resource, route.namespace);
     const items = listed.items;
     const candidates = (resource.customResourceDefinition !== undefined || isEventsV1(resource)) && (labels.length > 0 || fields.length > 0)
       ? await this.objectsForRequest(items, resource, route.namespace) : items;

@@ -1,3 +1,4 @@
+import { withAbortSignal } from "../storage/abortable.js";
 import { record, records } from "../api/json.js";
 import { availableParallelism, cpus, hostname, networkInterfaces, platform, release, arch, uptime, version as osVersion } from "node:os";
 import { isIP } from "node:net";
@@ -463,6 +464,7 @@ export class NodeAgent {
   private lastNodeCpuSample?: { observedAt: number; usageCoreNanoSeconds: bigint };
   private nodeShuttingDown = false;
   private nodeStatusUpdate = Promise.resolve();
+  private queuedNodeStatus?: Promise<void>;
   private lastNodeStatusReportAt?: number;
   private nodeStatusReportDelayMs = 0;
   private readonly pendingDeletedPods = new Map<string, unknown>();
@@ -695,6 +697,11 @@ export class NodeAgent {
 
   private async runUntilStopped(signal: AbortSignal): Promise<void> {
     this.runSignal = signal;
+    // Several Pods share an update, so the end of one of them must not cancel it.
+    this.podRuntime.configureVolumesInUse((podSignal) => {
+      const report = this.reportVolumesInUse(signal);
+      return podSignal === undefined ? report : withAbortSignal(report, podSignal);
+    });
     await this.podRuntime.initializeUserNamespaces();
     this.podRuntime.configureResourceHealth(this.resourceHealthOptions);
     const swap = await NodeSwap.create(this.swapConfig, readNodeMemoryStats(false), this.nodeDataRoot);
@@ -965,9 +972,25 @@ export class NodeAgent {
   }
 
   private updateNodeStatus(signal: AbortSignal): Promise<void> {
-    const task = this.nodeStatusUpdate.then(() => this.writeNodeStatus(signal));
+    // An update that has not started yet will include everything that is known now.
+    if (this.queuedNodeStatus !== undefined) return this.queuedNodeStatus;
+    const task = this.nodeStatusUpdate.then(() => {
+      this.queuedNodeStatus = undefined;
+      return this.writeNodeStatus(signal);
+    });
+    this.queuedNodeStatus = task;
     this.nodeStatusUpdate = task.catch(() => {});
     return task;
+  }
+
+  private async reportVolumesInUse(signal: AbortSignal): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.updateNodeStatus(signal); }
+      catch (error) {
+        // Controllers write to the Node as well.
+        if (!(error instanceof KubernetesApiError) || error.statusCode !== 409 || attempt >= 3) throw error;
+      }
+    }
   }
 
   private async writeNodeStatus(signal: AbortSignal): Promise<void> {
@@ -1056,7 +1079,7 @@ export class NodeAgent {
       thresholdReserve(nodeFsCapacity, nodeFsThreshold, "ephemeral-storage"));
     const nodeFsAllocatable = nodeFsCapacity === undefined ? undefined :
       allocatableAmount("ephemeral-storage", nodeFsCapacity, nodeFsReserve).toString();
-    const flexVolumesInUse = await this.podRuntime.flexVolumesInUse();
+    const volumesInUse = await this.podRuntime.volumesInUse();
     const status = {
       capacity: {
         cpu,
@@ -1094,7 +1117,7 @@ export class NodeAgent {
         architecture: nodeArchitecture(),
       },
       conditions,
-      ...(flexVolumesInUse.length > 0 || oldStatus.volumesInUse !== undefined ? { volumesInUse: flexVolumesInUse } : {}),
+      ...(volumesInUse.length > 0 || oldStatus.volumesInUse !== undefined ? { volumesInUse } : {}),
       ...(images === undefined ? {} : { images }),
       declaredFeatures: [
         ...(this.podLevelResizeEnabled ? ["InPlacePodLevelResourcesVerticalScaling"] : []),

@@ -127,7 +127,8 @@ export class SchedulingBackoff {
     this.events.length = 0;
   }
 
-  private helpedSince(eventVersion: number, context: SchedulingFailureContext | undefined): boolean {
+  /** Whether something happened since that version that may let the Pod fit. */
+  helpedSince(eventVersion: number, context: SchedulingFailureContext | undefined): boolean {
     const missed = this.eventVersion - eventVersion;
     if (missed > this.events.length) return true;
     for (let index = this.events.length - missed; index < this.events.length; index++) {

@@ -484,7 +484,7 @@ test("Pod volume setup passes FlexVolume secrets and completes a pending filesys
   try {
     const prepared = await manager.prepare(pod);
     assert.equal(prepared.volumes.get("data")?.kind, "flexVolume");
-    assert.deepEqual(await manager.flexVolumesInUse(), []);
+    assert.deepEqual(await manager.volumesInUse(), []);
     const mount = f.calls.find((call) => call.command === "mount")!;
     assert.equal((JSON.parse(mount.args[1]!) as Record<string, string>)["kubernetes.io/secret/password"], "c2VjcmV0");
     assert.deepEqual(patches[0], { allocatedResourceStatuses: { storage: "NodeResizeInProgress" } });
@@ -521,5 +521,26 @@ test("Pod volume setup expands a shared FlexVolume without rewriting its claim s
     assert.equal(prepared.volumes.get("data")?.kind, "flexVolume");
     assert.equal(patches, 0);
     assert.equal(f.calls.filter((call) => call.command === "expandfs").length, 1);
+  } finally { await f.cleanup(); }
+});
+
+test("an attachable FlexVolume is reported in use before the node looks for its device", async () => {
+  const f = await fixture(true);
+  const steps: string[] = [];
+  const pod: KubernetesObject = { apiVersion: "v1", kind: "Pod", metadata: { name: "web", namespace: "ns", uid: "pod-uid" },
+    spec: { volumes: [{ name: "data", flexVolume: { driver: driverName } }] } };
+  const api = { async get(path: string) {
+    assert.equal(path, "/api/v1/nodes/node");
+    steps.push("read node");
+    return { metadata: { name: "node" }, status: { volumesAttached: [] } };
+  } };
+  const manager = new PodVolumeManager(api as unknown as KubernetesApiClient, join(f.root, "pods"),
+    {} as CsiNodePluginManager, "node", false, undefined, undefined, undefined, undefined, undefined, f.mounter);
+  manager.configureVolumesInUse(async () => { steps.push("report " + (await manager.volumesInUse()).join()); });
+  try {
+    await assert.rejects(manager.prepare(pod), /waiting for attachment/);
+    assert.equal(steps.length, 2);
+    assert.match(steps[0]!, /^report .*example\.com\/storage/);
+    assert.equal(steps[1], "read node");
   } finally { await f.cleanup(); }
 });

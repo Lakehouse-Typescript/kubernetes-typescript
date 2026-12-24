@@ -107,6 +107,24 @@ test("Pod watch hubs skip older bookmarks and ignore pushes after closing", asyn
   assert.equal(hub.push({ type: "BOOKMARK", revision: "11" }), true);
 });
 
+test("a new subscriber learns the last complete revision before the events of an incomplete one", async () => {
+  const hub = new PodWatchHub(10n, () => undefined);
+  hub.push({ type: "ADDED", revision: "11", object: pod("a") });
+  hub.completeRevision("11");
+  // A transaction wrote two Pods at revision 12, and only one of them has arrived.
+  hub.push({ type: "MODIFIED", revision: "12", object: pod("a", "two"), previous: pod("a") });
+  const late = hub.subscribe(options("a", { allowBookmarks: true, bookmarkCompleteRevisions: true }), 10n)!;
+  const events = late.events[Symbol.asyncIterator]();
+  const next = async (): Promise<string> => {
+    const { value } = await events.next() as { value: StoreWatchEvent };
+    return `${value.type} ${value.revision}`;
+  };
+  assert.deepEqual([await next(), await next(), await next()], ["ADDED 11", "BOOKMARK 11", "MODIFIED 12"]);
+  hub.completeRevision("12");
+  assert.equal(await next(), "BOOKMARK 12");
+  hub.close();
+});
+
 test("a slow Pod bookmark subscriber fails when its queue is full", async () => {
   const hub = new PodWatchHub(0n, () => {});
   const watch = hub.subscribe(options("a", { allowBookmarks: true }), 0n)!;

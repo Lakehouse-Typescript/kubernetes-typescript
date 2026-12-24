@@ -36,3 +36,13 @@ cannot be deleted, and namespaces have no collection delete.
 Ordinary updates can supply decodable managed fields or clear ownership with
 an empty list. Live ownership is the fallback for updates and the source for
 subresource writes.
+
+Server-side apply follows the Kubernetes field manager. The first apply to an
+object without ownership records the existing fields under `before-first-apply`,
+and an object keeps at most ten separate update entries; older ones are merged.
+Fields that an earlier `kubectl apply` set move to the new manager when a client
+switches to server-side apply. Applying the same configuration again leaves the
+object and its `resourceVersion` unchanged.
+
+An object that fits into storage only without its managed fields is stored
+without them. Server-side apply returns HTTP 413 in that case.

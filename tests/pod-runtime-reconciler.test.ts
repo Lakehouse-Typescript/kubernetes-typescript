@@ -128,6 +128,7 @@ test("short graceful termination runs preStop and preserves the minimum shutdown
       { name: "web", lifecycle: { preStop: { exec: { command: ["true"] } } } },
     ] };
     const instance = Object.assign(Object.create(PodRuntimeReconciler.prototype) as object, {
+      stoppingPods: new Set(),
       activePods: new Map([["uid", current]]), hostIp: "192.0.2.1", hostIps: ["192.0.2.1"],
       probeStates: new Map(), retryStates: new Map(), csiVolumeReportsByPod: new Map(), volumeSetupFailures: new Map(),
       cri: {
