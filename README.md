@@ -160,6 +160,20 @@ Start with the [guide index](docs/index.md) or open a topic directly:
 - [Current implementation](docs/implementation.md) — see implemented behavior.
 - [Roadmap](ROADMAP.md) — review planned work.
 
+## Recover a slow watch
+
+With `maxBufferedEvents: 100`, a consumer that stops reading while its queue
+is full can receive `Gone` (HTTP 410). Treat that as a request for a fresh
+snapshot. For example, a controller that last applied version `120` can
+recover with these steps.
+
+1. List the same namespace with the same selectors and reconcile the entire list, including removals.
+2. Save the list's `metadata.resourceVersion`, for example `"154"`.
+3. Open the replacement watch with `resourceVersion: "154"`. Save subsequent versions after applying each event.
+
+For a transport interruption, resume from the last applied version first.
+Treat versions as opaque strings. A `Gone` response takes you back to the list step.
+
 ## Development
 
 Use Node.js 22.13.0 or newer, then run:
