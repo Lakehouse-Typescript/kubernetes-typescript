@@ -1,5 +1,7 @@
 # Kubernetes TypeScript
 
+Node.js 22.13.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 A Kubernetes-compatible control plane and node agent written in TypeScript.
 Built-in APIs target Kubernetes v1.37.
 
@@ -65,6 +67,9 @@ describes these settings and API server TLS.
 
 Applications can start the API server and use the in-memory object store
 through supported package entry points:
+
+Save this as `example.mts` and run `node --experimental-strip-types example.mts`.
+The server prints its temporary loopback address and then closes.
 
 ```ts
 import { startApiServer } from "kubernetes-typescript/server";
@@ -173,3 +178,6 @@ checks.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/kubernetes-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

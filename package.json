@@ -2,12 +2,23 @@
   "name": "kubernetes-typescript",
   "version": "0.4.0",
   "license": "Apache-2.0",
-  "description": "A Kubernetes-compatible cluster implementation in TypeScript",
+  "description": "Run a Kubernetes-compatible cluster in TypeScript with a control plane and worker nodes.",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/kubernetes-typescript/issues"
+  },
+  "keywords": [
+    "kubernetes",
+    "orchestration",
+    "containers",
+    "typescript",
+    "k8s",
+    "control-plane"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/kubernetes-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/kubernetes-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/kubernetes-typescript",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -48,6 +59,7 @@
     "upstream/gnostic",
     "upstream/v1.36",
     "upstream/v1.37",
+    "!upstream/v1.37/conformance.json",
     "README.md",
     "CHANGELOG.md",
     "ROADMAP.md",
@@ -55,7 +67,7 @@
   ],
   "scripts": {
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false",
     "start": "node dist/cli.js",
     "start:node": "node dist/node/main.js",
     "start:proxy": "node dist/node/service-proxy-main.js",
