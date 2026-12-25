@@ -174,6 +174,14 @@ recover with these steps.
 For a transport interruption, resume from the last applied version first.
 Treat versions as opaque strings. A `Gone` response takes you back to the list step.
 
+## Own an embedded cluster
+
+Use `createCluster` from `kubernetes-typescript` for a cluster with background
+controllers and scheduling. Its promise resolves to a `ClusterHandle`. Pass that
+type to helpers that use `cluster.server` and call `await cluster.close()` in
+the owner's `finally` block. For an API-only test, use `kubernetes-typescript/server`
+and close the API server directly.
+
 ## Development
 
 Use Node.js 22.13.0 or newer, then run:

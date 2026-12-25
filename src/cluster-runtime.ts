@@ -67,7 +67,10 @@ export interface ClusterOptions {
   componentServers?: boolean;
 }
 
-export function createCluster(options: ClusterOptions = {}) {
+/** A running embedded cluster. Its owner closes the cluster and its component servers together. */
+export type ClusterHandle = Awaited<ReturnType<typeof startCluster>>;
+
+export function createCluster(options: ClusterOptions = {}): Promise<ClusterHandle> {
   return startCluster(options);
 }
 
