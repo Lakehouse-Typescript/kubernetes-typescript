@@ -5,8 +5,8 @@ Node.js 22.13.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 A Kubernetes-compatible control plane and node agent written in TypeScript.
 Built-in APIs target Kubernetes v1.37.
 
-[Quick start](#quick-start) · [Commands](#commands) · [Guides](#guides) ·
-[Development](#development) · [Changelog](CHANGELOG.md) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Commands](#commands) · [Guides](#guides) ·
+[Development](#development) · [License](#license)
 
 ## Quick start
 

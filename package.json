@@ -61,7 +61,6 @@
     "upstream/v1.37",
     "!upstream/v1.37/conformance.json",
     "README.md",
-    "CHANGELOG.md",
     "ROADMAP.md",
     "LICENSE"
   ],
