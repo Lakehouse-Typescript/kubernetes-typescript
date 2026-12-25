@@ -48,3 +48,27 @@ List every etcd member in `ETCD_ENDPOINTS`. The API server prefers members that 
 Etcd watch streams stay open while resources are idle and close when the caller cancels. After an interruption, a watch resumes after the last event it delivered, without missing or repeating events. When compaction has removed those events, clients receive HTTP 410 and relist. Start etcd with `--watch-progress-notify-interval=60s` to keep quiet watches ahead of compaction and to send clients regular bookmarks. The etcd default is ten minutes, which is longer than the default compaction interval.
 
 If a connection fails after a write was sent, the API server reads the object back to learn whether etcd applied it. It repeats a write only when that cannot apply it twice. When the result cannot be determined, the request returns HTTP 504. Read the object before trying again.
+
+## Reconciling an uncertain write
+
+A leader change or disconnect can interrupt the response after a write
+commits. After a timeout, HTTP 504, or a lost connection, read the object
+by namespace and name and compare it with the intended state.
+
+- **Create.** Pick a stable `metadata.name` and include an operation ID in
+  an annotation. A matching ID and desired fields confirm the result. If
+  the name is free and creation is still needed, retry with the same name
+  and ID. On `AlreadyExists`, read and compare again. For `generateName`,
+  use a unique operation label to find existing results before retrying.
+- **Update.** Check `metadata.uid` to identify the original object. If the
+  desired fields are present, the operation is complete. Otherwise, merge
+  the intended change into the latest state and use its
+  `metadata.resourceVersion` for the next update. Reconcile again on conflict.
+- **Delete.** A missing object or a different UID confirms that the original
+  object is gone. A `deletionTimestamp` signals deletion in progress. When
+  retrying, set `DeleteOptions.preconditions.uid` to the original UID and
+  include `resourceVersion` when the operation depends on a specific version.
+
+Bound retries by an attempt limit and a deadline. Use exponential backoff
+with jitter between reads and surface unresolved identity or ownership
+conflicts to the caller.

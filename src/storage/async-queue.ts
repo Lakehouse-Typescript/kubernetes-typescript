@@ -1,5 +1,5 @@
 export class AsyncQueue<T> implements AsyncIterable<T> {
-  private static readonly maxBufferedEvents = 4_096;
+  private readonly maxBufferedEvents: number;
   private readonly values: Array<{ value: T; bytes: number } | undefined> = [];
   private first = 0;
   private size = 0;
@@ -12,10 +12,16 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
   private failure: unknown;
 
   constructor(private readonly options: {
+    maxBufferedEvents?: number;
     maxBufferedBytes?: number;
     sizeOf?: (value: T) => number;
     copy?: (value: T) => T;
-  } = {}) {}
+  } = {}) {
+    this.maxBufferedEvents = options.maxBufferedEvents ?? 4_096;
+  }
+
+  get queuedEvents(): number { return this.size; }
+  get queuedBytes(): number { return this.bufferedBytes; }
 
   push(value: T): boolean {
     if (this.ended) return false;
@@ -24,10 +30,10 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
       waiter.resolve({ value, done: false });
       return true;
     }
-    if (this.size >= AsyncQueue.maxBufferedEvents) return false;
+    if (this.size >= this.maxBufferedEvents) return false;
     const bytes = this.options.sizeOf?.(value) ?? 0;
     if (!Number.isFinite(bytes) || bytes < 0 || this.bufferedBytes + bytes > (this.options.maxBufferedBytes ?? Infinity)) return false;
-    this.values[(this.first + this.size) % AsyncQueue.maxBufferedEvents] = { value, bytes };
+    this.values[(this.first + this.size) % this.maxBufferedEvents] = { value, bytes };
     this.bufferedBytes += bytes;
     this.size++;
     return true;
@@ -52,7 +58,7 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
         if (this.size > 0) {
           const entry = this.values[this.first]!;
           this.values[this.first] = undefined;
-          this.first = (this.first + 1) % AsyncQueue.maxBufferedEvents;
+          this.first = (this.first + 1) % this.maxBufferedEvents;
           this.size--;
           this.bufferedBytes -= entry.bytes;
           if (this.size === 0) {

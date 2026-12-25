@@ -1,3 +1,4 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
@@ -6,7 +7,7 @@ import { cloneIncomingObject, cloneStoredObject } from "./clone-stored-object.js
 import { storageResourceKey } from "./resource-key.js";
 import { averageSerializedObjectSize, clonePageObject, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
 import { mapInSlices } from "./map-in-slices.js";
-import { createWatchQueue } from "./watch-queue.js";
+import { copyWatchEvent, createWatchQueue, type WatchQueueLimits } from "./watch-queue.js";
 import type { AsyncQueue } from "./async-queue.js";
 import { defaultEventTtlSeconds, eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
 import { EventExpirationQueue } from "./event-expiration-queue.js";
@@ -34,9 +35,16 @@ interface HistoryEntry {
   bytes: number;
 }
 
+interface ReplayCursor {
+  next: number;
+  end: number;
+  started: number;
+}
+
 class ChangeHistory {
   private readonly entries: Array<HistoryEntry | undefined> = [];
   private first = 0;
+  private evicted = 0;
   private count = 0;
   private bytes = 0;
 
@@ -63,6 +71,18 @@ class ChangeHistory {
     return start;
   }
 
+  // Absolute positions survive ring rotation and distinguish changes that
+  // share one transaction revision. The cursor holds no object references.
+  replayAfter(revision: bigint): ReplayCursor | undefined {
+    const index = this.firstAfter(revision);
+    if (index === this.count) return undefined;
+    return { next: this.evicted + index, end: this.evicted + this.count, started: performance.now() };
+  }
+
+  read(cursor: ReplayCursor): HistoryEntry | undefined {
+    return this.at(cursor.next++ - this.evicted);
+  }
+
   push(change: StoreChange, collection: string): StoreChange | undefined {
     if (this.limit === 0 || this.byteLimit === 0) return change;
     const bytes = storedChangeByteSize(change);
@@ -74,6 +94,7 @@ class ChangeHistory {
       this.entries[this.first] = undefined;
       this.first = (this.first + 1) % this.limit;
       this.count--;
+      this.evicted++;
     }
     if (this.limit === 0 || bytes > this.byteLimit) return change;
     this.entries[(this.first + this.count) % this.limit] = { change, collection, bytes };
@@ -119,6 +140,8 @@ interface StoreWatcher {
   projectedObjectsOwned?: boolean;
   podNodeName?: string;
   queue: AsyncQueue<StoreWatchEvent>;
+  replay?: ReplayCursor;
+  failure?: unknown;
   allowBookmarks: boolean;
 }
 
@@ -135,13 +158,27 @@ function sameScope(
   return namespace === undefined || object.metadata.namespace === namespace;
 }
 
+export interface MemoryWatchMetrics {
+  activeWatchers: number;
+  bufferedEvents: number;
+  bufferedBytes: number;
+  pendingHistoryEntries: number;
+  replayedEvents: number;
+  completedReplays: number;
+  replaySeconds: number;
+  overflows: number;
+  expired: number;
+}
+
 export class MemoryObjectStore implements ObjectStore {
+  private readonly watchTotals = { replayedEvents: 0, completedReplays: 0, replaySeconds: 0, overflows: 0, expired: 0 };
   private readonly collections = new Map<string, MemoryCollection>();
   private readonly watchers = new Set<StoreWatcher>();
   private readonly completionWatchers = new Set<StoreWatcher>();
   private readonly watchersByResource = new Map<string, Set<StoreWatcher>>();
   private readonly podWatchersByNode = new Map<string, Set<StoreWatcher>>();
   private readonly history: ChangeHistory;
+  private readonly watchQueueLimits: WatchQueueLimits;
   private readonly rewinds = new Map<string, Rewind>();
   private readonly eventExpirations = new EventExpirationQueue();
   private eventExpirationTimer?: NodeJS.Timeout;
@@ -152,9 +189,32 @@ export class MemoryObjectStore implements ObjectStore {
   private revision = 0n;
   private compactedRevision = 0n;
 
-  constructor(historyLimit = 10_000, private readonly eventTtlSeconds = defaultEventTtlSeconds, historyByteLimit = 64 * 1024 * 1024) {
+  constructor(
+    historyLimit = 10_000,
+    private readonly eventTtlSeconds = defaultEventTtlSeconds,
+    historyByteLimit = 64 * 1024 * 1024,
+    watchQueueLimits: WatchQueueLimits = {},
+  ) {
+    const { maxBufferedEvents, maxBufferedBytes } = watchQueueLimits;
+    for (const [name, limit] of Object.entries({ maxBufferedEvents, maxBufferedBytes })) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+        throw new RangeError(`${name} must be a positive integer`);
+      }
+    }
+    this.watchQueueLimits = { maxBufferedEvents, maxBufferedBytes };
     this.history = new ChangeHistory(historyLimit, historyByteLimit);
     validateEventTtlSeconds(eventTtlSeconds);
+  }
+
+  /** Aggregate queue gauges at scrape time, keeping writes independent of the number of idle watchers. */
+  watchMetrics(): MemoryWatchMetrics {
+    let bufferedEvents = 0, bufferedBytes = 0, pendingHistoryEntries = 0;
+    for (const { queue, replay } of this.watchers) {
+      bufferedEvents += queue.queuedEvents;
+      bufferedBytes += queue.queuedBytes;
+      if (replay !== undefined) pendingHistoryEntries += replay.end - replay.next;
+    }
+    return { activeWatchers: this.watchers.size, bufferedEvents, bufferedBytes, pendingHistoryEntries, ...this.watchTotals };
   }
 
   async close(): Promise<void> {
@@ -482,7 +542,8 @@ export class MemoryObjectStore implements ObjectStore {
     validatePodNodeSelector(options.resource, options.podNodeName);
     validateWatchProjection(options);
     const fields = options.metadataFields === undefined ? undefined : [...options.metadataFields];
-    const queue = createWatchQueue(fields === undefined && options.projectLiveChange === undefined && options.sharedEvents !== true);
+    const copyEvents = fields === undefined && options.projectLiveChange === undefined && options.sharedEvents !== true;
+    const queue = createWatchQueue(copyEvents, this.watchQueueLimits);
     const watcher: StoreWatcher = {
       resourceKey: resourceKey(options.resource),
       namespace: options.namespace,
@@ -552,23 +613,52 @@ export class MemoryObjectStore implements ObjectStore {
       }
       watchResourceVersion = requested.toString();
       if (requested < this.compactedRevision) {
+        this.watchTotals.expired++;
         this.closeWatcher(watcher);
         throw resourceExpired("requested resourceVersion is older than the retained watch history");
       }
-      for (let index = this.history.firstAfter(requested); index < this.history.length; index++) {
-        const entry = this.history.at(index);
-        if (entry?.collection === watcher.resourceKey && sameScope(entry.change.object, options.namespace)) {
-          this.enqueueChange(watcher, entry.change);
-        }
-      }
+      // Registration and this cutoff are synchronous. Later publications
+      // enter only the live queue, even before the first call to next().
+      watcher.replay = this.history.replayAfter(requested);
     }
 
     return {
       initial,
       resourceVersion: watchResourceVersion,
-      events: queue,
+      events: watcher.replay === undefined ? queue : this.replayEvents(watcher, watcher.replay, copyEvents),
       close: () => this.closeWatcher(watcher),
     };
+  }
+
+  private async *replayEvents(watcher: StoreWatcher, cursor: ReplayCursor, copyEvents: boolean): AsyncGenerator<StoreWatchEvent> {
+    try {
+      let scanned = 0;
+      while (cursor.next < cursor.end) {
+        // Sparse selectors can scan many entries without yielding an event.
+        if (++scanned % 256 === 0) await nextTurn();
+        if (watcher.failure !== undefined) throw watcher.failure;
+        if (!this.watchers.has(watcher)) return;
+        const entry = this.history.read(cursor);
+        if (entry === undefined) {
+          this.watchTotals.expired++;
+          throw resourceExpired("the watch fell behind the retained history; relist the resource");
+        }
+        const event = entry.collection === watcher.resourceKey && sameScope(entry.change.object, watcher.namespace)
+          ? this.watchChange(watcher, entry.change) : undefined;
+        if (cursor.next === cursor.end) {
+          watcher.replay = undefined;
+          this.watchTotals.completedReplays++;
+          this.watchTotals.replaySeconds += (performance.now() - cursor.started) / 1_000;
+        }
+        if (event !== undefined) {
+          this.watchTotals.replayedEvents++;
+          yield copyEvents ? copyWatchEvent(event) : event;
+        }
+      }
+      yield* watcher.queue;
+    } finally {
+      this.closeWatcher(watcher);
+    }
   }
 
   private nextChange(
@@ -622,31 +712,32 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   private enqueueChange(watcher: StoreWatcher, change: StoreChange): void {
+    try {
+      const event = this.watchChange(watcher, change);
+      if (event !== undefined) this.enqueueEvent(watcher, event);
+    } catch (error) {
+      this.closeWatcher(watcher, error);
+    }
+  }
+
+  private watchChange(watcher: StoreWatcher, change: StoreChange): StoreChange | undefined {
     if (!watchMatchesPodNode(change, watcher.podNodeName)) return;
     if (watcher.projectLiveChange !== undefined) {
-      try {
-        const projected = projectWatchChange(change, watcher.projectLiveChange, watcher.projectedObjectsOwned === true, watcher.podNodeName);
-        if (projected !== undefined) this.enqueueEvent(watcher, projected);
-      } catch (error) { watcher.queue.fail(error); this.closeWatcher(watcher); }
-      return;
+      return projectWatchChange(change, watcher.projectLiveChange, watcher.projectedObjectsOwned === true, watcher.podNodeName);
     }
     const fields = watcher.metadataFields;
     if (watcher.metadataChangesOnly && !watchMetadataChanged(change, fields)) return;
-    if (fields === undefined) {
-      this.enqueueEvent(watcher, change);
-      return;
-    }
-    // Keep only projected data in slow watch queues.
-    this.enqueueEvent(watcher, {
+    if (fields === undefined) return change;
+    return {
       type: change.type, revision: change.revision, object: projectObjectMetadata(change.object, fields),
       ...(change.previous === undefined ? {} : { previous: projectObjectMetadata(change.previous, fields) }),
-    });
+    };
   }
 
   private enqueueEvent(watcher: StoreWatcher, event: StoreWatchEvent): void {
     if (watcher.queue.push(event)) return;
-    watcher.queue.fail(new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource"));
-    this.closeWatcher(watcher);
+    this.watchTotals.overflows++;
+    this.closeWatcher(watcher, new ApiError("Gone", "watch consumer fell behind; reconnect and relist the resource"));
   }
 
   private cancelEventExpiration(key: string): void {
@@ -973,7 +1064,7 @@ export class MemoryObjectStore implements ObjectStore {
     return { revision: requested.toString(), items, more: totalCount > options.limit, totalCount };
   }
 
-  private closeWatcher(watcher: StoreWatcher): void {
+  private closeWatcher(watcher: StoreWatcher, error?: unknown): void {
     if (!this.watchers.delete(watcher)) return;
     this.completionWatchers.delete(watcher);
     const watchers = watcher.podNodeName === undefined ? this.watchersByResource : this.podWatchersByNode;
@@ -981,7 +1072,11 @@ export class MemoryObjectStore implements ObjectStore {
     const matchingWatchers = watchers.get(key);
     matchingWatchers?.delete(watcher);
     if (matchingWatchers?.size === 0) watchers.delete(key);
-    watcher.queue.close();
+    if (error === undefined) watcher.queue.close();
+    else {
+      watcher.failure = error;
+      watcher.queue.fail(error);
+    }
     if (watcher.allowBookmarks) this.bookmarkWatchers--;
     if (this.bookmarkTimer !== undefined && this.bookmarkWatchers === 0) {
       clearInterval(this.bookmarkTimer);

@@ -6,6 +6,24 @@ import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 import type { StoreChange, WatchSubscription } from "../src/storage/object-store.js";
 
+function watchReader(response: Response) {
+  const reader = response.body?.getReader();
+  assert.ok(reader);
+  const decoder = new TextDecoder();
+  let pending = "";
+  return async (): Promise<{ type: string; object: KubernetesObject }> => {
+    while (!pending.includes("\n")) {
+      const part = await reader.read();
+      assert.equal(part.done, false);
+      pending += decoder.decode(part.value, { stream: true });
+    }
+    const end = pending.indexOf("\n");
+    const event = JSON.parse(pending.slice(0, end)) as { type: string; object: KubernetesObject };
+    pending = pending.slice(end + 1);
+    return event;
+  };
+}
+
 test("initial API watch batches conversion and releases the snapshot before the bookmark", { timeout: 60_000 }, async () => {
   const registry = new ResourceRegistry();
   const resource = registry.getByPlural("configmaps", "", "v1");
@@ -50,21 +68,7 @@ test("initial API watch batches conversion and releases the snapshot before the 
       headers: { authorization: "Bearer admin-token" }, signal: controller.signal,
     });
     assert.equal(response.status, 200);
-    const reader = response.body?.getReader();
-    assert.ok(reader);
-    const decoder = new TextDecoder();
-    let pending = "";
-    const nextEvent = async (): Promise<{ type: string; object: KubernetesObject }> => {
-      while (!pending.includes("\n")) {
-        const part = await reader.read();
-        assert.equal(part.done, false);
-        pending += decoder.decode(part.value, { stream: true });
-      }
-      const end = pending.indexOf("\n");
-      const event = JSON.parse(pending.slice(0, end)) as { type: string; object: KubernetesObject };
-      pending = pending.slice(end + 1);
-      return event;
-    };
+    const nextEvent = watchReader(response);
     for (let i = 0; i < 150; i++) {
       const event = await nextEvent();
       assert.equal(event.type, "ADDED");
@@ -80,6 +84,47 @@ test("initial API watch batches conversion and releases the snapshot before the 
     const live = await nextEvent();
     assert.equal(live.type, "ADDED");
     assert.equal(live.object.metadata.name, "new");
+  } finally {
+    controller.abort();
+    await server.close();
+    await store.close();
+  }
+});
+
+test("HTTP watch filters a large replay and continues live with memory watch metrics", { timeout: 30_000 }, async () => {
+  const registry = new ResourceRegistry();
+  const resource = registry.getByPlural("configmaps")!;
+  const store = new MemoryObjectStore(10_000);
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token", shutdownGracePeriodMs: 0 });
+  const controller = new AbortController();
+  const headers = { authorization: "Bearer admin-token" };
+  const create = (name: string, app: string) => store.create(resource, {
+    apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace: "default", labels: { app } },
+  });
+  try {
+    await server.listen();
+    const base = `http://127.0.0.1:${server.address!.port}`;
+    const start = await create("before", "keep");
+    for (let i = 0; i < 4097; i++) await create(`item-${i}`, i === 0 || i === 4096 ? "keep" : "drop");
+    const response = await fetch(`${base}/api/v1/namespaces/default/configmaps?watch=true` +
+      `&resourceVersion=${start.metadata.resourceVersion}&labelSelector=app%3Dkeep`, {
+      headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+    });
+    assert.equal(response.status, 200);
+    const nextEvent = watchReader(response);
+    await create("live", "keep");
+    for (const name of ["item-0", "item-4096", "live"]) {
+      const event = await nextEvent();
+      assert.equal(event.type, "ADDED");
+      assert.equal(event.object.metadata.name, name);
+    }
+    const metrics = await (await fetch(`${base}/metrics`, { headers })).text();
+    assert.match(metrics, /^api_server_memory_watch_active [1-9]\d*$/m);
+    assert.match(metrics, /^api_server_memory_watch_replayed_events_total [1-9]\d*$/m);
+    assert.match(metrics, /^api_server_memory_watch_replay_duration_seconds_count [1-9]\d*$/m);
+    assert.match(metrics, /^api_server_memory_watch_pending_history_entries 0$/m);
+    assert.match(metrics, /^api_server_memory_watch_relists_total\{reason="overflow"\} 0$/m);
+    assert.match(metrics, /^api_server_memory_watch_relists_total\{reason="expired"\} 0$/m);
   } finally {
     controller.abort();
     await server.close();

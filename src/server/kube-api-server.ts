@@ -900,7 +900,7 @@ export class KubeApiServer {
   private shuttingDown = false;
   private rejectingNewRequests = false;
   private activeRequests = 0;
-  private readonly metrics = new ControlPlaneMetrics();
+  private readonly metrics: ControlPlaneMetrics;
   private activeNonLongRunningRequests = 0;
   private shutdownPromise: Promise<void> | undefined;
 
@@ -1021,6 +1021,7 @@ export class KubeApiServer {
     }
     const backingStore = options.store ?? new MemoryObjectStore();
     this.backingStore = backingStore;
+    this.metrics = new ControlPlaneMetrics(backingStore instanceof MemoryObjectStore ? () => backingStore.watchMetrics() : undefined);
     // The memory store already maintains local collections and observes writes
     // synchronously. A second collection cache would duplicate its objects.
     const cachedBackingStore = new ReadCachingObjectStore(backingStore, true,

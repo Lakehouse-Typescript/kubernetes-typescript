@@ -1,3 +1,5 @@
+import type { MemoryWatchMetrics } from "../storage/memory-object-store.js";
+
 interface RequestCount {
   method: string;
   status: number;
@@ -17,6 +19,8 @@ export class ControlPlaneMetrics {
   private readonly requestCounts = new Map<string, RequestCount>();
   private readonly requestDurations = new Map<string, RequestDuration>();
   private readonly deprecatedApis = new Map<string, string>();
+
+  constructor(private readonly memoryWatches?: () => MemoryWatchMetrics) {}
 
   observeDeprecatedApi(group: string, version: string, resource: string, subresource = "", removedRelease = ""): void {
     const labels = { group, version, resource, subresource, removed_release: removedRelease };
@@ -66,6 +70,31 @@ export class ControlPlaneMetrics {
         ...[...this.deprecatedApis.values()].sort(),
       );
     }
+    if (this.memoryWatches !== undefined) appendWatchMetrics(lines, this.memoryWatches());
     return lines.join("\n") + "\n";
   }
+}
+
+function appendWatchMetrics(lines: string[], metrics: MemoryWatchMetrics): void {
+  const prefix = "api_server_memory_watch_";
+  const gauge = (name: string, help: string, value: number): void => {
+    lines.push(`# HELP ${prefix}${name} ${help}`, `# TYPE ${prefix}${name} gauge`, `${prefix}${name} ${value}`);
+  };
+  gauge("active", "Active memory store watch subscriptions.", metrics.activeWatchers);
+  gauge("buffered_events", "Live events queued across active watches.", metrics.bufferedEvents);
+  gauge("buffered_bytes", "Estimated live event bytes queued across active watches.", metrics.bufferedBytes);
+  gauge("pending_history_entries", "History entries still to scan across active watches before filtering.", metrics.pendingHistoryEntries);
+  lines.push(
+    `# HELP ${prefix}replayed_events_total Historical events yielded by the store before HTTP filtering.`,
+    `# TYPE ${prefix}replayed_events_total counter`,
+    `${prefix}replayed_events_total ${metrics.replayedEvents}`,
+    `# HELP ${prefix}replay_duration_seconds Elapsed time for completed history replays, including consumer wait time.`,
+    `# TYPE ${prefix}replay_duration_seconds summary`,
+    `${prefix}replay_duration_seconds_count ${metrics.completedReplays}`,
+    `${prefix}replay_duration_seconds_sum ${metrics.replaySeconds}`,
+    `# HELP ${prefix}relists_total Watches requiring a relist by cause.`,
+    `# TYPE ${prefix}relists_total counter`,
+    `${prefix}relists_total{reason="overflow"} ${metrics.overflows}`,
+    `${prefix}relists_total{reason="expired"} ${metrics.expired}`,
+  );
 }

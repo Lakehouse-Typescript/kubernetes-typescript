@@ -4,6 +4,20 @@ The [design choices](decisions.md) include ranked approaches and local measureme
 
 Run each scenario in its own process with Node.js 22.13 or newer and the project dependencies installed.
 
+Compare filtered and unrestricted HTTP watches with a replay from the
+same resource version. Each cycle updates, deletes and recreates ConfigMaps,
+verifies the original paginated snapshot and checks delivery of a live
+update after replay. Use a multiple of three for `--changes`.
+
+```sh
+node --expose-gc --import tsx benchmarks/watch-replay.mjs --objects 12000 --changes 18000 --cycles 2
+```
+
+Each line reports replay time, heap and resident bytes, event-loop delay
+and cumulative memory watch metrics. Increase `--cycles` for a local soak.
+The store retains up to 100,000 changes within its default history byte
+budget.
+
 Measure HTTP Pod status updates with or without existing field ownership.
 
 ```sh

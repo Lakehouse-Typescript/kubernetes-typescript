@@ -25,11 +25,51 @@ carry storage progress in stream order. Their timing depends on the storage
 backend. Set `sendInitialEvents=false` to start watching without an initial
 list, including when the resource version is empty or zero.
 
-A watch that reads too slowly ends with a 410 `ERROR` event once 4,096 events
-or 8 MiB are waiting. Relist and start a new watch.
-
 An update that changes nothing returns the stored object with its current
 resource version. It sends no watch event. An object encrypted with an old key
 is still rewritten, so replacing Secrets with themselves completes a key
 rotation. Objects larger than the etcd request limit, 1.5 MiB by default, are
 rejected with HTTP 413.
+
+## Resuming a watch
+
+Start a watch from the `metadata.resourceVersion` of a completed list. The
+memory store reads retained changes on demand in commit order, including
+each change that shares a transaction revision. It buffers new live events
+separately and delivers them after the replay.
+
+A watch can return HTTP 410 when its starting version has expired. During
+streaming, a 410 `ERROR` event means that unread history expired or the
+live queue filled. In either case, list again with the same scope and
+selectors, replace the local snapshot, and watch from the new list version.
+
+Each memory watch can queue up to 4,096 live events or 8 MiB by default.
+Embedded servers can tune both limits independently of history retention
+with the fourth argument to `MemoryObjectStore`. Each limit takes a positive
+integer. For example, this store retains up to 100,000 changes within the
+default history byte budget and gives each live queue room for 2,048 events
+or 4 MiB.
+
+```ts
+const store = new MemoryObjectStore(100_000, undefined, undefined, {
+  maxBufferedEvents: 2_048,
+  maxBufferedBytes: 4 * 1024 * 1024,
+});
+```
+
+## Memory watch metrics
+
+The API server exposes these metrics at `/metrics` with the prefix
+`api_server_memory_watch_`. Embedded applications can also call
+`store.watchMetrics()`.
+
+| Metric suffix | Meaning |
+| --- | --- |
+| `active` | Open memory store subscriptions, including internal consumers |
+| `buffered_events`, `buffered_bytes` | Live events and estimated bytes waiting across active queues |
+| `pending_history_entries` | Retained entries left to scan across subscriptions, before filtering |
+| `replayed_events_total` | Historical events yielded by the store, before HTTP response filtering |
+| `replay_duration_seconds_count`, `replay_duration_seconds_sum` | Completed replays and their total elapsed seconds, including time waiting for readers |
+| `relists_total` | Watches requiring a relist, grouped by `reason="expired"` for lost history and `reason="overflow"` for a full live queue |
+
+For writes interrupted by a disconnect, see [reconciling an uncertain write](etcd-recovery.md#reconciling-an-uncertain-write).

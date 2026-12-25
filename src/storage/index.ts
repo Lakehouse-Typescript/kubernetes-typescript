@@ -1,4 +1,5 @@
-export { MemoryObjectStore } from "./memory-object-store.js";
+export type { WatchQueueLimits } from "./watch-queue.js";
+export { MemoryObjectStore, type MemoryWatchMetrics } from "./memory-object-store.js";
 export type {
   ChangeType,
   ObjectStore,
