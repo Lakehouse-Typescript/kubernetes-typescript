@@ -1,6 +1,6 @@
 {
   "name": "kubernetes-typescript",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "description": "Run a Kubernetes-compatible cluster in TypeScript with a control plane and worker nodes.",
   "bugs": {
