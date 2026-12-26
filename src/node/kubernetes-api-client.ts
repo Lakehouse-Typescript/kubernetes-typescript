@@ -17,6 +17,11 @@ export interface KubernetesWatchEvent {
   object: unknown;
 }
 
+export type KubernetesListWatchEvent<T = KubernetesObject> =
+  | { type: "SNAPSHOT"; resourceVersion: string; items: T[] }
+  | { type: "ADDED" | "MODIFIED" | "DELETED"; resourceVersion: string; object: T }
+  | { type: "BOOKMARK"; resourceVersion: string };
+
 interface KubernetesStatusBody {
   kind?: unknown;
   code?: unknown;
@@ -114,6 +119,58 @@ export class KubernetesApiClient {
    */
   listPages<T = KubernetesObject>(path: string, signal?: AbortSignal): AsyncGenerator<KubernetesList<T>> {
     return listPages<T>(this, path, signal);
+  }
+
+  /**
+   * Replace local state on each SNAPSHOT, then apply changes by key. Reconnects
+   * can replay changes at the last revision. Expired revisions trigger a new snapshot.
+   */
+  async *listAndWatch<T = KubernetesObject>(path: string, signal: AbortSignal): AsyncGenerator<KubernetesListWatchEvent<T>> {
+    const url = this.url(path);
+    const selectors = Object.fromEntries(url.searchParams);
+    const keys = Object.keys(selectors);
+    if (url.searchParams.size !== keys.length || keys.some(key => !["limit", "labelSelector", "fieldSelector"].includes(key))) {
+      throw new Error("listAndWatch accepts only limit, labelSelector and fieldSelector once each");
+    }
+    delete selectors.limit;
+
+    let retryDelayMs = 250;
+    while (!signal.aborted) {
+      try {
+        let resourceVersion: string | undefined;
+        // Release the snapshot before the long-lived watch starts.
+        {
+          const items: T[] = [];
+          for await (const page of this.listPages<T>(path, signal)) {
+            resourceVersion = page.metadata?.resourceVersion;
+            for (const item of page.items) items.push(item);
+          }
+          if (signal.aborted) return;
+          if (typeof resourceVersion !== "string" || !resourceVersion) throw new Error("List is missing its resource version");
+          yield { type: "SNAPSHOT", resourceVersion, items };
+        }
+        const query = { ...selectors, resourceVersion };
+        for await (const event of this.watch(url.pathname, query, signal, { restartOnExpired: true, replayLastRevision: true })) {
+          if (signal.aborted) return;
+          const version = watchResourceVersion(event.object);
+          if (!version) throw new Error("Watch event is missing its resource version");
+          retryDelayMs = 250;
+          if (event.type === "BOOKMARK") {
+            yield { type: "BOOKMARK", resourceVersion: version };
+          } else if (event.type === "ADDED" || event.type === "MODIFIED" || event.type === "DELETED") {
+            yield { type: event.type, resourceVersion: version, object: event.object as T };
+          } else {
+            throw new Error("Unexpected Kubernetes watch event: " + event.type);
+          }
+        }
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!(error instanceof KubernetesApiError) || error.statusCode !== 410) throw error;
+        await waitForRetry(retryDelayMs, signal);
+        retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
+      }
+    }
   }
 
   async create<T = KubernetesObject>(path: string, value: unknown, signal?: AbortSignal): Promise<T> {

@@ -59,6 +59,11 @@ test("filtered list continuations retain their snapshot across changes and scan 
     }
     assert.deepEqual(versions, [revision, revision]);
     assert.deepEqual(matched, ["item-000", "item-040", "item-080", "item-120"]);
+    params.set("continue", first.metadata.continue);
+    const resumed = await client.listPages(path + "?" + params).next();
+    assert.ok(!resumed.done);
+    assert.equal(resumed.value.metadata?.resourceVersion, revision);
+    assert.deepEqual(resumed.value.items.map(item => item.metadata.name), ["item-080", "item-120"]);
     const exact = await list(path, { resourceVersion: revision, resourceVersionMatch: "Exact", labelSelector: "app=web" });
     assert.deepEqual(names(exact), ["one/item-000", "one/item-040", "one/item-080", "one/item-120"]);
     const latest = await list(path, { limit: "0", resourceVersion: revision, resourceVersionMatch: "NotOlderThan", labelSelector: "app=web" });
@@ -76,4 +81,36 @@ test("filtered list continuations retain their snapshot across changes and scan 
     await server.close();
     await store.close();
   }
+});
+
+test("listAndWatch catches filtered changes between the snapshot and watch", async (context) => {
+  const registry = new ResourceRegistry(), store = new MemoryObjectStore();
+  const maps = registry.getByPlural("configmaps", "", "v1")!;
+  const create = (name: string, app: string) => store.create(maps, {
+    apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace: "one", labels: { app } },
+  });
+  await create("a", "web");
+  await create("b", "web");
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "test-token",
+    shutdownGracePeriodMs: 0, shutdownWatchTerminationGracePeriodMs: 0 });
+  await server.listen();
+  context.after(async () => { await server.close(); await store.close(); });
+  const client = new KubernetesApiClient("http://127.0.0.1:" + server.address!.port, "test-token");
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+  const events: string[] = [];
+  try {
+    for await (const change of client.listAndWatch("/api/v1/namespaces/one/configmaps?labelSelector=app%3Dweb&limit=1", signal)) {
+      if (change.type === "SNAPSHOT") {
+        assert.deepEqual(change.items.map(item => item.metadata.name), ["a", "b"]);
+        await create("unrelated", "other");
+        await store.delete(maps, "one", "a");
+        await create("c", "web");
+      } else if (change.type !== "BOOKMARK") {
+        events.push(change.type + " " + change.object.metadata.name);
+        if (events.length === 2) break;
+      }
+    }
+    assert.deepEqual(events, ["DELETED a", "ADDED c"]);
+  } finally { controller.abort(); }
 });

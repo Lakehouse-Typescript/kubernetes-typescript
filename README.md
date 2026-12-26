@@ -130,6 +130,36 @@ the next page when the loop advances. Pass an `AbortSignal` as the second
 argument to cancel. If the server returns HTTP 410, discard the partial result
 and start a fresh list. Use `list()` for a single request.
 
+### Keep a local cache up to date
+
+`listAndWatch()` collects every page before yielding a `SNAPSHOT`. It then
+watches from that snapshot's resource version. If the version expires,
+replace the cache with the next snapshot so that deleted objects disappear.
+
+```ts
+import { KubernetesApiClient } from "kubernetes-typescript/client";
+
+type Pod = { metadata: { name: string } };
+const client = new KubernetesApiClient("http://127.0.0.1:6443", process.env.KUBERNETES_API_TOKEN!);
+const names = new Set<string>();
+const path = "/api/v1/namespaces/default/pods?labelSelector=app%3Dweb";
+for await (const change of client.listAndWatch<Pod>(path, AbortSignal.timeout(60_000))) {
+  if (change.type === "SNAPSHOT") {
+    names.clear();
+    for (const pod of change.items) names.add(pod.metadata.name);
+  } else if (change.type === "DELETED") {
+    names.delete(change.object.metadata.name);
+  } else if (change.type !== "BOOKMARK") {
+    names.add(change.object.metadata.name);
+  }
+  console.log(names.size);
+}
+```
+
+A reconnect can replay events, so use updates that are safe to repeat.
+See [list and watch recovery](docs/api-list-watch.md#keeping-a-local-cache)
+for memory use, supported filters and error handling.
+
 ### Recover a create after a connection interruption
 
 A timeout leaves the outcome open. The API server may have stored the object

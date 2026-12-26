@@ -86,3 +86,16 @@ test("listPages rejects invalid pages before yielding them", async (context) => 
   await pages.next();
   await assert.rejects(pages.next(), /resource version/);
 });
+
+test("resuming with a saved token omits version constraints from the first request", async (context) => {
+  context.mock.method(globalThis, "fetch", async (input: URL) => {
+    assert.equal(input.searchParams.get("continue"), "saved/+");
+    assert.equal(input.searchParams.get("labelSelector"), "app=web");
+    assert.equal(input.searchParams.has("resourceVersion"), false);
+    assert.equal(input.searchParams.has("resourceVersionMatch"), false);
+    return Response.json({ metadata: { resourceVersion: "7" }, items: [] });
+  });
+  const query = new URLSearchParams({ continue: "saved/+", resourceVersion: "7", resourceVersionMatch: "Exact", labelSelector: "app=web" });
+  const result = await client().listPages("/api/v1/pods?" + query).next();
+  assert.equal(result.value?.metadata?.resourceVersion, "7");
+});

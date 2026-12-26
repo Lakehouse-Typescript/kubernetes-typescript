@@ -12,11 +12,16 @@ export async function* listPages<T>(
   const query = url.searchParams;
   if (!query.has("limit")) query.set("limit", "500");
   const seen = new Set<string>();
-  const initial = query.get("continue");
-  if (initial) seen.add(initial);
   let revision: string | undefined;
   while (true) {
     signal?.throwIfAborted();
+    const cursor = query.get("continue");
+    if (cursor) {
+      seen.add(cursor);
+      // A saved cursor pins the snapshot even on the first request.
+      query.delete("resourceVersion");
+      query.delete("resourceVersionMatch");
+    }
     const page = await api.list<T>(url.pathname + url.search, signal);
     signal?.throwIfAborted();
     if (!Array.isArray(page?.items)) throw new Error("Kubernetes list page is missing its items array");
@@ -31,10 +36,6 @@ export async function* listPages<T>(
     revision = version;
     yield page;
     if (!token) return;
-    seen.add(token);
-    // The token pins the revision. Kubernetes rejects version constraints alongside it.
-    query.delete("resourceVersion");
-    query.delete("resourceVersionMatch");
     query.set("continue", token);
   }
 }

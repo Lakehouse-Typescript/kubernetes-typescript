@@ -31,6 +31,31 @@ is still rewritten, so replacing Secrets with themselves completes a key
 rotation. Objects larger than the etcd request limit, 1.5 MiB by default, are
 rejected with HTTP 413.
 
+## Keeping a local cache
+
+`KubernetesApiClient.listAndWatch<T>(path, signal)` returns an async iterator
+of `KubernetesListWatchEvent<T>`. Start with a collection path. You can set
+`labelSelector`, `fieldSelector` and `limit` once each. The client sends the
+same selectors to the list and the watch. The limit applies only to list
+pages. The client manages continuation tokens and resource versions.
+
+- `SNAPSHOT` contains the complete `items` array at one resource version.
+  Replace the whole cache, even when the array is empty.
+- `ADDED`, `MODIFIED` and `DELETED` carry an `object`. Update or remove it by
+  key. Include the namespace in the key for a cross-namespace cache.
+- `BOOKMARK` reports progress without changing the cache.
+
+Each event includes a `resourceVersion`. Several changes can share one
+version. Reconnects can replay those changes, so applying one twice must
+be safe. HTTP 410 during paging or watching discards the expired snapshot
+and starts a fresh list after a short backoff. Other list errors and
+permanent watch errors reach the caller. Abort the signal to stop.
+
+The complete snapshot must fit in memory. For incremental processing,
+use `listPages(path, signal)`. When resuming from a saved `continue` token,
+the client omits `resourceVersion` and `resourceVersionMatch` because the
+token already identifies the snapshot.
+
 ## Resuming a watch
 
 Start a watch from the `metadata.resourceVersion` of a completed list. The
