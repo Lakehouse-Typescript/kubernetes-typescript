@@ -1,8 +1,14 @@
+import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseAllDocuments, stringify } from "yaml";
 import { KubernetesApiClient } from "./client/index.js";
+
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "kubectl-ts" || invokedName === "kubectl-typescript"
+  ? invokedName
+  : "kubectl";
 
 interface DiscoveryResource {
   name: string;
@@ -16,7 +22,7 @@ interface ResourcePath {
   resource: DiscoveryResource;
 }
 
-const usage = `Usage: kubectl-typescript [options] COMMAND
+const usage = `Usage: ${cliName} [options] COMMAND
 
 Commands
   get RESOURCE [NAME]
@@ -32,9 +38,15 @@ Options
   -f, --filename    YAML or JSON file, or - for stdin
   -o, --output      json or yaml (default: yaml)
   -h, --help        Show help
+  --version         Print the version
 `;
 
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "--version") {
+    const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+    console.log(version);
+    return;
+  }
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -156,6 +168,11 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error: unknown) => {
-  process.stderr.write((error instanceof Error ? error.message : String(error)) + "\n");
+  if (error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+    const message = error.message.split(". To specify a positional argument")[0];
+    console.error(`${cliName}: ${message}\nRun ${cliName} --help for usage.`);
+  } else {
+    process.stderr.write((error instanceof Error ? error.message : String(error)) + "\n");
+  }
   process.exitCode = 1;
 });

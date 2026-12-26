@@ -4,10 +4,14 @@ import { resolve } from "node:path";
 import { restoreEtcdSnapshot, saveEtcdSnapshot, verifyEtcdSnapshot } from "./storage/etcd-snapshot.js";
 
 const usage = `Usage:
-  backup save --endpoint URL --file PATH [--ca PATH --cert PATH --key PATH] [--timeout-ms N]
-  backup verify --file PATH
-  backup restore --file PATH --data-dir NEW_PATH --name NAME --peer-url URL --revision-bump N
+  kubernetes-typescript-backup save --endpoint URL --file PATH [--ca PATH --cert PATH --key PATH] [--timeout-ms N]
+  kubernetes-typescript-backup verify --file PATH
+  kubernetes-typescript-backup restore --file PATH --data-dir NEW_PATH --name NAME --peer-url URL --revision-bump N
                  [--initial-cluster CONFIG --cluster-token TOKEN --etcdutl PATH]
+
+Options:
+  -h, --help  Show this help
+  --version   Print the version
 
 Set ETCD_AUTH_TOKEN for an authenticated etcd endpoint.
 Restore creates a new data directory and requires etcdutl on PATH or --etcdutl.
@@ -72,6 +76,11 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  process.stderr.write((error instanceof Error ? error.message : "backup command failed") + "\n");
+  if (error instanceof Error && "code" in error && error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+    const message = error.message.split(". To specify a positional argument")[0];
+    console.error(`kubernetes-typescript-backup: ${message}\nRun kubernetes-typescript-backup --help for usage.`);
+  } else {
+    process.stderr.write((error instanceof Error ? error.message : "backup command failed") + "\n");
+  }
   process.exitCode = 1;
 });

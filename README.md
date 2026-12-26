@@ -25,7 +25,7 @@ Start a local control plane with in-memory storage:
 ```sh
 # macOS or Linux
 export KUBERNETES_API_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
-KUBERNETES_STORAGE_BACKEND=memory npx kubernetes-typescript
+KUBERNETES_STORAGE_BACKEND=memory npx kubernetes
 ```
 
 In PowerShell, use:
@@ -33,7 +33,7 @@ In PowerShell, use:
 ```powershell
 $env:KUBERNETES_API_TOKEN = node -p "require('node:crypto').randomBytes(32).toString('hex')"
 $env:KUBERNETES_STORAGE_BACKEND = "memory"
-npx kubernetes-typescript
+npx kubernetes
 ```
 
 The token grants local cluster-administrator access. Configure clients with it
@@ -183,17 +183,21 @@ before the recovery read.
 
 ## Commands
 
+Run `kubernetes` for the control plane and `kubectl` for the client.
+The server aliases are `kubernetes-ts` and `kubernetes-typescript`.
+The client aliases are `kubectl-ts` and `kubectl-typescript`.
+
 | Command | Purpose |
 | --- | --- |
-| `kubernetes-typescript` | Start the control plane and API server. |
+| `kubernetes` | Start the control plane and API server. |
 | `kubernetes-typescript-node` | Start node services for a worker. |
 | `kubernetes-typescript-proxy` | Start the Service proxy. |
 | `kubernetes-typescript-backup` | Save, verify, and restore etcd snapshots. |
-| `kubectl-typescript` | Discover, get, create, apply and delete resources, and check rollout status. |
+| `kubectl` | Discover, get, create, apply and delete resources, and check rollout status. |
 
-Configure `kubectl-typescript` with `KUBERNETES_API_URL` and
+Configure `kubectl` with `KUBERNETES_API_URL` and
 `KUBERNETES_API_TOKEN`, or pass `--server` and `--token`. Run
-`kubectl-typescript --help` for commands and options.
+`kubectl --help` for commands and options.
 
 Run the first three commands with `--help` for a short usage message. Configure
 each service with environment variables described in the guides.

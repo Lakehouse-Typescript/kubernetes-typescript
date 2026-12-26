@@ -46,8 +46,12 @@
     }
   },
   "bin": {
-    "kubectl-typescript": "bin/kubectl-typescript.js",
+    "kubernetes": "bin/kubernetes-typescript.js",
+    "kubernetes-ts": "bin/kubernetes-typescript.js",
     "kubernetes-typescript": "bin/kubernetes-typescript.js",
+    "kubectl": "bin/kubectl-typescript.js",
+    "kubectl-ts": "bin/kubectl-typescript.js",
+    "kubectl-typescript": "bin/kubectl-typescript.js",
     "kubernetes-typescript-node": "bin/kubernetes-typescript-node.js",
     "kubernetes-typescript-proxy": "bin/kubernetes-typescript-proxy.js",
     "kubernetes-typescript-backup": "bin/kubernetes-typescript-backup.js"
