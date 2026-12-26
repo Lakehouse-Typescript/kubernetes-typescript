@@ -1,9 +1,8 @@
-# Kubernetes TypeScript
+# Kubernetes TypeScript — Control plane and worker nodes
 
-Node.js 22.13.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Run a Kubernetes-compatible cluster in TypeScript with a control plane and worker nodes. Use the built-in APIs targeting Kubernetes v1.37 to manage workloads through the CLI or an embedded application.
 
-A Kubernetes-compatible control plane and node agent written in TypeScript.
-Built-in APIs target Kubernetes v1.37.
+Node.js 22.13.0+ · [`kubernetes-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Commands](#commands) · [Guides](#guides) ·
 [Development](#development) · [License](#license)

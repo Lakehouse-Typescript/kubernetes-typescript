@@ -1,5 +1,7 @@
 # Kubernetes TypeScript features
 
+[Quick start](README.md#quick-start) · [kubernetes-typescript](README.md)
+
 ## Run a cluster
 
 - Start a control plane and node services from the command line or embed them in Node.js.
