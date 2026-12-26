@@ -2,7 +2,37 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import { NodeAgent } from "../src/node/node-agent.js";
-import { KubernetesApiError, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiClient, KubernetesApiError, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
+
+test("Pod watch recovers the rest of a split transaction without relisting", { timeout: 10_000 }, async (context) => {
+  const controller = new AbortController();
+  const versions: string[] = [];
+  const line = (name: string, resourceVersion: string) => JSON.stringify({
+    type: "ADDED", object: { apiVersion: "v1", kind: "Pod", metadata: { name, uid: name, resourceVersion } },
+  }) + "\n";
+  const first = line("a", "2"), second = line("b", "2"), last = line("c", "3");
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    assert.equal(url.searchParams.get("fieldSelector"), "spec.nodeName=node-1");
+    const version = url.searchParams.get("resourceVersion")!;
+    versions.push(version);
+    if (versions.length === 1) return new Response(first);
+    return new Response((version === "1" ? first + second : "") + last);
+  });
+  let lists = 0;
+  const seen: string[] = [];
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node-1", api: new KubernetesApiClient("http://localhost", "test-token"),
+    async resyncAssignedPods() { lists++; return "1"; },
+    handlePodEvent({ object }: { object: KubernetesObject }) {
+      seen.push(object.metadata.name!);
+      if (object.metadata.name === "c") controller.abort();
+    },
+  }) as unknown as { runPodWatch(signal: AbortSignal): Promise<void> };
+  await agent.runPodWatch(controller.signal);
+  assert.deepEqual(seen, ["a", "a", "b", "c"]);
+  assert.deepEqual(versions, ["1", "1"]);
+  assert.equal(lists, 1);
+});
 
 test("a failed Pod cleanup leaves the watch running and is retried during resync", async (t) => {
   t.mock.method(console, "error", () => undefined);

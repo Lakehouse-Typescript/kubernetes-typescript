@@ -5,7 +5,8 @@ import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
 import { readFile, readdir, statfs } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { KubernetesApiClient, KubernetesApiError, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
+import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
+import { listProjectedPods } from "./list-pages.js";
 import {
   PodRuntimeReconciler,
   type NodePressureResource,
@@ -1184,18 +1185,14 @@ export class NodeAgent {
 
   private async runPodWatch(signal: AbortSignal): Promise<void> {
     const fieldSelector = `spec.nodeName=${this.nodeName}`;
-    let resourceVersion: string | undefined;
-    let relist = true;
     let retryDelayMs = 250;
     while (!signal.aborted) {
       try {
-        if (relist) {
-          resourceVersion = await this.resyncAssignedPods(signal);
-          relist = false;
-        }
+        const resourceVersion = await this.resyncAssignedPods(signal);
         if (resourceVersion === undefined) throw new Error("Assigned Pod list is missing its resource version");
         const query = { fieldSelector, resourceVersion };
-        for await (const event of this.api.watch(podCollectionPath(), query, signal, { restartOnExpired: true })) {
+        // A disconnect can split a transaction that updates several Pods on this node.
+        for await (const event of this.api.watch(podCollectionPath(), query, signal, { restartOnExpired: true, replayLastRevision: true })) {
           if (signal.aborted) return;
           retryDelayMs = 250;
           try {
@@ -1207,12 +1204,8 @@ export class NodeAgent {
         if (!signal.aborted) throw new Error("Pod watch ended unexpectedly");
       } catch (error) {
         if (signal.aborted) return;
-        relist = true;
-        if (error instanceof KubernetesApiError && error.statusCode === 410) {
-          retryDelayMs = 250;
-          continue;
-        }
-        console.error("Pod watch failed; reconnecting", error);
+        // A repeatedly expired list or watch must not spin on the API server.
+        if (!(error instanceof KubernetesApiError && error.statusCode === 410)) console.error("Pod watch failed; reconnecting", error);
         await waitForInterval(signal, retryDelayMs);
         retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
       }
@@ -1264,9 +1257,15 @@ export class NodeAgent {
     this.podWork.add(task);
   }
 
-  private async retryDeferredResizes(signal: AbortSignal): Promise<void> {
+  private listAssignedPods(signal: AbortSignal): Promise<KubernetesList> {
     const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
-    const pods = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
+    // Cleanup and admission decisions need every Pod from the same snapshot.
+    return listProjectedPods(this.api, podCollectionPath() + "?" + query, pod => pod, signal);
+  }
+
+  private async retryDeferredResizes(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    const pods = await this.listAssignedPods(signal);
     const priority = (pod: KubernetesObject): number => {
       const value = record(pod.spec)?.priority;
       return typeof value === "number" ? value : 0;
@@ -1319,8 +1318,7 @@ export class NodeAgent {
         this.podVersions.delete(uid);
       }), signal, "Pod runtime cleanup retry");
     }
-    const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
-    const snapshot = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
+    const snapshot = await this.listAssignedPods(signal);
     const version = stringValue(snapshot.metadata?.resourceVersion);
     if (version === undefined || version === "") throw new Error("Assigned Pod list is missing its resource version");
     const activePodUids = new Set<string>();
@@ -1351,8 +1349,7 @@ export class NodeAgent {
 
   private async runCsiVolumeReportLoop(signal: AbortSignal): Promise<void> {
     await this.runPeriodic(signal, 60_000, "CSI volume reports", async () => {
-      const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
-      const snapshot = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
+      const snapshot = await this.listAssignedPods(signal);
       const pods = snapshot.items.filter((pod) => !isMirrorPod(pod)).concat(this.staticPods.getPods());
       await this.podRuntime.refreshCsiVolumeReports(pods, signal);
     });
@@ -1360,8 +1357,7 @@ export class NodeAgent {
 
   private async runStorageLimitLoop(signal: AbortSignal): Promise<void> {
     await this.runPeriodic(signal, this.storageCheckIntervalMs, "local storage and node pressure", async () => {
-      const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
-      const snapshot = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
+      const snapshot = await this.listAssignedPods(signal);
       const localPods = snapshot.items.filter((pod) => !isMirrorPod(pod)).concat(this.staticPods.getPods());
       let pressure = await this.resourcePressure(signal);
       const usageByPodUid = await this.podRuntime.enforceLocalStorageLimits(localPods, signal);
@@ -1392,8 +1388,7 @@ export class NodeAgent {
 
   private async runImageGarbageCollectionLoop(signal: AbortSignal): Promise<void> {
     await this.runPeriodic(signal, 5 * 60_000, "image garbage collection", async () => {
-      const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
-      const snapshot = await this.api.list<KubernetesObject>(podCollectionPath() + "?" + query.toString(), signal);
+      const snapshot = await this.listAssignedPods(signal);
       const pressure = await this.resourcePressure(signal);
       try {
         await this.imageGarbageCollector.collectIfNeeded(snapshot.items, pressure.imageFs, signal);

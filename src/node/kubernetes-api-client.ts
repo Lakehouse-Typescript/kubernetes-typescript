@@ -49,6 +49,8 @@ async function readJson(response: Response): Promise<unknown> {
   try {
     return JSON.parse(body) as unknown;
   } catch {
+    // A proxy may send plain text or HTML. Keep the HTTP status for retry and expiry handling.
+    if (!response.ok) return {};
     throw new Error(`Kubernetes API returned invalid JSON with HTTP ${response.status}`);
   }
 }
@@ -58,10 +60,25 @@ function watchResourceVersion(value: unknown): string | undefined {
   return typeof value.metadata.resourceVersion === "string" ? value.metadata.resourceVersion : undefined;
 }
 
-function watchStatusError(value: unknown): KubernetesApiError {
-  const status = isRecord(value) ? value as KubernetesStatusBody : {};
-  const code = typeof status.code === "number" ? status.code : 500;
-  return statusError(code, value);
+function isWatchEvent(value: unknown): value is KubernetesWatchEvent {
+  return isRecord(value) && typeof value.type === "string" && Object.hasOwn(value, "object");
+}
+
+function parseWatchEvent(line: string, atEof = false): KubernetesWatchEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch (error) {
+    // A clean EOF can still cut through an event. A newline ends a complete record.
+    if (atEof && line.startsWith("{")) throw new TypeError("Kubernetes watch ended mid-event", { cause: error });
+    throw error;
+  }
+  if (!isWatchEvent(value)) throw new Error("Kubernetes API returned an invalid watch event");
+  if (value.type === "ERROR") {
+    const status = value.object;
+    throw statusError(isRecord(status) && typeof status.code === "number" ? status.code : 500, status);
+  }
+  return value;
 }
 
 function isRetryable(error: unknown): boolean {
@@ -227,8 +244,9 @@ export class KubernetesApiClient {
     while (!signal.aborted) {
       let observedVersion = resourceVersion;
       const observe = (event: KubernetesWatchEvent): void => {
+        retryDelayMs = 250;
         const next = watchResourceVersion(event.object);
-        if (next === undefined) return;
+        if (!next) return;
         if (!options.replayLastRevision || event.type === "BOOKMARK") resourceVersion = next;
         // Several objects can share a revision. Replay the last revision on
         // reconnect until a later revision or bookmark confirms it is complete.
@@ -264,40 +282,27 @@ export class KubernetesApiClient {
         const decoder = new TextDecoder();
         let buffer = "";
         for await (const chunk of response.body) {
+          if (signal.aborted) return;
           buffer += decoder.decode(chunk, { stream: true });
           let newline = buffer.indexOf("\n");
           while (newline >= 0) {
             const line = buffer.slice(0, newline).trim();
             buffer = buffer.slice(newline + 1);
             if (line !== "") {
-              const event = JSON.parse(line) as KubernetesWatchEvent;
+              const event = parseWatchEvent(line);
               observe(event);
-              if (event.type === "ERROR") {
-                const error = watchStatusError(event.object);
-                if (error.statusCode === 410) {
-                  resourceVersion = undefined;
-                  throw error;
-                }
-                throw error;
-              }
               yield event;
+              if (signal.aborted) return;
             }
             newline = buffer.indexOf("\n");
           }
-          if (signal.aborted) return;
         }
-        buffer += decoder.decode();
-        if (buffer.trim() !== "") {
-          const event = JSON.parse(buffer) as KubernetesWatchEvent;
+        const tail = (buffer + decoder.decode()).trim();
+        if (!signal.aborted && tail !== "") {
+          const event = parseWatchEvent(tail, true);
           observe(event);
-          if (event.type === "ERROR") {
-            const error = watchStatusError(event.object);
-            throw error;
-          } else {
-            yield event;
-          }
+          yield event;
         }
-        retryDelayMs = 250;
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof KubernetesApiError && error.statusCode === 410) {

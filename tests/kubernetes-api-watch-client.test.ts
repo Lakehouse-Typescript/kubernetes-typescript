@@ -16,6 +16,68 @@ const event = (type: string, revision: string, name = "pod") => JSON.stringify({
   type, object: { metadata: { name, resourceVersion: revision } },
 });
 
+test("an interrupted watch resumes at the last bookmark and never checkpoints an error", async (context) => {
+  const versions: Array<string | null> = [];
+  const retries: unknown[] = [];
+  const first = event("ADDED", "rev-2", "first"), second = event("ADDED", "rev-2", "second");
+  const responses = [
+    new Response(event("BOOKMARK", "rev-1") + "\n" + first + "\n" + second.slice(0, -1)),
+    new Response("proxy unavailable", { status: 503 }),
+    new Response(first + "\n" + JSON.stringify({ type: "ERROR", object: { code: 429, metadata: { resourceVersion: "rev-3" } } })),
+    new Response(first + "\n" + second),
+  ];
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    versions.push(url.searchParams.get("resourceVersion"));
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const received: unknown[] = [];
+  for await (const change of client.watch("/api/v1/pods", { resourceVersion: "start" }, new AbortController().signal,
+    { replayLastRevision: true, onRetry: error => retries.push(error) })) {
+    received.push(change);
+    if (received.length === 5) break;
+  }
+  assert.deepEqual(received, [event("BOOKMARK", "rev-1"), first, first, first, second].map(line => JSON.parse(line)));
+  assert.deepEqual(versions, ["start", "rev-1", "rev-1", "rev-1"]);
+  assert.equal(retries.length, 3);
+  assert.ok(retries[1] instanceof KubernetesApiError && retries[1].statusCode === 503);
+  assert.ok(retries[2] instanceof KubernetesApiError && retries[2].statusCode === 429);
+});
+
+test("aborting a watch discards events buffered in the same chunk and closes the reader", async (context) => {
+  const controller = new AbortController();
+  let canceled = false;
+  context.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+    start(stream) { stream.enqueue(encoded(event("ADDED", "1") + "\n" + event("DELETED", "2") + "\n")); },
+    cancel() { canceled = true; },
+  })));
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const watch = client.watch("/api/v1/pods", {}, controller.signal);
+  assert.equal((await watch.next()).value?.type, "ADDED");
+  controller.abort();
+  assert.equal((await watch.next()).done, true);
+  assert.equal(canceled, true);
+});
+
+test("watch recovery surfaces permanent HTTP errors and malformed complete records", async (context) => {
+  const responses = [
+    new Response("access denied", { status: 403 }), new Response('{"type":\n'), new Response("null\n"),
+    new Response("invalid"),
+  ];
+  const requests = context.mock.method(globalThis, "fetch", async () => {
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const next = () => client.watch("/api/v1/pods", {}, new AbortController().signal).next();
+  await assert.rejects(next(), (error: unknown) => error instanceof KubernetesApiError && error.statusCode === 403);
+  await assert.rejects(next(), SyntaxError);
+  await assert.rejects(next(), /invalid watch event/);
+  await assert.rejects(client.list("/api/v1/pods"), /invalid JSON with HTTP 200/);
+  assert.equal(requests.mock.callCount(), 4);
+});
+
 test("node API watches decode split events and preserve the last revision", async (context) => {
   const requests: URL[] = [];
   const body = encoded("\n" + event("ADDED", "10", "café") + "\n" + event("BOOKMARK", "11") + "\n" + event("MODIFIED", "12"));

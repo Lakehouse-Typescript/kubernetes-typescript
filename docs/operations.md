@@ -75,6 +75,13 @@ credential with username `system:node:<node-name>` and group `system:nodes`. The
 server authorizes node operations using Pod and storage relationships and applies
 NodeRestriction to writes.
 
+The agent lists assigned Pods in pages of up to 500. It collects one complete
+snapshot before checking for orphaned resources, ordering Pod admissions or
+making eviction and image cleanup decisions. If a page expires, the agent
+discards the partial list and retries from the beginning. The Pod watch starts
+at the completed list's resource version and [recovers interrupted
+transactions](api-list-watch.md#resuming-a-watch).
+
 For the bundled DNS and network-policy services, set `KUBERNETES_NODE_NETWORK_API_TOKEN`
 to a separate credential bound to the `system:dns` and `system:node-network-policy`
 ClusterRoles. These roles provide the cluster-wide reads used by the network services.

@@ -22,8 +22,11 @@ test("deferred resize retries run in priority order and continue after a failure
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
     nodeName: "node",
     api: { async list(path: string) {
-      assert.equal(new URL(path, "http://localhost").searchParams.get("fieldSelector"), "spec.nodeName=node");
-      return { items: [pending("low", 1), deleted, pending("infeasible", 20, "Infeasible"), pending("high", 10)] };
+      const query = new URL(path, "http://localhost").searchParams;
+      assert.equal(query.get("fieldSelector"), "spec.nodeName=node");
+      if (query.get("continue") === "next") return { metadata: { resourceVersion: "1" }, items: [pending("high", 10)] };
+      return { metadata: { resourceVersion: "1", continue: "next" },
+        items: [pending("low", 1), deleted, pending("infeasible", 20, "Infeasible")] };
     } },
     async reconcileAssignedPod(value: KubernetesObject) {
       attempted.push(value.metadata.name!);
@@ -55,6 +58,55 @@ test("node bootstrap retries transient failures and propagates permanent failure
   assert.deepEqual(calls, ["node", "node", "status", "lease"]);
   Object.assign(agent, { async ensureNode() { throw new KubernetesApiError(403, "Forbidden", "denied"); } });
   await assert.rejects(agent.bootstrapNode(new AbortController().signal), /denied/);
+});
+
+test("assigned Pod resync waits for a complete snapshot before cleanup and admission", async () => {
+  const cursors: Array<string | null> = [], retained: string[][] = [], queued: string[] = [];
+  const versions = new Map([["old", 1n]]);
+  const running = { ...pod("running"), status: { phase: "Running" } };
+  const pages = [
+    { metadata: { resourceVersion: "1", continue: "stale" }, items: [pod("stale")] },
+    new KubernetesApiError(410, "Expired", "expired"),
+    { metadata: { resourceVersion: "2", continue: "next/+" }, items: [pod("pending")] },
+    { metadata: { resourceVersion: "2" }, items: [running] },
+  ];
+  const record = async (uids: Set<string>) => { retained.push([...uids].sort()); };
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node", podVersions: versions, pendingDeletedPods: new Map(), staticPods: { getPods: () => [] },
+    api: { async list(path: string) {
+      assert.deepEqual(retained, []);
+      assert.deepEqual(queued, []);
+      assert.ok(versions.has("old"));
+      const query = new URL(path, "http://localhost").searchParams;
+      assert.equal(query.get("fieldSelector"), "spec.nodeName=node");
+      assert.equal(query.get("limit"), "500");
+      cursors.push(query.get("continue"));
+      const page = pages.shift();
+      if (page instanceof Error) throw page;
+      return page;
+    } },
+    podRuntime: {
+      async refreshResourceHealth() {}, cleanupOrphanedPodSandboxes: record, pruneResourceAssignments: record,
+      cleanupOrphanedPodVolumes: record, cleanupOrphanedPodLogs: record,
+    },
+    draPlugins: { reconcileActivePods: record },
+    queueAssignedPod(value: KubernetesObject) { queued.push(value.metadata.uid!); },
+  }) as unknown as { resyncAssignedPods(signal: AbortSignal): Promise<string> };
+  const signal = new AbortController().signal;
+  assert.equal(await agent.resyncAssignedPods(signal), "2");
+  assert.deepEqual(cursors, [null, "stale", null, "next/+"]);
+  assert.deepEqual(retained, Array(5).fill(["pending", "running"]));
+  assert.deepEqual(queued, ["running", "pending"]);
+  assert.equal(versions.size, 0);
+
+  retained.length = queued.length = 0;
+  versions.set("old", 1n);
+  pages.push({ metadata: { resourceVersion: "3", continue: "next" }, items: [pod("partial")] },
+    { metadata: { resourceVersion: "4" }, items: [] });
+  await assert.rejects(agent.resyncAssignedPods(signal), /share a resource version/);
+  assert.deepEqual(retained, []);
+  assert.deepEqual(queued, []);
+  assert.ok(versions.has("old"));
 });
 
 test("assigned Pod resync preserves static and pending cleanup identities", async () => {
@@ -243,8 +295,10 @@ test("node pressure loops reconcile static Pods and collect images before evicti
     nodeName: "node", storageCheckIntervalMs: 1000, containerLogMaxSizeBytes: 100, containerLogMaxFiles: 3,
     async runPeriodic(_signal: AbortSignal, _interval: number, _label: string, action: () => Promise<void>) { await action(); },
     api: { async list(path: string) {
-      assert.equal(new URL(path, "http://local").searchParams.get("fieldSelector"), "spec.nodeName=node");
-      return { items: [assigned, mirror] };
+      const query = new URL(path, "http://local").searchParams;
+      assert.equal(query.get("fieldSelector"), "spec.nodeName=node");
+      if (query.get("continue") === "next") return { metadata: { resourceVersion: "1" }, items: [assigned] };
+      return { metadata: { resourceVersion: "1", continue: "next" }, items: [mirror] };
     } },
     staticPods: { getPods: () => [staticPod] },
     async resourcePressure() { pressureReads++; return { imageFs: pressureReads === 1 ? imageFs : undefined, evictionResource: resource }; },
@@ -253,7 +307,7 @@ test("node pressure loops reconcile static Pods and collect images before evicti
       actions.push("pids"); return new Map([["assigned", 5]]);
     },
     imageGarbageCollector: { async collectIfNeeded(pods: KubernetesObject[]) {
-      assert.deepEqual(pods.map((item) => item.metadata.uid), ["assigned", "mirror"]);
+      assert.deepEqual(pods.map((item) => item.metadata.uid), ["mirror", "assigned"]);
       actions.push("images"); if (gcFails) throw new Error("collection failed");
     } },
     podRuntime: {

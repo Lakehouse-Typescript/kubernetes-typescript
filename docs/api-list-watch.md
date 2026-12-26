@@ -63,6 +63,19 @@ memory store reads retained changes on demand in commit order, including
 each change that shares a transaction revision. It buffers new live events
 separately and delivers them after the replay.
 
+The node agent and `listAndWatch()` replay the last unconfirmed revision on
+reconnect. For example, if Pods A and B changed at version 12 and the stream
+ends after A, the client resumes from the previous complete version. It can
+receive A again before B. A bookmark confirms all changes through its version.
+For the lower-level `watch()` method, set `replayLastRevision: true` and pass
+a starting resource version to opt in.
+
+The client retries watch interruptions, HTTP 429 and server errors with
+backoff. It accepts a complete final event without a newline. If the stream
+ends partway through a JSON object, it reconnects without advancing the
+version for that object. A malformed newline-terminated event raises an error.
+Aborting the signal discards unread events, including those already buffered.
+
 A watch can return HTTP 410 when its starting version has expired. During
 streaming, a 410 `ERROR` event means that unread history expired or the
 live queue filled. In either case, list again with the same scope and
