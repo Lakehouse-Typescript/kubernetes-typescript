@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubernetesServiceProxy, type KubernetesServiceProxyOptions } from "../src/node/service-proxy.js";
 
@@ -12,7 +13,8 @@ interface Snapshot {
   nodeAddresses: string[];
 }
 
-test("UDP service proxy plans node addresses and skips identical conntrack plans", async () => {
+test("UDP service proxy plans node addresses and skips identical conntrack plans", async (context) => {
+  mockNodeInterfaces(context);
   const directory = await mkdtemp(join(tmpdir(), "service-proxy-udp-plan-"));
   const bridge = join(directory, "bridge");
   const requests = join(directory, "requests.log");

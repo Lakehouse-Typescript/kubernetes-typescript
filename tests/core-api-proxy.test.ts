@@ -26,7 +26,18 @@ test("proxy names and address boundaries", () => {
   for (const address of ["10.0.0.2", "192.168.1.2", "2001:db8::1", "fd00::2"]) assert.equal(proxyableAddress(address), true, address);
 });
 
-const localAddress = Object.values(networkInterfaces()).flat().find((entry) => entry !== undefined && !entry.internal && entry.family === "IPv4")?.address;
+function localIPv4Address(): string | undefined {
+  try {
+    return Object.values(networkInterfaces()).flat().find((entry) => entry && !entry.internal && entry.family === "IPv4")?.address;
+  } catch (error) {
+    // Restricted hosts may deny interface discovery even when loopback works.
+    const info = (error as { info?: { syscall?: string; errno?: number } }).info;
+    if (info?.syscall === "uv_interface_addresses" && (info.errno === 1 || info.errno === 13)) return undefined;
+    throw error;
+  }
+}
+
+const localAddress = localIPv4Address();
 const opensslAvailable = spawnSync("openssl", ["version"], { stdio: "ignore" }).status === 0;
 
 test("HTTPS core proxies accept target certificates while kubelet connections retain verification", {

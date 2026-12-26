@@ -150,7 +150,7 @@ test("NetworkPolicy initialization derives policy types from policy contents", a
       ["/api/v1/namespaces", { metadata: { resourceVersion: "2" }, items: [defaultNamespace] }],
       ["/api/v1/pods", { metadata: { resourceVersion: "3" }, items: [] }],
     ]);
-    const api = { async list(path: string) { const snapshot = snapshots.get(path); assert.ok(snapshot); return snapshot; } };
+    const api = { async list(path: string) { const snapshot = snapshots.get(new URL(path, "http://localhost").pathname); assert.ok(snapshot); return snapshot; } };
     const seen: string[][] = [];
     const backend: NetworkPolicyBackend = { async sync(policies) { seen.push([...(policies[0]?.policyTypes ?? [])]); } };
     await new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend }).initialize(new AbortController().signal);

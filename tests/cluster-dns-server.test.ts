@@ -12,6 +12,15 @@ import { DnsClientAccess } from "../src/node/dns-client-access.js";
 import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { ipv6Bytes } from "../src/node/ip-address.js";
 
+function dnsApi(resources: Record<string, KubernetesObject[]>): KubernetesApiClient {
+  return {
+    async list(path: string) {
+      const resource = new URL(path, "http://localhost").pathname.split("/").at(-1)!;
+      return { items: resources[resource] ?? [] };
+    },
+  } as unknown as KubernetesApiClient;
+}
+
 function pod(name: string, ip: string, hostNetwork = false): KubernetesObject {
   return {
     apiVersion: "v1", kind: "Pod", metadata: { name, namespace: "default" },
@@ -38,6 +47,32 @@ test("DNS access follows Pod addresses and excludes host network Pods", () => {
   assert.equal(access.allows(undefined), false);
   assert.throws(() => new DnsClientAccess(["10.0.0.0/33"]));
   assert.throws(() => new DnsClientAccess(["invalid"]));
+});
+
+test("DNS retains the last complete Service cache across inconsistent pages", async () => {
+  let version = "1";
+  const service = (name: string) => ({ apiVersion: "v1", kind: "Service", metadata: { name, namespace: "default" } });
+  const api = {
+    async list(request: string) {
+      const { searchParams } = new URL(request, "http://localhost");
+      assert.equal(searchParams.get("limit"), "500");
+      if (version === "1") return { metadata: { resourceVersion: version }, items: [service("old")] };
+      if (!searchParams.has("continue")) return {
+        metadata: { resourceVersion: version, continue: "next" }, items: [service("first")],
+      };
+      return { metadata: { resourceVersion: "3" }, items: [service("last")] };
+    },
+  } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"] });
+  try {
+    await server.initializeServiceCache();
+    version = "2";
+    await assert.rejects(server.initializeServiceCache(), /resource version/);
+    assert.deepEqual(server.serviceSnapshot(), [service("old")]);
+    version = "3";
+    await server.initializeServiceCache();
+    assert.deepEqual(server.serviceSnapshot(), [service("first"), service("last")]);
+  } finally { server.close(); }
 });
 
 test("DNS replaces Pod addresses only after all pages succeed and keeps only DNS fields", async () => {
@@ -303,7 +338,7 @@ test("large headless Service answers honor UDP size and EDNS while TCP returns e
   const slice: KubernetesObject = { apiVersion: "discovery.k8s.io/v1", kind: "EndpointSlice",
     metadata: { name: "db-1", namespace: "default", labels: { "kubernetes.io/service-name": "db" } },
     addressType: "IPv4", endpoints: Array.from({ length: 50 }, (_, i) => ({ addresses: ["10.1.0." + (i + 1)], conditions: { ready: true } })) };
-  const api = { list: async (path: string) => ({ items: path.endsWith("services") ? [service] : path.endsWith("endpointslices") ? [slice] : [] }) } as unknown as KubernetesApiClient;
+  const api = dnsApi({ services: [service], endpointslices: [slice] });
   const port = await freePort();
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port });
   const header = Buffer.alloc(12);
@@ -371,7 +406,7 @@ test("reverse DNS and headless names follow ready endpoints across address famil
     ] };
   const ipv6: KubernetesObject = { ...slice, addressType: "IPv6", metadata: { ...slice.metadata, name: "db-2" },
     endpoints: [{ hostname: "db-0", addresses: ["2001:db8::1"], conditions: { ready: true } }] };
-  const api = { list: async (path: string) => ({ items: path.endsWith("services") ? [service] : path.endsWith("endpointslices") ? [slice, ipv6] : [] }) } as unknown as KubernetesApiClient;
+  const api = dnsApi({ services: [service], endpointslices: [slice, ipv6] });
   const port = await freePort();
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port });
   await server.listen();
@@ -399,8 +434,7 @@ test("reverse DNS and headless names follow ready endpoints across address famil
 
 test("Pod DNS modes verify namespace and dual-stack Pod addresses", async () => {
   const pods = [{ ...pod("worker", "10.0.0.1"), status: { podIP: "10.0.0.1", podIPs: [{ ip: "10.0.0.1" }, { ip: "2001:db8::1" }] } }];
-  const api = { list: async (path: string) => ({ items: path.startsWith("/api/v1/pods") ? pods : path.endsWith("namespaces")
-    ? [{ apiVersion: "v1", kind: "Namespace", metadata: { name: "default" } }] : [] }) } as unknown as KubernetesApiClient;
+  const api = dnsApi({ pods, namespaces: [{ apiVersion: "v1", kind: "Namespace", metadata: { name: "default" } }] });
   for (const mode of ["disabled", "verified", "insecure"] as const) {
     const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port: await freePort(), podMode: mode });
     await server.listen();
@@ -422,8 +456,7 @@ test("endpoint names and SRV records resolve for ClusterIP Services", async () =
     metadata: { name: "web-1", namespace: "default", labels: { "kubernetes.io/service-name": "web" } },
     addressType: "IPv4", ports: [{ name: "stream", protocol: "SCTP", port: 8080 }],
     endpoints: [{ hostname: "web-0", addresses: ["10.1.0.1"], conditions: { ready: true } }] };
-  const api = { list: async (path: string) => ({ items: path.endsWith("services") ? [service] :
-    path.endsWith("endpointslices") ? [slice] : [] }) } as unknown as KubernetesApiClient;
+  const api = dnsApi({ services: [service], endpointslices: [slice] });
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port: await freePort() });
   await server.listen();
   try {
@@ -551,7 +584,7 @@ test("ExternalName chains return address records with the correct owner and TTL"
     { apiVersion: "v1", kind: "Service", metadata: { name: "web", namespace: "default" },
       spec: { clusterIP: "10.96.0.10" } },
   ];
-  const api = { list: async (path: string) => ({ items: path.endsWith("services") ? services : [] }) } as unknown as KubernetesApiClient;
+  const api = dnsApi({ services });
   const port = await freePort();
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.2"], port, forwardClientCidrs: ["127.0.0.1/32"] });
   const internals = server as unknown as { forward(packet: Buffer): Promise<Buffer> };

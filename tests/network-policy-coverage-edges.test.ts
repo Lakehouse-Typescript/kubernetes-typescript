@@ -239,7 +239,7 @@ test("NetworkPolicy initialization skips Pods without names and requires list re
     }] }],
   ]);
   let observedPods: KubernetesObject[] = [];
-  const api = { async list(path: string) { const result = snapshots.get(path); assert.ok(result); return result; } };
+  const api = { async list(path: string) { const result = snapshots.get(new URL(path, "http://localhost").pathname); assert.ok(result); return result; } };
   const backend: NetworkPolicyBackend = { async sync(_policies, _namespaces, pods) { observedPods = pods; } };
   await new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend }).initialize(new AbortController().signal);
   assert.deepEqual(observedPods, []);

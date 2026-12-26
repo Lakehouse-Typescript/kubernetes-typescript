@@ -5,7 +5,7 @@ import { createSocket, type Socket as DatagramSocket } from "node:dgram";
 import { createConnection, createServer, isIP, type Server as TcpServer, type Socket as TcpSocket } from "node:net";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
-import { listProjectedPods } from "./list-pages.js";
+import { listSnapshot } from "./list-pages.js";
 import { ipv4Bytes, ipv6Bytes } from "./ip-address.js";
 import { DnsClientAccess } from "./dns-client-access.js";
 import { DnsResponseCache } from "./dns-response-cache.js";
@@ -535,9 +535,7 @@ export class ClusterDnsServer {
   }
 
   private async refreshCache(path: string, cache: Map<string, KubernetesObject>, signal?: AbortSignal): Promise<string | undefined> {
-    const snapshot = cache === this.pods
-      ? await listProjectedPods(this.api, path, projectDnsPod, signal)
-      : await this.api.list<KubernetesObject>(path, signal);
+    const snapshot = await listSnapshot(this.api, path, signal, cache === this.pods ? projectDnsPod : undefined);
     cache.clear();
     if (cache === this.endpointSlices) this.endpointSlicesByService.clear();
     if (cache === this.pods) this.podAddressCounts.clear();

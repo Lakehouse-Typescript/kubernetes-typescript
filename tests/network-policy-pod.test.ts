@@ -58,16 +58,19 @@ test("policy Pod projections preserve both families and all named port sources",
   assert.equal(createLinuxNetworkPolicyBackend("nftables", {}).podProjection, "network-policy");
 });
 
-test("custom policy backends retain full Pods and receive an unpaged list", async () => {
+test("custom policy backends retain full Pods across pages", async () => {
   const paths: string[] = [], snapshots: KubernetesObject[][] = [];
   const api = { async list(path: string): Promise<KubernetesList> {
     paths.push(path);
-    return { metadata: { resourceVersion: "10" }, items: path === "/api/v1/pods" ? [pod] : [] };
+    const url = new URL(path, "http://localhost");
+    if (url.pathname !== "/api/v1/pods") return { metadata: { resourceVersion: "10" }, items: [] };
+    if (!url.searchParams.has("continue")) return { metadata: { resourceVersion: "10", continue: "more" }, items: [] };
+    return { metadata: { resourceVersion: "10" }, items: [pod] };
   } };
   const backend: NetworkPolicyBackend = { async sync(_policies, _namespaces, pods) { snapshots.push(pods); } };
   const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
   await agent.initialize(new AbortController().signal);
-  assert.ok(paths.includes("/api/v1/pods"));
+  assert.deepEqual(paths.filter(path => path.startsWith("/api/v1/pods")), ["/api/v1/pods?limit=500", "/api/v1/pods?limit=500&continue=more"]);
   assert.deepEqual(snapshots[0]?.[0], pod);
   await agent.protectPod(pod, ["10.0.0.9"]);
   assert.deepEqual(snapshots.at(-1)?.[0]?.spec, pod.spec);

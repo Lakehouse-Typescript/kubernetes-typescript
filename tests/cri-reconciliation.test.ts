@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { record, records } from "../src/api/json.js";
@@ -29,7 +30,8 @@ test("CRI TCP endpoints accept host and port and reject URL extras", () => {
   }
 });
 
-test("Pod reconciliation crosses CRI gRPC and Kubernetes API boundaries", { timeout: 30_000 }, async () => {
+test("Pod reconciliation crosses CRI gRPC and Kubernetes API boundaries", { timeout: 30_000 }, async (context) => {
+  mockNodeInterfaces(context);
   const directory = await mkdtemp(join(tmpdir(), "cri-reconcile-"));
   const rpc = new grpc.Server();
   const definition = protoLoader.loadSync("upstream/v1.37/cri-api/runtime/v1/api.proto", {

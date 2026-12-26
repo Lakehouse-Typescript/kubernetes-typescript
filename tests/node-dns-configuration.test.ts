@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { ClusterDnsServer } from "../src/node/cluster-dns-server.js";
 import { parseNodeKubeletConfiguration } from "../src/node/node-allocatable.js";
@@ -28,7 +29,8 @@ test("kubelet DNS settings accept IPv4, IPv6 and empty values", () => {
 
 test("external DNS keeps the Service cache without starting a DNS listener", {
   skip: process.platform !== "linux", timeout: 15_000,
-}, async () => {
+}, async (context) => {
+  mockNodeInterfaces(context);
   const service = (name: string): KubernetesObject => ({
     apiVersion: "v1", kind: "Service", metadata: { name, namespace: "default", resourceVersion: "1" },
     spec: { clusterIP: "10.96.0.1" },
@@ -51,6 +53,10 @@ test("external DNS keeps the Service cache without starting a DNS listener", {
       metadata: { resourceVersion: "1" }, items: [service("kubernetes")] }));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
   const agent = new NodeAgent({ nodeName: "worker", nodeIps: ["127.0.0.1"], apiEndpoint: `http://127.0.0.1:${address.port}`,
@@ -80,7 +86,5 @@ test("external DNS keeps the Service cache without starting a DNS listener", {
     stop.abort();
     await watching;
     agent.close();
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });

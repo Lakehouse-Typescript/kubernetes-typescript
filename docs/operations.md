@@ -82,6 +82,13 @@ discards the partial list and retries from the beginning. The Pod watch starts
 at the completed list's resource version and [recovers interrupted
 transactions](api-list-watch.md#resuming-a-watch).
 
+The Service proxy, cluster DNS and NetworkPolicy agent request up to 500
+objects per page. Each cache keeps its previous contents until every page of
+that collection has arrived at the same resource version. If a page expires,
+the component discards the partial list and starts that collection again.
+The proxy also follows changes to the local Node's zone and primary addresses
+and clears them when the Node is deleted.
+
 For the bundled DNS and network-policy services, set `KUBERNETES_NODE_NETWORK_API_TOKEN`
 to a separate credential bound to the `system:dns` and `system:node-network-policy`
 ClusterRoles. These roles provide the cluster-wide reads used by the network services.

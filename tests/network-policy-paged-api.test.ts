@@ -7,7 +7,7 @@ import { NetworkPolicyAgent, type NetworkPolicyBackend } from "../src/node/netwo
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
-test("NetworkPolicy reads a consistent paged Pod snapshot over the API", { timeout: 60_000 }, async () => {
+test("NetworkPolicy reads complete policy, Namespace and Pod snapshots over the API", { timeout: 60_000 }, async () => {
   const registry = new ResourceRegistry(), store = new MemoryObjectStore();
   const resource = registry.getByPlural("pods");
   assert.ok(resource);
@@ -15,7 +15,15 @@ test("NetworkPolicy reads a consistent paged Pod snapshot over the API", { timeo
     name: `pod-${String(index).padStart(3, "0")}`, namespace: "default", uid: `uid-${index}`, labels: { app: "web" },
   }, spec: { nodeName: "worker", containers: [{ name: "app", image: "example", env: [{ name: "KEY", value: "payload" }],
     ports: [{ name: "http", containerPort: 8080 }] }] }, status: { podIP: `10.0.${index >> 8}.${index & 255}` } });
-  for (let index = 0; index < 501; index++) await store.create(resource, pod(index));
+  const namespaces = registry.getByPlural("namespaces")!;
+  const policies = registry.getByPlural("networkpolicies", "networking.k8s.io")!;
+  for (let index = 0; index < 501; index++) {
+    const name = "tenant-" + index;
+    await store.create(namespaces, { apiVersion: "v1", kind: "Namespace", metadata: { name } });
+    await store.create(policies, { apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy",
+      metadata: { namespace: name, name: "web" }, spec: { podSelector: {} } });
+    await store.create(resource, pod(index));
+  }
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "admin-token" });
   try {
     await server.listen();
@@ -23,17 +31,26 @@ test("NetworkPolicy reads a consistent paged Pod snapshot over the API", { timeo
     assert.ok(address !== null && typeof address !== "string");
     const client = new KubernetesApiClient(`http://127.0.0.1:${address.port}`, "admin-token");
     const list = client.list.bind(client), revisions: string[] = [];
+    const continuations: string[] = [];
     client.list = async <T = KubernetesObject>(path: string, signal?: AbortSignal): Promise<KubernetesList<T>> => {
       const result = await list<T>(path, signal);
-      if (path.startsWith("/api/v1/pods?")) {
+      const url = new URL(path, "http://localhost");
+      if (url.searchParams.has("continue")) continuations.push(url.pathname);
+      if (url.pathname === "/api/v1/pods") {
         revisions.push(result.metadata?.resourceVersion ?? "");
         if (revisions.length === 1) await store.create(resource, pod(999));
       }
       return result;
     };
     let snapshot: KubernetesObject[] = [];
-    const backend: NetworkPolicyBackend = { podProjection: "network-policy", async sync(_policies, _namespaces, pods) { snapshot = pods; } };
+    const backend: NetworkPolicyBackend = { podProjection: "network-policy", async sync(policies, namespaces, pods) {
+      const tenants = [...namespaces.keys()].filter(name => name.startsWith("tenant-"));
+      assert.equal(tenants.length, 501);
+      assert.deepEqual(policies.map(policy => policy.namespace).sort(), tenants.sort());
+      snapshot = pods;
+    } };
     await new NetworkPolicyAgent(client, "worker", [], { backend }).initialize(new AbortController().signal);
+    assert.deepEqual(continuations.sort(), ["/api/v1/namespaces", "/api/v1/pods", "/apis/networking.k8s.io/v1/networkpolicies"]);
     assert.equal(revisions.length, 2);
     assert.ok(revisions[0]);
     assert.equal(revisions[0], revisions[1]);

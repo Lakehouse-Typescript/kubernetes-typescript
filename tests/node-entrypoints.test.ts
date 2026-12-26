@@ -4,6 +4,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import { NodeAgent } from "../src/node/node-agent.js";
 import { KubernetesServiceProxy } from "../src/node/service-proxy.js";
 import { installStructuredLogging } from "../src/observability/structured-logger.js";
@@ -27,6 +28,7 @@ async function run(entry: string, environment: NodeJS.ProcessEnv) {
 }
 
 test("node entrypoint validates configuration and starts with valid options", { skip: process.platform !== "linux" }, async (context) => {
+  mockNodeInterfaces(context);
   installStructuredLogging();
   context.mock.method(console, "log", () => {});
   let started = 0;
@@ -102,6 +104,7 @@ test("node entrypoint validates configuration and starts with valid options", { 
 });
 
 test("node entrypoint closes the agent after a run failure", { skip: process.platform !== "linux" }, async (context) => {
+  mockNodeInterfaces(context);
   installStructuredLogging();
   context.mock.method(console, "log", () => {});
   context.mock.method(console, "error", () => {});

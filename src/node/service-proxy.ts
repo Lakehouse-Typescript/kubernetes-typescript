@@ -5,7 +5,8 @@ import { createServer, type Server as HttpServer } from "node:http";
 import { mkdtemp, open, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { KubernetesApiClient, KubernetesApiError, type KubernetesList } from "./kubernetes-api-client.js";
+import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
+import { listSnapshot } from "./list-pages.js";
 import { ipAddressNumber, ipFamily, type IpFamily } from "./ip-address.js";
 import { assertNetfilterRules, hostAddress } from "./host-address.js";
 import { conntrackEndpointKey, reconcileUdpConntrack, type UdpConntrackPlan } from "./service-conntrack.js";
@@ -270,13 +271,16 @@ export function trafficPolicyTargets(
   };
 }
 
-function healthCheckEndpointCounts(endpointSlices: KubernetesObject[], nodeName: string): Map<string, number> {
+function healthCheckEndpointCounts(
+  endpointSlices: KubernetesObject[], nodeName: string, definitions: ReadonlyMap<string, HealthCheckDefinition>,
+): Map<string, number> {
   const endpointKeys = new Map<string, Set<string>>();
   for (const slice of endpointSlices) {
     const namespace = stringValue(slice.metadata.namespace);
     const serviceName = stringValue(record(slice.metadata.labels)?.["kubernetes.io/service-name"]);
     if (namespace === undefined || serviceName === undefined) continue;
     const serviceKey = `${namespace}/${serviceName}`;
+    if (!definitions.has(serviceKey)) continue;
     const keys = endpointKeys.get(serviceKey) ?? new Set<string>();
     for (const endpoint of records(slice.endpoints)) {
       const conditions = record(endpoint.conditions) ?? {};
@@ -342,7 +346,8 @@ export class ServiceHealthCheckServer {
       }
     }
 
-    const counts = healthCheckEndpointCounts(endpointSlices, nodeName);
+    if (definitions.size === 0) return;
+    const counts = healthCheckEndpointCounts(endpointSlices, nodeName, definitions);
     const addresses = healthCheckListenAddresses(this.nodePortAddresses);
     for (const definition of definitions.values()) {
       let state = this.services.get(definition.key);
@@ -978,7 +983,9 @@ function collectionKey(object: KubernetesObject): string {
 }
 
 function indexObjects(objects: KubernetesObject[]): Map<string, KubernetesObject> {
-  return new Map(objects.map((object) => [collectionKey(object), object]));
+  const index = new Map<string, KubernetesObject>();
+  for (const object of objects) index.set(collectionKey(object), object);
+  return index;
 }
 
 export interface KubernetesServiceProxyOptions {
@@ -1069,10 +1076,6 @@ function udpConntrackFingerprint(plan: UdpConntrackPlan): string {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([frontend, endpoints]) => [frontend, [...endpoints].sort()])]);
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
-}
-
-function resourceVersion(list: KubernetesList): string | undefined {
-  return stringValue(list.metadata?.resourceVersion);
 }
 
 function objectResourceVersion(value: KubernetesObject | undefined): string | undefined {
@@ -1174,17 +1177,26 @@ export class KubernetesServiceProxy {
     await this.reconcilePromise;
   }
 
+  private async readCollection(
+    collection: WatchedCollection, signal: AbortSignal,
+  ): Promise<{ objects: Map<string, KubernetesObject>; resourceVersion: string }> {
+    const { path, fieldSelector } = collection;
+    const query = fieldSelector === undefined ? "" : "?" + new URLSearchParams({ fieldSelector });
+    const snapshot = await listSnapshot(this.api, path + query, signal);
+    const version = stringValue(snapshot.metadata?.resourceVersion);
+    if (!version) throw new Error("Service proxy list is missing its resource version");
+    return { objects: indexObjects(snapshot.items), resourceVersion: version };
+  }
+
   private async readCollections(signal: AbortSignal): Promise<void> {
     const [services, endpointSlices, node] = await Promise.all([
-      this.api.list<KubernetesObject>(servicesPath, signal),
-      this.api.list<KubernetesObject>(endpointSlicesPath, signal),
+      this.readCollection(this.services, signal),
+      this.readCollection(this.endpointSlices, signal),
       this.readNode(signal),
     ]);
-    this.services.objects = indexObjects(services.items);
-    this.services.resourceVersion = resourceVersion(services);
-    this.endpointSlices.objects = indexObjects(endpointSlices.items);
-    this.endpointSlices.resourceVersion = resourceVersion(endpointSlices);
-    this.nodes.objects = new Map(node === undefined ? [] : [[this.options.nodeName, node]]);
+    Object.assign(this.services, services);
+    Object.assign(this.endpointSlices, endpointSlices);
+    this.nodes.objects = indexObjects(node === undefined ? [] : [node]);
     this.nodes.resourceVersion = objectResourceVersion(node);
   }
 
@@ -1226,10 +1238,13 @@ export class KubernetesServiceProxy {
     }
   }
 
-  private async requestSync(signal: AbortSignal): Promise<void> {
+  private requestSync(signal: AbortSignal): Promise<void> {
     this.dirty = true;
-    if (this.reconcilePromise !== undefined) return this.reconcilePromise;
-    this.reconcilePromise = (async () => {
+    return this.reconcilePromise ??= Promise.resolve().then(() => this.reconcile(signal));
+  }
+
+  private async reconcile(signal: AbortSignal): Promise<void> {
+    try {
       let retryDelayMs = 250;
       while (this.dirty && !signal.aborted) {
         const waitMs = this.lastSyncAt + this.minSyncPeriodMs - Date.now();
@@ -1247,10 +1262,11 @@ export class KubernetesServiceProxy {
           retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
         }
       }
-    })().finally(() => {
+    } finally {
+      // Clear the worker in the same turn as the last dirty check. An event
+      // between that check and a separate .finally() would lose its wakeup.
       this.reconcilePromise = undefined;
-    });
-    return this.reconcilePromise;
+    }
   }
 
   // Events only update the local copy. Waiting for the rules here would hold
@@ -1263,13 +1279,7 @@ export class KubernetesServiceProxy {
     while (!signal.aborted) {
       try {
         if (relist) {
-          const selectors = new URLSearchParams();
-          if (fieldSelector !== undefined) selectors.set("fieldSelector", fieldSelector);
-          const snapshot = await this.api.list<KubernetesObject>(path + (selectors.size ? "?" + selectors.toString() : ""), signal);
-          const version = resourceVersion(snapshot);
-          if (version === undefined) throw new Error("Service proxy list is missing its resource version");
-          collection.objects = indexObjects(snapshot.items);
-          collection.resourceVersion = version;
+          Object.assign(collection, await this.readCollection(collection, signal));
           requestSync();
           relist = false;
         }
@@ -1278,6 +1288,7 @@ export class KubernetesServiceProxy {
         if (fieldSelector !== undefined) query.fieldSelector = fieldSelector;
         for await (const event of this.api.watch(path, query, signal, { restartOnExpired: true, replayLastRevision: true })) {
           if (signal.aborted) return;
+          retryDelayMs = 250;
           if (event.type !== "ADDED" && event.type !== "MODIFIED" && event.type !== "DELETED") continue;
           if (!isKubernetesObject(event.object)) throw new Error("Service proxy watch event is missing a valid object");
           const key = collectionKey(event.object);
@@ -1292,12 +1303,8 @@ export class KubernetesServiceProxy {
         retryDelayMs = 250;
       } catch (error) {
         if (signal.aborted) return;
-        if (error instanceof KubernetesApiError && error.statusCode === 410) {
-          relist = true;
-          retryDelayMs = 250;
-          continue;
-        }
-        this.onError(error);
+        // Repeatedly expired watches or list pages must also back off.
+        if (!(error instanceof KubernetesApiError && error.statusCode === 410)) this.onError(error);
       }
       relist = true;
       if (!signal.aborted) await waitForRetry(signal, retryDelayMs);

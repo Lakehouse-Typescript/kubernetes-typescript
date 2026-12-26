@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { networkInterfaces } from "node:os";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { PowerShellHcnTransport, type HcnInventory, type HcnOperation, type HcnTransport } from "../src/node/hcn-bridge.js";
 import {
@@ -254,27 +254,23 @@ test("HCN accepts legacy IDs and derives endpoint MACs for IPv4-mapped IPv6 addr
   assert.equal(endpoint?.MacAddress, "02-11-c0-00-02-03");
 });
 
-const hostInterface = Object.values(networkInterfaces()).flatMap((entries) => entries ?? [])
-  .find((entry) => entry.family === "IPv4" && entry.mac !== "00:00:00:00:00:00");
-
-test("HCN uses the matched interface MAC and expands full IPv6 addresses", {
-  skip: hostInterface === undefined,
-}, () => {
-  assert.ok(hostInterface);
+test("HCN uses the matched interface MAC and expands full IPv6 addresses", (context) => {
+  mockNodeInterfaces(context);
   const fullIpv6 = structuredClone(slices[1]!);
   fullIpv6.endpoints = [{
     addresses: ["fd01:0000:0000:0000:0000:0000:0000:0002"], nodeName: "n2", conditions: { ready: true },
   }];
   const plan = buildWindowsHcnPlan(inventory("Overlay"), [service], [fullIpv6], "n1", undefined,
-    [hostInterface.address], { networkName: "cluster", sourceVip: "10.9.0.1" });
+    ["192.0.2.42"], { networkName: "cluster", sourceVip: "10.9.0.1" });
   const source = [...plan.endpoints.values()].find((item) => item.IpConfigurations?.[0]?.IpAddress === "10.9.0.1");
   const endpoint = [...plan.endpoints.values()].find((item) =>
     item.IpConfigurations?.[0]?.IpAddress === "fd01::2");
-  assert.equal(source?.MacAddress, hostInterface.mac.replaceAll(":", "-"));
+  assert.equal(source?.MacAddress, "02-00-00-00-00-42");
   assert.equal(endpoint?.MacAddress, "02-11-02-00-00-00");
 });
 
-test("HCN reports missing networks and invalid overlay host interfaces", () => {
+test("HCN reports missing networks and invalid overlay host interfaces", (context) => {
+  mockNodeInterfaces(context);
   assert.throws(() => buildWindowsHcnPlan({ networks: [], endpoints: [], loadBalancers: [] }, [], [], "n1", undefined,
     ["192.0.2.1"], { networkName: "missing" }), /network missing was not found/);
   assert.throws(() => buildWindowsHcnPlan(inventory("Overlay"), [], [], "n1", undefined, ["192.0.2.1"], {

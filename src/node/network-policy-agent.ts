@@ -3,7 +3,7 @@ import { parseLegacyIpNetwork } from "../api/ip-network.js";
 import { createHash } from "node:crypto";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
-import { listProjectedPods } from "./list-pages.js";
+import { listSnapshot } from "./list-pages.js";
 import { projectNetworkPolicyPod } from "./network-policy-pod.js";
 import { shareNetworkPolicyChains } from "./network-policy-chains.js";
 import { assertNetfilterRules, hostAddress } from "./host-address.js";
@@ -724,10 +724,11 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
   }
 
   async initialize(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
     const [policies, namespaces, pods] = await Promise.all([
-      this.api.list<KubernetesObject>(policyCollectionPath, signal),
-      this.api.list<KubernetesObject>(namespaceCollectionPath, signal),
-      this.listPods(signal),
+      this.listCollection(policyCollectionPath, signal),
+      this.listCollection(namespaceCollectionPath, signal),
+      this.listCollection(podCollectionPath, signal),
     ]);
     this.replaceCollection("policies", policies);
     this.replaceCollection("namespaces", namespaces);
@@ -814,9 +815,9 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     return this.backend.podProjection === "network-policy" ? projectNetworkPolicyPod(pod) : pod;
   }
 
-  private async listPods(signal: AbortSignal): Promise<KubernetesList<KubernetesObject>> {
-    if (this.backend.podProjection !== "network-policy") return this.api.list(podCollectionPath, signal);
-    return listProjectedPods(this.api, podCollectionPath, projectNetworkPolicyPod, signal);
+  private listCollection(path: string, signal: AbortSignal): Promise<KubernetesList> {
+    const project = path === podCollectionPath && this.backend.podProjection === "network-policy" ? projectNetworkPolicyPod : undefined;
+    return listSnapshot(this.api, path, signal, project);
   }
 
   private async watchCollection(
@@ -829,7 +830,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     while (!signal.aborted) {
       if (relist) {
         try {
-          this.replaceCollection(kind, kind === "pods" ? await this.listPods(signal) : await this.api.list<KubernetesObject>(path, signal));
+          this.replaceCollection(kind, await this.listCollection(path, signal));
           relist = false;
           delayMs = 250;
           try {

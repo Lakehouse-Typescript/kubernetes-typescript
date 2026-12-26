@@ -40,10 +40,10 @@ export async function* listPages<T>(
   }
 }
 
-// Collect only the fields needed by the node. Unlike a public page iterator, we
-// can discard an expired snapshot and start over before publishing any items.
-export async function listProjectedPods(
-  api: ListClient, path: string, project: (pod: KubernetesObject) => KubernetesObject, signal?: AbortSignal,
+// Keep pages private until the snapshot is complete. Project objects as we go
+// so caches that only need a few fields can release each full page immediately.
+export async function listSnapshot(
+  api: ListClient, path: string, signal?: AbortSignal, project?: (object: KubernetesObject) => KubernetesObject,
 ): Promise<KubernetesList> {
   for (let attempt = 0; ; attempt++) {
     const items: KubernetesObject[] = [];
@@ -51,7 +51,7 @@ export async function listProjectedPods(
     try {
       for await (const page of listPages<KubernetesObject>(api, path, signal)) {
         resourceVersion = page.metadata?.resourceVersion;
-        for (const pod of page.items) items.push(project(pod));
+        for (const object of page.items) items.push(project ? project(object) : object);
       }
       signal?.throwIfAborted();
       return { metadata: { resourceVersion }, items };

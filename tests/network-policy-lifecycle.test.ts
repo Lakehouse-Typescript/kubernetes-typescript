@@ -40,7 +40,8 @@ class PolicyApi {
   readonly watchFailures = new Map<string, Error[]>();
   versionEvents = true;
 
-  async list(path: string): Promise<KubernetesList> {
+  async list(request: string): Promise<KubernetesList> {
+    const { pathname: path } = new URL(request, "http://localhost");
     this.listCalls.set(path, (this.listCalls.get(path) ?? 0) + 1);
     const failures = this.listFailures.get(path) ?? 0;
     if (failures > 0) {
@@ -379,14 +380,10 @@ test("NetworkPolicy batches watch changes and waits for Pod protection", async (
 
 test("NetworkPolicy projects watched Pods while retaining protected addresses", async () => {
   const api = new PolicyApi(), snapshots: KubernetesObject[][] = [];
-  const pagedApi = {
-    list: (path: string) => api.list(path.split("?")[0] ?? path),
-    watch: api.watch.bind(api),
-  };
   const backend: NetworkPolicyBackend = { podProjection: "network-policy", async sync(_policies, _namespaces, pods) {
     snapshots.push(structuredClone(pods));
   } };
-  const agent = new NetworkPolicyAgent(pagedApi as unknown as KubernetesApiClient, "worker", [], { backend });
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend });
   const controller = new AbortController();
   await agent.initialize(controller.signal);
   await agent.protectPod(pod, ["10.0.0.1"]);
@@ -615,7 +612,7 @@ test("NetworkPolicy exits a relist after the API aborts during a failed list", a
   const originalList = api.list.bind(api);
   let failRelist = false;
   context.mock.method(api, "list", async (path: string) => {
-    if (failRelist && path === paths.policies) {
+    if (failRelist && new URL(path, "http://localhost").pathname === paths.policies) {
       controller.abort();
       throw new Error("relist list failed");
     }

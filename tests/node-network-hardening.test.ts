@@ -82,7 +82,7 @@ test("a selected Pod without a usable address does not start unprotected", async
   const lists: Record<string, unknown[]> = {
     "/apis/networking.k8s.io/v1/networkpolicies": [policies[0]!.object], "/api/v1/namespaces": [...namespaces.values()],
   };
-  const api = { list: (path: string) => Promise.resolve({ metadata: { resourceVersion: "1" }, items: lists[path] ?? [] }) };
+  const api = { list: (path: string) => Promise.resolve({ metadata: { resourceVersion: "1" }, items: lists[new URL(path, "http://localhost").pathname] ?? [] }) };
   const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "n1", [], { backend: { sync: () => Promise.resolve() } });
   await agent.initialize(new AbortController().signal);
   await assert.rejects(agent.protectPod(pod("web", []), ["fe80::1%eth0"]), /no Pod IP/);
@@ -205,7 +205,7 @@ test("the service proxy applies a burst of events in one synchronization", { tim
   const api = {
     list: (path: string) => {
       lists.push(path);
-      return Promise.resolve({ metadata: { resourceVersion: "1" }, items: path.endsWith("services") ? [service("web-0", { clusterIP: "10.96.0.1" })] : [] });
+      return Promise.resolve({ metadata: { resourceVersion: "1" }, items: new URL(path, "http://localhost").pathname.endsWith("services") ? [service("web-0", { clusterIP: "10.96.0.1" })] : [] });
     },
     get: () => Promise.resolve(node("192.0.2.1", "1", "Ready")),
     async *watch(path: string, _query: Record<string, string>, signal: AbortSignal) {

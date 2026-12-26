@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { readFile, readdir, statfs } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
-import { listProjectedPods } from "./list-pages.js";
+import { listSnapshot } from "./list-pages.js";
 import {
   PodRuntimeReconciler,
   type NodePressureResource,
@@ -1260,7 +1260,7 @@ export class NodeAgent {
   private listAssignedPods(signal: AbortSignal): Promise<KubernetesList> {
     const query = new URLSearchParams({ fieldSelector: `spec.nodeName=${this.nodeName}` });
     // Cleanup and admission decisions need every Pod from the same snapshot.
-    return listProjectedPods(this.api, podCollectionPath() + "?" + query, pod => pod, signal);
+    return listSnapshot(this.api, podCollectionPath() + "?" + query, signal);
   }
 
   private async retryDeferredResizes(signal: AbortSignal): Promise<void> {

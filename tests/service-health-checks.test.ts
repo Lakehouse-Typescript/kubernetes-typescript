@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
-import { networkInterfaces } from "node:os";
 import test from "node:test";
+import { mockNodeInterfaces } from "./helpers/node-interfaces.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { KubernetesApiError, type KubernetesApiClient } from "../src/node/kubernetes-api-client.js";
 import { KubernetesServiceProxy, ServiceHealthCheckServer, parseIpCidr, topologyPreferredTargets, trafficPolicyTargets } from "../src/node/service-proxy.js";
@@ -15,10 +15,8 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-const loopbackAvailable = Object.values(networkInterfaces()).flatMap((addresses) => addresses ?? [])
-  .some((address) => address.address === "127.0.0.1");
-
-test("Service health checks reflect proxy health and distinct ready local endpoints", { skip: !loopbackAvailable }, async () => {
+test("Service health checks reflect proxy health and distinct ready local endpoints", async (context) => {
+  mockNodeInterfaces(context);
   const port = await freePort();
   let nextPort = await freePort();
   while (nextPort === port) nextPort = await freePort();
@@ -32,6 +30,8 @@ test("Service health checks reflect proxy health and distinct ready local endpoi
       { nodeName: "worker", addresses: ["10.0.0.2"], targetRef: { uid: "two" } },
       { nodeName: "other", addresses: ["10.0.0.3"] }, { nodeName: "worker", addresses: ["10.0.0.4"], conditions: { ready: false } }]),
     slice("ipv6", [{ nodeName: "worker", addresses: ["2001:db8::1"], targetRef: { uid: "one" } }]),
+    { ...slice("other", []), metadata: { namespace: "other", labels: { "kubernetes.io/service-name": "web" } },
+      get endpoints() { return assert.fail("unrelated endpoints should not be scanned"); } },
   ];
   const health = (target: number) => fetch(`http://127.0.0.1:${target}/healthz`);
   try {
@@ -49,7 +49,9 @@ test("Service health checks reflect proxy health and distinct ready local endpoi
     await server.sync([{ ...service, spec: { ...service.spec, healthCheckNodePort: nextPort } }], slices, "worker");
     response = await health(nextPort);
     assert.equal(response.status, 200); await response.text();
-    await server.sync([{ ...service, metadata: { ...service.metadata, labels: { "service.kubernetes.io/service-proxy-name": "other" } } }], slices, "worker");
+    const unassigned = { ...service, metadata: { ...service.metadata, labels: { "service.kubernetes.io/service-proxy-name": "other" } } };
+    const unused = { ...slice("unused", []), get metadata() { return assert.fail("no health checks remain"); } };
+    await server.sync([unassigned], [unused], "worker");
     await assert.rejects(health(nextPort));
   } finally { await server.stop(); }
 });
@@ -73,7 +75,7 @@ test("Service proxy retries synchronization and relists expired watches", { time
   const relisted = new Promise<void>((resolve) => { ready = resolve; });
   const api = {
     async list(path: string) {
-      if (path === "/api/v1/services") serviceLists++;
+      if (new URL(path, "http://localhost").pathname === "/api/v1/services") serviceLists++;
       return { items: [], metadata: { resourceVersion: String(serviceLists + 10) } };
     },
     async get() { throw new KubernetesApiError(404, "NotFound", "node is not registered"); },
