@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mergePatch } from "../src/api/patch.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { NodeAgent } from "../src/node/node-agent.js";
 
@@ -74,7 +75,8 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
       },
       async patchStatus(_path: string, _version: string | undefined, status: Record<string, unknown>) {
         statusWrites.push(structuredClone(status));
-        current = { ...current, status: structuredClone(status) };
+        // A status merge patch retains unreported capacity, e.g. when sysfs is unavailable.
+        current = { ...current, status: mergePatch(current.status, status) as Record<string, unknown> };
         return structuredClone(current);
       },
     },
@@ -161,7 +163,8 @@ test("NodeAgent reports readiness, preserves addresses, and skips an unchanged s
     { type: "InternalIP", address: "10.0.0.1" },
   ]);
   assert.equal((fallbackStatus.nodeInfo as Record<string, unknown>).containerRuntimeVersion, "unknown://unknown");
-  assert.equal((fallbackStatus.capacity as Record<string, unknown>)?.["ephemeral-storage"], undefined);
+  assert.equal((statusWrites.at(-1)!.capacity as Record<string, unknown>)["ephemeral-storage"], undefined);
+  assert.equal((fallbackStatus.capacity as Record<string, unknown>)["ephemeral-storage"], "10000");
   assert.deepEqual(fallbackStatus.declaredFeatures, []);
 
   const reportsBeforeDueRefresh = statusWrites.length;

@@ -1,9 +1,29 @@
 import assert from "node:assert/strict";
 import os from "node:os";
-import { isIP } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { NodeAgent, type NodeAgentOptions } from "../src/node/node-agent.js";
+
+const address = (value: string, family: "IPv4" | "IPv6", internal = false, scopeid = 0) => ({
+  address: value, family, internal, scopeid, netmask: family === "IPv4" ? "255.255.255.0" : "ffff:ffff:ffff:ffff::",
+  mac: "00:00:00:00:00:00", cidr: null,
+});
+
+// Exercise both address families even on hosts with a single interface or no netlink access.
+const originalNetworkInterfaces = os.networkInterfaces;
+let interfaces: ReturnType<typeof os.networkInterfaces>;
+test.beforeEach(() => {
+  interfaces = {
+    eth0: [address("2001:db8::1", "IPv6"), address("192.0.2.1", "IPv4")],
+    eth1: [address("192.0.2.2", "IPv4"), address("2001:db8::2", "IPv6")],
+  };
+  Object.assign(os, { networkInterfaces: () => interfaces });
+  syncBuiltinESMExports();
+});
+test.afterEach(() => {
+  Object.assign(os, { networkInterfaces: originalNetworkInterfaces });
+  syncBuiltinESMExports();
+});
 
 test("NodeAgent discovers one valid host address per family when addresses are not configured", {
   skip: process.platform !== "linux",
@@ -13,55 +33,39 @@ test("NodeAgent discovers one valid host address per family when addresses are n
     apiEndpoint: "http://127.0.0.1:6443",
     apiToken: "local-test-token",
     runtimeEndpoint: "unix:///tmp/kubernetes-typescript-test-cri.sock",
-  }) as unknown as { hostIp: string; hostIps: string[] };
-
-  assert.ok(agent.hostIps.length > 0);
-  assert.equal(agent.hostIp, agent.hostIps[0]);
-  assert.ok(agent.hostIps.every((address) => isIP(address) !== 0));
-  assert.ok(agent.hostIps.filter((address) => isIP(address) === 4).length <= 1);
-  assert.ok(agent.hostIps.filter((address) => isIP(address) === 6).length <= 1);
-  if (agent.hostIps.length === 2) assert.deepEqual(agent.hostIps.map(isIP), [4, 6]);
+  }) as unknown as { hostIp: string; hostIps: string[]; close(): void };
+  try {
+    assert.deepEqual(agent.hostIps, ["192.0.2.1", "2001:db8::1"]);
+    assert.equal(agent.hostIp, agent.hostIps[0]);
+  } finally { agent.close(); }
 });
 
 test("NodeAgent filters unusable interface addresses and falls back to loopback", {
   skip: process.platform !== "linux",
 }, () => {
-  const originalNetworkInterfaces = os.networkInterfaces;
-  let interfaces: ReturnType<typeof os.networkInterfaces> = {};
-  Object.assign(os, { networkInterfaces: () => interfaces });
-  syncBuiltinESMExports();
   const defaults: NodeAgentOptions = {
     nodeName: "worker", apiEndpoint: "http://127.0.0.1:6443", apiToken: "local-test-token",
     runtimeEndpoint: "unix:///tmp/kubernetes-typescript-test-cri.sock",
   };
-  const address = (value: string, family: "IPv4" | "IPv6", internal = false, scopeid = 0) => ({
-    address: value, family, internal, scopeid, netmask: family === "IPv4" ? "255.255.255.0" : "ffff:ffff:ffff:ffff::",
-    mac: "00:00:00:00:00:00", cidr: null,
-  });
-  try {
-    interfaces = {
-      empty: undefined,
-      loopback: [address("127.0.0.1", "IPv4", true)],
-      invalid: [address("999.0.0.1", "IPv4")],
-      linkLocal: [address("fe80::1%eth0", "IPv6", false, 2)],
-      eth0: [
-        address("192.0.2.10", "IPv4"),
-        address("192.0.2.10", "IPv4"),
-        address("2001:db8::10%eth0", "IPv6"),
-      ],
-    };
-    const discovered = new NodeAgent(defaults) as unknown as { hostIps: string[]; close(): void };
-    try { assert.deepEqual(discovered.hostIps, ["192.0.2.10", "2001:db8::10"]); }
-    finally { discovered.close(); }
+  interfaces = {
+    empty: undefined,
+    loopback: [address("127.0.0.1", "IPv4", true)],
+    invalid: [address("999.0.0.1", "IPv4")],
+    linkLocal: [address("fe80::1%eth0", "IPv6", false, 2)],
+    eth0: [
+      address("192.0.2.10", "IPv4"),
+      address("192.0.2.10", "IPv4"),
+      address("2001:db8::10%eth0", "IPv6"),
+    ],
+  };
+  const discovered = new NodeAgent(defaults) as unknown as { hostIps: string[]; close(): void };
+  try { assert.deepEqual(discovered.hostIps, ["192.0.2.10", "2001:db8::10"]); }
+  finally { discovered.close(); }
 
-    interfaces = { empty: undefined, unusable: [address("::1", "IPv6", true), address("bad", "IPv4")] };
-    const fallback = new NodeAgent(defaults) as unknown as { hostIps: string[]; close(): void };
-    try { assert.deepEqual(fallback.hostIps, ["127.0.0.1"]); }
-    finally { fallback.close(); }
-  } finally {
-    Object.assign(os, { networkInterfaces: originalNetworkInterfaces });
-    syncBuiltinESMExports();
-  }
+  interfaces = { empty: undefined, unusable: [address("::1", "IPv6", true), address("bad", "IPv4")] };
+  const fallback = new NodeAgent(defaults) as unknown as { hostIps: string[]; close(): void };
+  try { assert.deepEqual(fallback.hostIps, ["127.0.0.1"]); }
+  finally { fallback.close(); }
 });
 
 test("NodeAgent validates node addresses and resource reporting limits", { skip: process.platform !== "linux" }, () => {

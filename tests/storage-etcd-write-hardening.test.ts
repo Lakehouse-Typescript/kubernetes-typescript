@@ -169,7 +169,6 @@ etcdTest("an unchanged update confirms the stored version in one request and wri
   const version = created.metadata.resourceVersion!;
   const watch = await other.watch({ resource: configMaps, includeInitialState: false });
   try {
-    const revision = await other.currentRevision();
     const { resourceVersion: _version, ...metadata } = created.metadata;
     const same = { data: created.data, metadata, kind: created.kind, apiVersion: created.apiVersion } as KubernetesObject;
     const before = [proxy.count(txn), proxy.count(range)];
@@ -181,7 +180,9 @@ etcdTest("an unchanged update confirms the stored version in one request and wri
     assert.deepEqual(await store.update(configMaps, same), created);
     const cached = new ReadCachingObjectStore(store);
     assert.deepEqual(await cached.update(configMaps, same, version, { previous: created }), created);
-    assert.equal(await other.currentRevision(), revision);
+    // Concurrent suites can advance the global etcd revision under another prefix.
+    // Check the persisted object, including its own resource version, through the other client.
+    assert.deepEqual(await other.get(configMaps, "default", "one"), created);
 
     // The precondition applies even when nothing would change.
     const stale = { ...created, metadata: { ...created.metadata, resourceVersion: "1" } };
