@@ -5,6 +5,7 @@ import { createSocket, type Socket as DatagramSocket } from "node:dgram";
 import { createConnection, createServer, isIP, type Server as TcpServer, type Socket as TcpSocket } from "node:net";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError } from "./kubernetes-api-client.js";
+import { listProjectedPods } from "./list-pages.js";
 import { ipv4Bytes, ipv6Bytes } from "./ip-address.js";
 import { DnsClientAccess } from "./dns-client-access.js";
 import { DnsResponseCache } from "./dns-response-cache.js";
@@ -297,6 +298,17 @@ function objectKey(value: unknown): string | undefined {
   return `${stringValue(metadata?.namespace) ?? ""}/${name}`;
 }
 
+// DNS only needs the fields used by the verified Pod records and forwarding client index.
+function projectDnsPod(pod: KubernetesObject): KubernetesObject {
+  const status = record(pod.status);
+  return {
+    apiVersion: pod.apiVersion, kind: pod.kind,
+    metadata: { name: pod.metadata.name, namespace: pod.metadata.namespace },
+    spec: { hostNetwork: record(pod.spec)?.hostNetwork === true },
+    status: { podIP: stringValue(status?.podIP), podIPs: records(status?.podIPs).map(({ ip }) => ({ ip: stringValue(ip) })) },
+  };
+}
+
 function endpointSliceServiceName(slice: KubernetesObject): string | undefined {
   return stringValue(record(slice.metadata.labels)?.["kubernetes.io/service-name"]);
 }
@@ -523,7 +535,9 @@ export class ClusterDnsServer {
   }
 
   private async refreshCache(path: string, cache: Map<string, KubernetesObject>, signal?: AbortSignal): Promise<string | undefined> {
-    const snapshot = await this.api.list<KubernetesObject>(path, signal);
+    const snapshot = cache === this.pods
+      ? await listProjectedPods(this.api, path, projectDnsPod, signal)
+      : await this.api.list<KubernetesObject>(path, signal);
     cache.clear();
     if (cache === this.endpointSlices) this.endpointSlicesByService.clear();
     if (cache === this.pods) this.podAddressCounts.clear();
@@ -579,10 +593,11 @@ export class ClusterDnsServer {
               if (cache === this.pods) this.clientAccess.removePod(key);
             } else if (event.type === "ADDED" || event.type === "MODIFIED") {
               if (isKubernetesObject(event.object)) {
-                if (cache === this.endpointSlices) this.updateEndpointSliceIndex(key, cache.get(key), event.object);
-                if (cache === this.pods) this.updatePodAddressIndex(cache.get(key), event.object);
-                cache.set(key, event.object);
-                if (cache === this.pods) this.clientAccess.updatePod(event.object);
+                const object = cache === this.pods ? projectDnsPod(event.object) : event.object;
+                if (cache === this.endpointSlices) this.updateEndpointSliceIndex(key, cache.get(key), object);
+                if (cache === this.pods) this.updatePodAddressIndex(cache.get(key), object);
+                cache.set(key, object);
+                if (cache === this.pods) this.clientAccess.updatePod(object);
               }
             }
           }

@@ -109,7 +109,26 @@ Pass an `apiServer.store` to use another object store. The optional
 settings as the CLI. Set `componentServers: true` to expose component health
 endpoints.
 
-The typed HTTP client is available from `kubernetes-typescript/client`.
+### List large collections
+
+Use `listPages()` to read a snapshot one page at a time. This example counts
+running Pods without keeping the entire list in memory.
+
+```ts
+import { KubernetesApiClient } from "kubernetes-typescript/client";
+
+const client = new KubernetesApiClient("http://127.0.0.1:6443", process.env.KUBERNETES_API_TOKEN!);
+let count = 0;
+for await (const page of client.listPages("/api/v1/pods?fieldSelector=status.phase%3DRunning&limit=250")) {
+  count += page.items.length;
+}
+console.log(count);
+```
+
+The default page size is 500. The client preserves selectors and only requests
+the next page when the loop advances. Pass an `AbortSignal` as the second
+argument to cancel. If the server returns HTTP 410, discard the partial result
+and start a fresh list. Use `list()` for a single request.
 
 ### Recover a create after a connection interruption
 

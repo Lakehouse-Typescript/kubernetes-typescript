@@ -1,14 +1,14 @@
 import { isRecord } from "../api/types.js";
 import type { KubernetesObject } from "../api/types.js";
 import { KubernetesApiError } from '../error-definitions.js';
-
+import { listPages } from "./list-pages.js";
 
 export { KubernetesApiError } from '../error-definitions.js';
 
 export interface KubernetesList<T = KubernetesObject> {
   apiVersion?: string;
   kind?: string;
-  metadata?: { resourceVersion?: string; [key: string]: unknown };
+  metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number; [key: string]: unknown };
   items: T[];
 }
 
@@ -106,6 +106,14 @@ export class KubernetesApiClient {
 
   async list<T = KubernetesObject>(path: string, signal?: AbortSignal): Promise<KubernetesList<T>> {
     return this.get<KubernetesList<T>>(path, signal);
+  }
+
+  /**
+   * Read one snapshot on demand. Set limit in the path to override the default of 500.
+   * If the snapshot expires, discard partial results and restart the list on HTTP 410.
+   */
+  listPages<T = KubernetesObject>(path: string, signal?: AbortSignal): AsyncGenerator<KubernetesList<T>> {
+    return listPages<T>(this, path, signal);
   }
 
   async create<T = KubernetesObject>(path: string, value: unknown, signal?: AbortSignal): Promise<T> {

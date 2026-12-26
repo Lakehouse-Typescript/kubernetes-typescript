@@ -40,6 +40,57 @@ test("DNS access follows Pod addresses and excludes host network Pods", () => {
   assert.throws(() => new DnsClientAccess(["invalid"]));
 });
 
+test("DNS replaces Pod addresses only after all pages succeed and keeps only DNS fields", async () => {
+  const path = "/api/v1/pods";
+  let attempts = 0;
+  const api = {
+    async list(request: string) {
+      const query = new URL(request, "http://localhost").searchParams;
+      assert.equal(query.get("limit"), "500");
+      if (!query.has("continue")) {
+        attempts++;
+        if (attempts === 1) return { metadata: { resourceVersion: "1" }, items: [pod("old", "10.0.0.1")] };
+        const next = pod("new", "10.0.0.2");
+        next.metadata.annotations = { description: "large payload" };
+        next.spec = { containers: [{ name: "app" }] };
+        next.status = { ...next.status, podIPs: [{ ip: "2001:db8::2" }], containerStatuses: [{ name: "app" }] };
+        return { metadata: { resourceVersion: String(attempts), continue: "more" }, items: [next] };
+      }
+      assert.equal(query.get("continue"), "more");
+      if (attempts < 4) throw new KubernetesApiError(410, "Expired", "expired");
+      return { metadata: { resourceVersion: "4" }, items: [pod("host", "10.0.0.3", true)] };
+    },
+  } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], podMode: "verified" });
+  const internal = server as unknown as {
+    refreshCache(path: string, cache: Map<string, KubernetesObject>): Promise<string>;
+    pods: Map<string, KubernetesObject>;
+    clientAccess: DnsClientAccess;
+    lookup(question: { name: string; type: number }): { responseCode: number };
+  };
+  const refresh = () => internal.refreshCache(path, internal.pods);
+  const lookup = (ip: string) => internal.lookup({ name: ip + ".default.pod.cluster.local", type: 1 }).responseCode;
+  try {
+    assert.equal(await refresh(), "1");
+    await assert.rejects(refresh(), { statusCode: 410 });
+    assert.equal(attempts, 3);
+    assert.deepEqual([...internal.pods.keys()], ["default/old"]);
+    assert.equal(lookup("10-0-0-1"), 0);
+    assert.equal(lookup("10-0-0-2"), 3);
+    assert.equal(await refresh(), "4");
+    assert.equal(lookup("10-0-0-1"), 3);
+    assert.equal(lookup("10-0-0-2"), 0);
+    assert.equal(internal.clientAccess.allows("10.0.0.1"), false);
+    assert.equal(internal.clientAccess.allows("2001:db8::2"), true);
+    assert.equal(internal.clientAccess.allows("10.0.0.3"), false);
+    const cached = internal.pods.get("default/new");
+    assert.ok(cached);
+    assert.equal(cached.metadata.annotations, undefined);
+    assert.equal(cached.spec?.containers, undefined);
+    assert.equal(cached.status?.containerStatuses, undefined);
+  } finally { server.close(); }
+});
+
 test("DNS watches update and remove cached resources and refresh forwarding configuration", async () => {
   const paths = ["/api/v1/services", "/apis/discovery.k8s.io/v1/endpointslices", "/api/v1/pods", "/api/v1/namespaces"];
   const initial = new Map<string, KubernetesObject>([
@@ -52,7 +103,11 @@ test("DNS watches update and remove cached resources and refresh forwarding conf
   const allProcessed = new Promise<void>((resolve) => { ready = resolve; });
   let config: "valid" | "missing" | "invalid" = "valid";
   const api = {
-    async list(path: string) { return { metadata: { resourceVersion: "7" }, items: [initial.get(path)!] }; },
+    async list(path: string) {
+      const resource = initial.get(new URL(path, "http://localhost").pathname);
+      assert.ok(resource);
+      return { metadata: { resourceVersion: "7" }, items: [resource] };
+    },
     async get() {
       if (config === "missing") throw new KubernetesApiError(404, "NotFound", "missing");
       return { data: config === "valid" ? { stubDomains: '{"example.test":["192.0.2.1"]}' } : { stubDomains: "invalid" } };
@@ -71,7 +126,7 @@ test("DNS watches update and remove cached resources and refresh forwarding conf
   } as unknown as KubernetesApiClient;
   const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], podMode: "insecure", forwardConfigMap: "system/dns" });
   const internal = server as unknown as { refreshForwardConfig(): Promise<void>; forwardConfig: { stubDomains: Array<{ domain: string }> };
-    clientAccess: DnsClientAccess; endpointSlicesByService: Map<string, unknown> };
+    clientAccess: DnsClientAccess; endpointSlicesByService: Map<string, unknown>; pods: Map<string, KubernetesObject> };
   const stop = new AbortController();
   const running = server.run(stop.signal);
   try {
@@ -79,6 +134,8 @@ test("DNS watches update and remove cached resources and refresh forwarding conf
     assert.equal(server.serviceSnapshot()[0]?.metadata.labels?.updated, "yes");
     assert.equal(server.serviceSnapshot().length, 1);
     assert.equal(internal.clientAccess.allows("10.1.0.1"), true);
+    assert.deepEqual([...internal.pods.keys()], ["default/web"]);
+    assert.equal(internal.pods.get("default/web")?.metadata.labels, undefined);
     assert.equal(internal.endpointSlicesByService.has("default/web"), true);
     await internal.refreshForwardConfig();
     assert.equal(internal.forwardConfig.stubDomains[0]?.domain, "example.test");
@@ -342,7 +399,7 @@ test("reverse DNS and headless names follow ready endpoints across address famil
 
 test("Pod DNS modes verify namespace and dual-stack Pod addresses", async () => {
   const pods = [{ ...pod("worker", "10.0.0.1"), status: { podIP: "10.0.0.1", podIPs: [{ ip: "10.0.0.1" }, { ip: "2001:db8::1" }] } }];
-  const api = { list: async (path: string) => ({ items: path.endsWith("pods") ? pods : path.endsWith("namespaces")
+  const api = { list: async (path: string) => ({ items: path.startsWith("/api/v1/pods") ? pods : path.endsWith("namespaces")
     ? [{ apiVersion: "v1", kind: "Namespace", metadata: { name: "default" } }] : [] }) } as unknown as KubernetesApiClient;
   for (const mode of ["disabled", "verified", "insecure"] as const) {
     const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"], port: await freePort(), podMode: mode });

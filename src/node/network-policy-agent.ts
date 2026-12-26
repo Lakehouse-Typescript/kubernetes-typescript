@@ -3,6 +3,7 @@ import { parseLegacyIpNetwork } from "../api/ip-network.js";
 import { createHash } from "node:crypto";
 import { isKubernetesObject, type KubernetesObject } from "../api/types.js";
 import { KubernetesApiClient, KubernetesApiError, type KubernetesList, type KubernetesWatchEvent } from "./kubernetes-api-client.js";
+import { listProjectedPods } from "./list-pages.js";
 import { projectNetworkPolicyPod } from "./network-policy-pod.js";
 import { shareNetworkPolicyChains } from "./network-policy-chains.js";
 import { assertNetfilterRules, hostAddress } from "./host-address.js";
@@ -815,33 +816,7 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
 
   private async listPods(signal: AbortSignal): Promise<KubernetesList<KubernetesObject>> {
     if (this.backend.podProjection !== "network-policy") return this.api.list(podCollectionPath, signal);
-    // Each page is projected before the next response is read. Continuations
-    // share a snapshot revision, which becomes the starting point for the watch.
-    for (let attempt = 0; ; attempt++) {
-      const items: KubernetesObject[] = [], seen = new Set<string>();
-      let continuation: string | undefined, revision: string | undefined;
-      try {
-        do {
-          const query = new URLSearchParams({ limit: "500" });
-          if (continuation !== undefined) query.set("continue", continuation);
-          const page = await this.api.list<KubernetesObject>(`${podCollectionPath}?${query}`, signal);
-          const version = stringValue(page.metadata?.resourceVersion);
-          if (version === undefined || version === "" || (revision !== undefined && version !== revision)) {
-            throw new Error("NetworkPolicy Pod pages must share a resource version");
-          }
-          revision = version;
-          for (const pod of page.items) items.push(this.projectPod(pod));
-          continuation = stringValue(page.metadata?.continue) || undefined;
-          if (continuation !== undefined) {
-            if (seen.has(continuation)) throw new Error("NetworkPolicy Pod list repeated a continuation");
-            seen.add(continuation);
-          }
-        } while (continuation !== undefined);
-        return { metadata: { resourceVersion: revision }, items };
-      } catch (error) {
-        if (!(error instanceof KubernetesApiError) || error.statusCode !== 410 || attempt > 0) throw error;
-      }
-    }
+    return listProjectedPods(this.api, podCollectionPath, projectNetworkPolicyPod, signal);
   }
 
   private async watchCollection(

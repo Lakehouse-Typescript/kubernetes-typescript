@@ -4,6 +4,14 @@ The [design choices](decisions.md) include ranked approaches and local measureme
 
 Run each scenario in its own process with Node.js 22.13 or newer and the project dependencies installed.
 
+Measure the heap retained by the DNS Pod cache after one refresh from a local
+HTTP fixture. The benchmark checks the snapshot version, cache size and every
+Pod address. Run it in separate processes to compare revisions.
+
+```sh
+node --expose-gc --import tsx benchmarks/dns-pod-cache.mjs --pods 10000 --bytes 4096
+```
+
 Compare filtered and unrestricted HTTP watches with a replay from the
 same resource version. Each cycle updates, deletes and recreates ConfigMaps,
 verifies the original paginated snapshot and checks delivery of a live

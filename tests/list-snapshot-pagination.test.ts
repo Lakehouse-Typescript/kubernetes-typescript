@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
+import { KubernetesApiClient } from "../src/client/index.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
 import { MemoryObjectStore } from "../src/storage/memory-object-store.js";
 
@@ -49,6 +50,15 @@ test("filtered list continuations retain their snapshot across changes and scan 
     assert.equal(second.metadata.continue, "");
     assert.equal((await get(path, { ...query, labelSelector: "app=other", continue: first.metadata.continue })).status, 400);
     assert.equal((await get(path, { ...query, resourceVersion: revision, continue: first.metadata.continue })).status, 400);
+    const client = new KubernetesApiClient(base, "test-token");
+    const versions = [], matched = [];
+    const params = new URLSearchParams({ ...query, resourceVersion: revision, resourceVersionMatch: "Exact" });
+    for await (const page of client.listPages(path + "?" + params)) {
+      versions.push(page.metadata?.resourceVersion);
+      matched.push(...page.items.map((item) => item.metadata.name));
+    }
+    assert.deepEqual(versions, [revision, revision]);
+    assert.deepEqual(matched, ["item-000", "item-040", "item-080", "item-120"]);
     const exact = await list(path, { resourceVersion: revision, resourceVersionMatch: "Exact", labelSelector: "app=web" });
     assert.deepEqual(names(exact), ["one/item-000", "one/item-040", "one/item-080", "one/item-120"]);
     const latest = await list(path, { limit: "0", resourceVersion: revision, resourceVersionMatch: "NotOlderThan", labelSelector: "app=web" });
