@@ -47,9 +47,14 @@ pages. The client manages continuation tokens and resource versions.
 
 Each event includes a `resourceVersion`. Several changes can share one
 version. Reconnects can replay those changes, so applying one twice must
-be safe. HTTP 410 during paging or watching discards the expired snapshot
-and starts a fresh list after a short backoff. Other list errors and
-permanent watch errors reach the caller. Abort the signal to stop.
+be safe. A streamed `ERROR` never advances the watch revision, even if its
+status object includes a resource version.
+
+HTTP 410 during paging or watching discards the expired snapshot and
+starts a fresh list after a short backoff. Watches retry HTTP 429 and 5xx
+responses even when a proxy returns plain text or HTML. Other list errors,
+permanent watch errors and malformed events reach the caller. Aborting
+the signal also stops delivery of events already buffered by the client.
 
 The complete snapshot must fit in memory. For incremental processing,
 use `listPages(path, signal)`. When resuming from a saved `continue` token,

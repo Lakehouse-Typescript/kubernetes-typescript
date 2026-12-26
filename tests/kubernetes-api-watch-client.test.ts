@@ -95,3 +95,66 @@ test("node API watches can delegate expired revisions to the caller", async (con
   const aborted = client.watch("/api/v1/pods", {}, AbortSignal.abort());
   assert.equal((await aborted.next()).done, true);
 });
+
+test("watch retries use HTTP status when the response is not JSON", async (context) => {
+  const responses = [
+    new Response("Too many requests", { status: 429 }),
+    new Response("<html>Unavailable</html>", { status: 503 }),
+    new Response("Forbidden", { status: 403 }),
+  ];
+  context.mock.method(globalThis, "fetch", async () => {
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const retries: number[] = [];
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const watch = client.watch("/api/v1/pods", {}, new AbortController().signal, {
+    onRetry(error) {
+      assert.ok(error instanceof KubernetesApiError);
+      retries.push(error.statusCode);
+    },
+  });
+  await assert.rejects(watch.next(), (error: unknown) => error instanceof KubernetesApiError && error.statusCode === 403);
+  assert.deepEqual(retries, [429, 503]);
+  context.mock.method(globalThis, "fetch", async () => new Response("bad JSON"));
+  await assert.rejects(client.get("/api/v1/pods"), /invalid JSON with HTTP 200/);
+});
+
+test("watch ignores a trailing ERROR revision when resuming without replay", async (context) => {
+  const requests: Array<string | null> = [];
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    requests.push(url.searchParams.get("resourceVersion"));
+    return requests.length === 1
+      ? new Response(event("ADDED", "6") + "\n" + JSON.stringify({ type: "ERROR", object: { code: 500, metadata: { resourceVersion: "99" } } }))
+      : new Response(event("MODIFIED", "7"));
+  });
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const watch = client.watch("/api/v1/pods", { resourceVersion: "5" }, new AbortController().signal);
+  try {
+    assert.equal((await watch.next()).value?.type, "ADDED");
+    assert.equal((await watch.next()).value?.type, "MODIFIED");
+    assert.deepEqual(requests, ["5", "6"]);
+  } finally { await watch.return(undefined); }
+});
+
+test("abort stops events already buffered in the same chunk", async (context) => {
+  context.mock.method(globalThis, "fetch", async () => new Response(event("ADDED", "1") + "\n" + event("DELETED", "2") + "\n"));
+  const controller = new AbortController();
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const watch = client.watch("/api/v1/pods", {}, controller.signal);
+  assert.equal((await watch.next()).value?.type, "ADDED");
+  controller.abort();
+  assert.equal((await watch.next()).done, true);
+});
+
+test("malformed watch envelopes fail without retrying or yielding", async (context) => {
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  for (const body of ["null\n", "{}", '{"type":"ADDED","object":null}\n', '{"type":1,"object":{}}']) {
+    const fetchMock = context.mock.method(globalThis, "fetch", async () => new Response(body));
+    const watch = client.watch("/api/v1/pods", {}, new AbortController().signal, {
+      onRetry() { assert.fail("malformed response must not retry"); },
+    });
+    await assert.rejects(watch.next(), /Invalid Kubernetes watch event/);
+    fetchMock.mock.restore();
+  }
+});

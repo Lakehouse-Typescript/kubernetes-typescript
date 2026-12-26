@@ -114,3 +114,39 @@ test("listAndWatch replays the last revision when a watch ends between two chang
   assert.deepEqual(names, ["a", "a", "b"]);
   assert.deepEqual(requests.map(request => request.searchParams.get("resourceVersion")), [null, "1", "1"]);
 });
+
+test("an ERROR cannot mark a partially delivered revision complete", async (context) => {
+  const added = (name: string) => ({ type: "ADDED", object: { metadata: { name, resourceVersion: "6" } } });
+  const requests: Array<string | null> = [];
+  const responses = [
+    page("5", []),
+    stream(added("a"), { type: "ERROR", object: { code: 503, metadata: { resourceVersion: "99" } } }),
+    stream(added("a"), added("b")),
+  ];
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    requests.push(url.searchParams.get("resourceVersion"));
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const names: string[] = [];
+  for await (const change of client().listAndWatch(path, new AbortController().signal)) {
+    if (change.type === "ADDED") names.push(change.object.metadata.name!);
+    if (names.length === 3) break;
+  }
+  assert.deepEqual(requests, [null, "5", "5"]);
+  assert.deepEqual(names, ["a", "a", "b"]);
+});
+
+test("listAndWatch restarts a partial list even when HTTP 410 carries plain text", async (context) => {
+  const responses = [page("1", ["partial"], "next"), new Response("Gone", { status: 410 }), page("2", ["new"])];
+  context.mock.method(globalThis, "fetch", async () => {
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const changes = client().listAndWatch(path, new AbortController().signal);
+  try {
+    const snapshot = await changes.next();
+    assert.ok(!snapshot.done && snapshot.value.type === "SNAPSHOT");
+    assert.deepEqual(snapshot.value.items.map(item => item.metadata.name), ["new"]);
+  } finally { await changes.return(undefined); }
+});

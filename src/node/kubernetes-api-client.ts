@@ -49,6 +49,8 @@ async function readJson(response: Response): Promise<unknown> {
   try {
     return JSON.parse(body) as unknown;
   } catch {
+    // A proxy may return plain text or HTML. Keep the HTTP status for retry and relist decisions.
+    if (!response.ok) return {};
     throw new Error(`Kubernetes API returned invalid JSON with HTTP ${response.status}`);
   }
 }
@@ -58,10 +60,17 @@ function watchResourceVersion(value: unknown): string | undefined {
   return typeof value.metadata.resourceVersion === "string" ? value.metadata.resourceVersion : undefined;
 }
 
-function watchStatusError(value: unknown): KubernetesApiError {
-  const status = isRecord(value) ? value as KubernetesStatusBody : {};
-  const code = typeof status.code === "number" ? status.code : 500;
-  return statusError(code, value);
+function parseWatchEvent(line: string): KubernetesWatchEvent {
+  const event: unknown = JSON.parse(line);
+  if (!isRecord(event) || typeof event.type !== "string" || !event.type || !isRecord(event.object)) {
+    throw new Error("Invalid Kubernetes watch event");
+  }
+  // A Status object is not progress, even when it carries a resource version.
+  if (event.type === "ERROR") {
+    const code = event.object.code;
+    throw statusError(typeof code === "number" ? code : 500, event.object);
+  }
+  return { type: event.type, object: event.object };
 }
 
 function isRetryable(error: unknown): boolean {
@@ -226,14 +235,16 @@ export class KubernetesApiClient {
 
     while (!signal.aborted) {
       let observedVersion = resourceVersion;
-      const observe = (event: KubernetesWatchEvent): void => {
+      const decodeEvent = (line: string): KubernetesWatchEvent => {
+        const event = parseWatchEvent(line);
         const next = watchResourceVersion(event.object);
-        if (next === undefined) return;
+        if (!next) return event;
         if (!options.replayLastRevision || event.type === "BOOKMARK") resourceVersion = next;
         // Several objects can share a revision. Replay the last revision on
         // reconnect until a later revision or bookmark confirms it is complete.
         else if (next !== observedVersion) resourceVersion = observedVersion;
         observedVersion = next;
+        return event;
       };
       const parameters = new URLSearchParams(query);
       parameters.set("watch", "true");
@@ -264,39 +275,22 @@ export class KubernetesApiClient {
         const decoder = new TextDecoder();
         let buffer = "";
         for await (const chunk of response.body) {
+          if (signal.aborted) return;
           buffer += decoder.decode(chunk, { stream: true });
           let newline = buffer.indexOf("\n");
           while (newline >= 0) {
             const line = buffer.slice(0, newline).trim();
             buffer = buffer.slice(newline + 1);
             if (line !== "") {
-              const event = JSON.parse(line) as KubernetesWatchEvent;
-              observe(event);
-              if (event.type === "ERROR") {
-                const error = watchStatusError(event.object);
-                if (error.statusCode === 410) {
-                  resourceVersion = undefined;
-                  throw error;
-                }
-                throw error;
-              }
-              yield event;
+              yield decodeEvent(line);
+              if (signal.aborted) return;
             }
             newline = buffer.indexOf("\n");
           }
-          if (signal.aborted) return;
         }
+        if (signal.aborted) return;
         buffer += decoder.decode();
-        if (buffer.trim() !== "") {
-          const event = JSON.parse(buffer) as KubernetesWatchEvent;
-          observe(event);
-          if (event.type === "ERROR") {
-            const error = watchStatusError(event.object);
-            throw error;
-          } else {
-            yield event;
-          }
-        }
+        if (buffer.trim() !== "") yield decodeEvent(buffer);
         retryDelayMs = 250;
       } catch (error) {
         if (signal.aborted) return;
