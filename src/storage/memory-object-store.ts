@@ -11,7 +11,7 @@ import { copyWatchEvent, createWatchQueue, type WatchQueueLimits } from "./watch
 import type { AsyncQueue } from "./async-queue.js";
 import { defaultEventTtlSeconds, eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
 import { EventExpirationQueue } from "./event-expiration-queue.js";
-import { compareListKeys, compareListObjects, encodedListKey, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, updatePodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
+import { compareListKeys, encodedListKey, listPageStart, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, PodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
 import type {
   ObjectStore,
   StoreChange,
@@ -109,7 +109,7 @@ interface MemoryCollection {
   objects: Map<string, KubernetesObject>;
   orderedKeys?: string[];
   namespaceKeys?: Map<string, string[]>;
-  podNodeKeys?: Map<string, Set<string>>;
+  podIndex?: PodNodeIndex;
   indexWrites?: number;
 }
 
@@ -247,14 +247,9 @@ export class MemoryObjectStore implements ObjectStore {
   async list(resource: ResourceDefinition, namespace?: string, projection?: StoreListProjection, options?: StoreListOptions): Promise<StoreList> {
     options?.signal?.throwIfAborted();
     validatePodNodeSelector(resource, options?.podNodeName);
-    if (options?.podNodeName !== undefined) {
-      const items = this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)
-        .map((object) => projection === undefined ? cloneStoredObject(object) : projectStoreObject(object, projection));
-      return { revision: this.revision.toString(), items };
-    }
     // Stored versions are immutable. These references stay a consistent snapshot while they are copied.
     const revision = this.revision.toString();
-    const items = await mapInSlices(this.orderedObjects(resource, namespace), projection === undefined ? cloneStoredObject :
+    const items = await mapInSlices(this.orderedObjects(resource, namespace, options?.podNodeName), projection === undefined ? cloneStoredObject :
       (object) => projectStoreObject(object, projection), options?.signal);
     return { revision, items };
   }
@@ -287,31 +282,14 @@ export class MemoryObjectStore implements ObjectStore {
       return { revision: requested.toString(), items, more };
     }
     const after = options.after;
-    if (options.podNodeName !== undefined) {
-      const objects = requested === this.revision
-        ? this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)
-        : this.objectsAtRevision(resource, namespace, requested, options.podNodeName);
-      let start = 0, end = objects.length;
-      if (after !== undefined) {
-        while (start < end) {
-          const middle = Math.floor((start + end) / 2);
-          const object = objects[middle]!;
-          if (compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) start = middle + 1;
-          else end = middle;
-        }
-      }
-      const totalCount = objects.length - start;
-      return { revision: requested.toString(), items: objects.slice(start, start + options.limit).map(clonePageObject),
-        more: totalCount > options.limit, totalCount };
-    }
     if (requested !== this.revision) return this.historicalPage(resource, namespace, requested, options);
 
     const collection = this.collection(resource);
     const items: KubernetesObject[] = [];
     let totalCount = 0;
     if (collection !== undefined) {
-      const keys = this.orderedKeys(collection, namespace);
-      const start = this.pageStart(collection, keys, after);
+      const keys = this.orderedKeys(collection, namespace, options.podNodeName);
+      const start = listPageStart(keys, collection.objects, after);
       totalCount = keys.length - start;
       for (let index = start; index < Math.min(keys.length, start + options.limit); index++) {
         const object = collection.objects.get(keys[index] ?? "");
@@ -377,15 +355,10 @@ export class MemoryObjectStore implements ObjectStore {
       const object = changed === undefined ? collection?.objects.get(key) : changed.previous;
       if (object !== undefined && sameScope(object, namespace)) select(object);
     } else if (requested !== this.revision) {
-      this.visitAtRevision(resource, namespace, requested, after, select);
-    } else if (podNodeName !== undefined) {
-      for (const object of this.podNodeObjects(collection, namespace, podNodeName)) {
-        if (after !== undefined && compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) continue;
-        if (!select(object)) break;
-      }
+      this.visitAtRevision(resource, namespace, requested, after, podNodeName, select);
     } else if (collection !== undefined) {
-      const keys = this.orderedKeys(collection, namespace);
-      for (let index = this.pageStart(collection, keys, after); index < keys.length; index++) {
+      const keys = this.orderedKeys(collection, namespace, podNodeName);
+      for (let index = listPageStart(keys, collection.objects, after); index < keys.length; index++) {
         const object = collection.objects.get(keys[index]!);
         if (object !== undefined && !select(object)) break;
       }
@@ -843,25 +816,9 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   private podNodeList(resource: ResourceDefinition, namespace: string | undefined, nodeName: string, fields?: readonly string[]): StoreList {
-    const items = this.podNodeObjects(this.collection(resource), namespace, nodeName)
+    const items = this.orderedObjects(resource, namespace, nodeName)
       .map((object) => fields === undefined ? cloneStoredObject(object) : projectObjectMetadata(object, fields));
     return { revision: this.revision.toString(), items };
-  }
-
-  private podNodeObjects(collection: MemoryCollection | undefined, namespace: string | undefined, nodeName: string): KubernetesObject[] {
-    const items: KubernetesObject[] = [];
-    if (collection !== undefined) {
-      if (collection.podNodeKeys === undefined) {
-        collection.podNodeKeys = new Map();
-        for (const [key, object] of collection.objects) updatePodNodeIndex(collection.podNodeKeys, key, undefined, object);
-      }
-      for (const key of collection.podNodeKeys.get(nodeName) ?? []) {
-        const object = collection.objects.get(key);
-        if (object !== undefined && sameScope(object, namespace)) items.push(object);
-      }
-      items.sort(compareListObjects);
-    }
-    return items;
   }
 
   private setObject(resource: ResourceDefinition, key: string, object: KubernetesObject): void {
@@ -872,7 +829,7 @@ export class MemoryObjectStore implements ObjectStore {
       this.collections.set(collectionKey, collection);
     }
     const previous = collection.objects.get(key);
-    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, previous, object);
+    collection.podIndex?.update(key, previous, object);
     const orderChanged = previous === undefined ||
       (previous.metadata.namespace ?? "") !== (object.metadata.namespace ?? "") ||
       previous.metadata.namespace !== object.metadata.namespace ||
@@ -907,7 +864,7 @@ export class MemoryObjectStore implements ObjectStore {
     const collection = this.collections.get(collectionKey);
     const previous = collection?.objects.get(key);
     if (collection === undefined || previous === undefined) return;
-    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, previous, undefined);
+    collection.podIndex?.update(key, previous, undefined);
     const updateIndexes = this.prepareIndexWrite(collection);
     if (updateIndexes) this.removeOrderedKey(collection, collection.orderedKeys, key, previous);
     const namespace = previous.metadata.namespace;
@@ -920,7 +877,11 @@ export class MemoryObjectStore implements ObjectStore {
     if (collection.objects.size === 0) this.collections.delete(collectionKey);
   }
 
-  private orderedKeys(collection: MemoryCollection, namespace?: string): string[] {
+  private orderedKeys(collection: MemoryCollection, namespace?: string, podNodeName?: string): readonly string[] {
+    if (podNodeName !== undefined) {
+      collection.podIndex ??= new PodNodeIndex(collection.objects);
+      return collection.podIndex.keys(podNodeName, namespace);
+    }
     collection.indexWrites = 0;
     if (namespace !== undefined) {
       if (collection.namespaceKeys === undefined) {
@@ -974,11 +935,11 @@ export class MemoryObjectStore implements ObjectStore {
     if (index >= 0) keys.splice(index, 1);
   }
 
-  private orderedObjects(resource: ResourceDefinition, namespace: string | undefined): KubernetesObject[] {
+  private orderedObjects(resource: ResourceDefinition, namespace: string | undefined, podNodeName?: string): KubernetesObject[] {
     const collection = this.collection(resource);
     const objects: KubernetesObject[] = [];
     if (collection === undefined) return objects;
-    for (const key of this.orderedKeys(collection, namespace)) {
+    for (const key of this.orderedKeys(collection, namespace, podNodeName)) {
       const object = collection.objects.get(key);
       if (object !== undefined) objects.push(object);
     }
@@ -989,8 +950,8 @@ export class MemoryObjectStore implements ObjectStore {
     resource: ResourceDefinition, namespace: string | undefined, requested: bigint, podNodeName?: string,
   ): KubernetesObject[] {
     const objects: KubernetesObject[] = [];
-    this.visitAtRevision(resource, namespace, requested, undefined, (object) => {
-      if (podNodeName === undefined || podNodeNameFor(object) === podNodeName) objects.push(object);
+    this.visitAtRevision(resource, namespace, requested, undefined, podNodeName, (object) => {
+      objects.push(object);
       return true;
     });
     return objects;
@@ -1000,11 +961,11 @@ export class MemoryObjectStore implements ObjectStore {
   // Returns the number of objects after the cursor.
   private visitAtRevision(
     resource: ResourceDefinition, namespace: string | undefined, requested: bigint, after: StoreListPageOptions["after"],
-    visit: (object: KubernetesObject) => boolean,
+    podNodeName: string | undefined, visit: (object: KubernetesObject) => boolean,
   ): number {
     const collection = this.collection(resource);
-    const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace);
-    let index = collection === undefined ? 0 : this.pageStart(collection, keys, after);
+    const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace, podNodeName);
+    let index = collection === undefined ? 0 : listPageStart(keys, collection.objects, after);
     const rewind = this.rewind(resource, namespace, requested);
     let changed = 0;
     if (after !== undefined) {
@@ -1016,15 +977,18 @@ export class MemoryObjectStore implements ObjectStore {
         else end = middle;
       }
     }
+    // A move can cross the requested node boundary in either direction.
+    const matches = (object: KubernetesObject | undefined): boolean =>
+      object !== undefined && (podNodeName === undefined || podNodeNameFor(object) === podNodeName);
     let count = keys.length - index;
     for (let position = changed; position < rewind.ordered.length; position++) {
       const entry = rewind.ordered[position]!;
-      if (collection?.objects.has(entry.key)) count--;
-      if (entry.previous !== undefined) count++;
+      if (matches(collection?.objects.get(entry.key))) count--;
+      if (matches(entry.previous)) count++;
     }
     while (true) {
       while (index < keys.length && rewind.keys.has(keys[index]!)) index++;
-      while (changed < rewind.ordered.length && rewind.ordered[changed]!.previous === undefined) changed++;
+      while (changed < rewind.ordered.length && !matches(rewind.ordered[changed]!.previous)) changed++;
       const current = index < keys.length ? collection?.objects.get(keys[index]!) : undefined;
       const old = rewind.ordered[changed];
       if (old?.previous !== undefined && (current === undefined ||
@@ -1066,25 +1030,11 @@ export class MemoryObjectStore implements ObjectStore {
     return rewind;
   }
 
-  private pageStart(collection: MemoryCollection, keys: string[], after: StoreListPageOptions["after"]): number {
-    if (after === undefined) return 0;
-    let start = 0, end = keys.length;
-    while (start < end) {
-      const middle = Math.floor((start + end) / 2);
-      const object = collection.objects.get(keys[middle] ?? "");
-      if (object !== undefined && compareListKeys(
-        object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name,
-      ) <= 0) start = middle + 1;
-      else end = middle;
-    }
-    return start;
-  }
-
   private historicalPage(
     resource: ResourceDefinition, namespace: string | undefined, requested: bigint, options: StoreListPageOptions,
   ): StoreListPage {
     const items: KubernetesObject[] = [];
-    const totalCount = this.visitAtRevision(resource, namespace, requested, options.after, (object) => {
+    const totalCount = this.visitAtRevision(resource, namespace, requested, options.after, options.podNodeName, (object) => {
       items.push(clonePageObject(object));
       return items.length < options.limit;
     });

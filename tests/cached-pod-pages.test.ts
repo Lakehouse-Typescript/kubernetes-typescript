@@ -41,6 +41,54 @@ class ControlledPageStore extends MemoryObjectStore {
 
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+test("node pages preserve order, membership and counts across moves, replacements and status updates", async () => {
+  const backing = new MemoryObjectStore();
+  const cache = new ReadCachingObjectStore(backing, true);
+  try {
+    for (const namespace of ["ns", "ns-z", "other"]) {
+      for (const name of ["z", "a-1", "a", "b", "c"]) {
+        await backing.create(pods, pod(name, name === "b" ? "node-b" : "node-a", namespace));
+      }
+    }
+    const snapshot = await backing.list(pods);
+    const check = async ({ revision, items }: typeof snapshot) => {
+      for (const namespace of [undefined, "ns", "ns-z", "missing"]) {
+        for (const podNodeName of ["node-a", "node-b", ""]) {
+          const expected = items.filter(item => item.spec?.nodeName === podNodeName &&
+            (namespace === undefined || item.metadata.namespace === namespace));
+          for (const store of [backing, cache]) {
+            let after: StoreListPageOptions["after"];
+            for (let offset = 0; ; offset += 2) {
+              const page = await store.listPage(pods, namespace, { revision, podNodeName, after, limit: 2 });
+              assert.equal(page.revision, revision);
+              assert.deepEqual(page.items, expected.slice(offset, offset + 2));
+              if (store === backing) assert.equal(page.totalCount, expected.length - offset);
+              assert.equal(page.more, offset + 2 < expected.length);
+              if (!page.more) break;
+              const { metadata } = page.items.at(-1)!;
+              after = { namespace: metadata.namespace!, name: metadata.name! };
+            }
+          }
+        }
+      }
+    };
+    await cache.list(pods);
+    await check(snapshot);
+    await cache.update(pods, { ...pod("a", "node-a", "ns"), status: { phase: "Running" } });
+    await settle();
+    await check(await backing.list(pods));
+    await cache.update(pods, pod("a-1", "node-b", "ns"));
+    await cache.update(pods, pod("b", "node-a", "ns-z"));
+    await cache.delete(pods, "ns", "c");
+    await cache.create(pods, pod("c", "", "ns"));
+    await cache.delete(pods, "other", "a");
+    await cache.create(pods, pod("new", "node-a", "ns-z"));
+    await settle();
+    await check(snapshot);
+    await check(await backing.list(pods));
+  } finally { await cache.close(); }
+});
+
 test("memory watch completion bookmarks follow the entire transaction", async () => {
   const backing = new MemoryObjectStore();
   const watch = await backing.watch({ resource: pods, includeInitialState: false,

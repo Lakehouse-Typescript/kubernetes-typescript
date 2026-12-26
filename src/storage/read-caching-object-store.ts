@@ -20,7 +20,7 @@ import type {
   WatchOptions,
   WatchSubscription,
 } from "./object-store.js";
-import { compareListKeys, compareListObjects, encodedListKey, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, projectStoreObject, updatePodNodeIndex, validateListPage, validatePodNodeSelector } from "./object-store.js";
+import { encodedListKey, listPageStart, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, projectStoreObject, PodNodeIndex, validateListPage, validatePodNodeSelector } from "./object-store.js";
 
 interface CachedCollection {
   cacheVersion: symbol;
@@ -30,7 +30,7 @@ interface CachedCollection {
   pageRevision?: string;
   objects: Map<string, KubernetesObject>;
   namespaceObjects: Map<string, Map<string, KubernetesObject>>;
-  podNodeKeys?: Map<string, Set<string>>;
+  podIndex?: PodNodeIndex;
   orderedKeys: Map<string | undefined, string[]>;
   indexWrites: number;
   fallbackRevisions: Map<string, string>;
@@ -108,7 +108,8 @@ export class ReadCachingObjectStore implements ObjectStore {
     const loading = this.collection(resource);
     const collection = await (options?.signal === undefined ? loading : withAbortSignal(loading, options.signal));
     if (options?.podNodeName !== undefined) {
-      return this.cachedList(collection, this.podNodeObjects(collection, namespace, options.podNodeName), projection, options);
+      const keys = this.podNodeKeys(collection, namespace, options.podNodeName);
+      return this.cachedList(collection, keys.map(key => collection.objects.get(key)!), projection, options);
     }
     const candidates = namespace === undefined ? collection.objects : collection.namespaceObjects.get(namespace);
     if (candidates === undefined) return this.cachedList(collection, [], projection, options);
@@ -166,21 +167,12 @@ export class ReadCachingObjectStore implements ObjectStore {
       if (!matches()) return fallback();
     }
 
-    const objects = this.podNodeObjects(collection, namespace, options.podNodeName);
-    let start = 0, end = objects.length;
-    const after = options.after;
-    if (after !== undefined) {
-      while (start < end) {
-        const middle = Math.floor((start + end) / 2);
-        const object = objects[middle]!;
-        if (compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) start = middle + 1;
-        else end = middle;
-      }
-    }
+    const keys = this.podNodeKeys(collection, namespace, options.podNodeName);
+    const start = listPageStart(keys, collection.objects, options.after);
     return {
       revision: revision.toString(),
-      items: objects.slice(start, start + options.limit).map(clonePageObject),
-      more: objects.length - start > options.limit,
+      items: keys.slice(start, start + options.limit).map(key => clonePageObject(collection.objects.get(key)!)),
+      more: keys.length - start > options.limit,
     };
   }
 
@@ -389,17 +381,9 @@ export class ReadCachingObjectStore implements ObjectStore {
     return validation;
   }
 
-  private podNodeObjects(collection: CachedCollection, namespace: string | undefined, node: string): KubernetesObject[] {
-    if (collection.podNodeKeys === undefined) {
-      collection.podNodeKeys = new Map();
-      for (const [key, object] of collection.objects) updatePodNodeIndex(collection.podNodeKeys, key, undefined, object);
-    }
-    const matches: KubernetesObject[] = [];
-    for (const key of collection.podNodeKeys.get(node) ?? []) {
-      const object = collection.objects.get(key);
-      if (object !== undefined && (namespace === undefined || (object.metadata.namespace ?? "") === namespace)) matches.push(object);
-    }
-    return matches.sort(compareListObjects);
+  private podNodeKeys(collection: CachedCollection, namespace: string | undefined, node: string): readonly string[] {
+    collection.podIndex ??= new PodNodeIndex(collection.objects);
+    return collection.podIndex.keys(node, namespace);
   }
 
   private async collection(resource: ResourceDefinition): Promise<CachedCollection> {
@@ -545,7 +529,7 @@ export class ReadCachingObjectStore implements ObjectStore {
       (previous.metadata.namespace ?? "") === (stored.metadata.namespace ?? "") &&
       (previous.metadata.name ?? "") === (stored.metadata.name ?? "");
     if (previous !== undefined && !sameOrder) this.deleteCachedObject(resource, collection, key);
-    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, sameOrder ? previous : undefined, stored);
+    collection.podIndex?.update(key, sameOrder ? previous : undefined, stored);
     const updateIndexes = !sameOrder && this.prepareIndexWrite(collection);
     collection.objects.set(key, stored);
     const namespace = stored.metadata.namespace ?? "";
@@ -588,7 +572,7 @@ export class ReadCachingObjectStore implements ObjectStore {
   private deleteCachedObject(resource: ResourceDefinition, collection: CachedCollection, key: string): void {
     const previous = collection.objects.get(key);
     if (previous === undefined) return;
-    if (collection.podNodeKeys !== undefined) updatePodNodeIndex(collection.podNodeKeys, key, previous, undefined);
+    collection.podIndex?.update(key, previous, undefined);
     const namespace = previous.metadata.namespace ?? "";
     if (this.prepareIndexWrite(collection)) {
       this.removeOrderedKey(collection, undefined, key, previous);

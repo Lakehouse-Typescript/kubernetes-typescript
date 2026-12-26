@@ -30,13 +30,24 @@ export function compareListObjects(left: KubernetesObject, right: KubernetesObje
 }
 
 export function orderedListKeyIndex(keys: readonly string[], objects: ReadonlyMap<string, KubernetesObject>, object: KubernetesObject): number {
-  const order = encodedListKey(object.metadata.namespace ?? "", object.metadata.name ?? "");
+  return orderedKeyBound(keys, objects, encodedListKey(object.metadata.namespace ?? "", object.metadata.name ?? ""), false);
+}
+
+export function listPageStart(
+  keys: readonly string[], objects: ReadonlyMap<string, KubernetesObject>, after: StoreListPageOptions["after"],
+): number {
+  return after === undefined ? 0 : orderedKeyBound(keys, objects, encodedListKey(after.namespace, after.name), true);
+}
+
+function orderedKeyBound(
+  keys: readonly string[], objects: ReadonlyMap<string, KubernetesObject>, order: string, exclusive: boolean,
+): number {
   let start = 0, end = keys.length;
   while (start < end) {
     const middle = Math.floor((start + end) / 2);
     const other = objects.get(keys[middle] ?? "");
     const otherOrder = other === undefined ? "" : encodedListKey(other.metadata.namespace ?? "", other.metadata.name ?? "");
-    if (otherOrder < order) start = middle + 1;
+    if (otherOrder < order || (exclusive && otherOrder === order)) start = middle + 1;
     else end = middle;
   }
   return start;
@@ -228,21 +239,68 @@ export function podNodeNameFor(object: KubernetesObject): string {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : "";
 }
 
-export function updatePodNodeIndex(
-  index: Map<string, Set<string>>, key: string, previous: KubernetesObject | undefined, current: KubernetesObject | undefined,
-): void {
-  const oldNode = previous === undefined ? undefined : podNodeNameFor(previous);
-  const newNode = current === undefined ? undefined : podNodeNameFor(current);
-  if (oldNode === newNode) return;
-  if (oldNode !== undefined) {
-    const keys = index.get(oldNode);
-    keys?.delete(key);
-    if (keys?.size === 0) index.delete(oldNode);
+interface NodePodKeys {
+  members: Set<string>;
+  ordered?: string[];
+  namespaces?: Map<string, string[]>;
+}
+
+// Cache keys only. Status and label updates replace the stored object without
+// changing the order. A move invalidates just the two affected nodes.
+export class PodNodeIndex {
+  private readonly nodes = new Map<string, NodePodKeys>();
+
+  constructor(private readonly objects: ReadonlyMap<string, KubernetesObject>) {
+    for (const [key, object] of objects) this.update(key, undefined, object);
   }
-  if (newNode !== undefined) {
-    let keys = index.get(newNode);
-    if (keys === undefined) { keys = new Set(); index.set(newNode, keys); }
-    keys.add(key);
+
+  update(key: string, previous: KubernetesObject | undefined, current: KubernetesObject | undefined): void {
+    const oldNode = previous === undefined ? undefined : podNodeNameFor(previous);
+    const newNode = current === undefined ? undefined : podNodeNameFor(current);
+    if (oldNode === newNode) return;
+    if (oldNode !== undefined) {
+      const group = this.nodes.get(oldNode)!;
+      group.members.delete(key);
+      group.ordered = undefined;
+      group.namespaces = undefined;
+      if (group.members.size === 0) this.nodes.delete(oldNode);
+    }
+    if (newNode !== undefined) {
+      let group = this.nodes.get(newNode);
+      if (group === undefined) {
+        group = { members: new Set() };
+        this.nodes.set(newNode, group);
+      }
+      group.members.add(key);
+      group.ordered = undefined;
+      group.namespaces = undefined;
+    }
+  }
+
+  keys(nodeName: string, namespace?: string): readonly string[] {
+    const group = this.nodes.get(nodeName);
+    if (group === undefined) return [];
+    if (group.ordered === undefined) {
+      group.ordered = Array.from(group.members, key => {
+        const { metadata } = this.objects.get(key)!;
+        return { key, order: encodedListKey(metadata.namespace ?? "", metadata.name ?? "") };
+      }).sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0).map(entry => entry.key);
+    }
+    if (namespace === undefined) return group.ordered;
+    if (group.namespaces === undefined) {
+      // Keys sort by encoded namespace first, so equal endpoints imply a single scope.
+      const first = this.objects.get(group.ordered[0]!)!.metadata.namespace;
+      const last = this.objects.get(group.ordered.at(-1)!)!.metadata.namespace;
+      if (first === last) return namespace === first ? group.ordered : [];
+      group.namespaces = new Map();
+      for (const key of group.ordered) {
+        const scope = this.objects.get(key)!.metadata.namespace ?? "";
+        const keys = group.namespaces.get(scope);
+        if (keys === undefined) group.namespaces.set(scope, [key]);
+        else keys.push(key);
+      }
+    }
+    return group.namespaces.get(namespace) ?? [];
   }
 }
 
