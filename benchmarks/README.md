@@ -83,6 +83,8 @@ node --expose-gc --import tsx benchmarks/api-lists.mjs --objects 12000 --clients
 node --expose-gc --import tsx benchmarks/api-lists.mjs --representation metadata --selector app=even
 node --expose-gc --import tsx benchmarks/api-lists.mjs --resource pods --representation metadata --objects 3000 --bytes 4096
 node --expose-gc --import tsx benchmarks/api-lists.mjs --resource pods --label-buckets 100 --selector app=0
+node --expose-gc --import tsx benchmarks/api-lists.mjs --resource pods --objects 10000 --field-selector metadata.name=item-00009999 --limit 1
+node --expose-gc --import tsx benchmarks/api-lists.mjs --resource pods --objects 10000 --label-buckets 100 --selector app=1 --limit 500
 node --expose-gc --import tsx benchmarks/api-lists.mjs --representation protobuf --objects 6000 --clients 2
 node --expose-gc --import tsx benchmarks/api-lists.mjs --method HEAD --objects 12000 --clients 3
 node --expose-gc --import tsx benchmarks/openapi.mjs --scenario discovery

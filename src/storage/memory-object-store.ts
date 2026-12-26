@@ -276,6 +276,16 @@ export class MemoryObjectStore implements ObjectStore {
     const requested = options.revision === undefined ? this.revision : parseStorageRevision(options.revision);
     if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
     if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
+    if (options.exactName !== undefined || options.labelSelector !== undefined) {
+      const items: KubernetesObject[] = [];
+      let more = false;
+      this.visitSelected(resource, namespace, requested, options, (object) => {
+        if (items.length === options.limit) { more = true; return false; }
+        items.push(clonePageObject(object));
+        return true;
+      });
+      return { revision: requested.toString(), items, more };
+    }
     const after = options.after;
     if (options.podNodeName !== undefined) {
       const objects = requested === this.revision
@@ -318,31 +328,10 @@ export class MemoryObjectStore implements ObjectStore {
     if (requested > this.revision) throw tooLargeResourceVersion(requested, this.revision);
     if (requested < this.compactedRevision) throw resourceExpired("requested resourceVersion is older than the retained history");
     const objects: Array<KubernetesObject | undefined> = [];
-    let labels = options.labelSelector === undefined ? undefined : parseLabelSelector(options.labelSelector);
-    let labelChecks = 0, labelMisses = 0;
-    const append = (object: KubernetesObject): void => {
-      if (options.podNodeName !== undefined && podNodeNameFor(object) !== options.podNodeName) return;
-      const after = options.after;
-      if (after !== undefined && compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) return;
-      if (labels !== undefined) {
-        const matches = matchesLabels(object, labels);
-        if (labelChecks < 32) {
-          labelChecks++;
-          if (!matches) labelMisses++;
-          // The API also checks labels. Skip duplicate checks when all sampled objects match.
-          if (labelChecks === 32 && labelMisses === 0) labels = undefined;
-        }
-        if (!matches) return;
-      }
+    this.visitSelected(resource, namespace, requested, options, (object) => {
       objects.push(object);
-    };
-    if (requested !== this.revision) {
-      for (const object of this.objectsAtRevision(resource, namespace, requested)) append(object);
-    } else if (options.podNodeName === undefined) {
-      for (const object of this.orderedObjects(resource, namespace)) append(object);
-    } else {
-      for (const object of this.podNodeObjects(this.collection(resource), namespace, options.podNodeName)) append(object);
-    }
+      return true;
+    });
     // Stored versions are immutable. Retain references while copying only the requested page.
     const limit = options.limit;
     const metadataOnly = options.metadataOnly === true;
@@ -363,6 +352,44 @@ export class MemoryObjectStore implements ObjectStore {
       } finally { objects.length = 0; }
     })();
     return { revision: requested.toString(), pages };
+  }
+
+  // Filter immutable versions before copying them. A page stops at the first match beyond its limit.
+  private visitSelected(
+    resource: ResourceDefinition, namespace: string | undefined, requested: bigint, options: StoreListPageOptions,
+    visit: (object: KubernetesObject) => boolean,
+  ): void {
+    const { after, exactName, podNodeName } = options;
+    const labels = options.labelSelector === undefined ? undefined : parseLabelSelector(options.labelSelector);
+    const select = (object: KubernetesObject): boolean => {
+      if (exactName !== undefined && object.metadata.name !== exactName) return true;
+      if (podNodeName !== undefined && podNodeNameFor(object) !== podNodeName) return true;
+      if (labels !== undefined && !matchesLabels(object, labels)) return true;
+      return visit(object);
+    };
+    const collection = this.collection(resource);
+    // Across namespaces the same name can occur more than once.
+    if (exactName !== undefined && (!resource.namespaced || namespace !== undefined)) {
+      if (after !== undefined && compareListKeys(namespace ?? "", exactName, after.namespace, after.name) <= 0) return;
+      const key = objectKey(resource, namespace, exactName);
+      const changed = requested === this.revision ? undefined : this.rewind(resource, namespace, requested).keys.get(key);
+      // A creation after the requested revision has no previous version.
+      const object = changed === undefined ? collection?.objects.get(key) : changed.previous;
+      if (object !== undefined && sameScope(object, namespace)) select(object);
+    } else if (requested !== this.revision) {
+      this.visitAtRevision(resource, namespace, requested, after, select);
+    } else if (podNodeName !== undefined) {
+      for (const object of this.podNodeObjects(collection, namespace, podNodeName)) {
+        if (after !== undefined && compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) continue;
+        if (!select(object)) break;
+      }
+    } else if (collection !== undefined) {
+      const keys = this.orderedKeys(collection, namespace);
+      for (let index = this.pageStart(collection, keys, after); index < keys.length; index++) {
+        const object = collection.objects.get(keys[index]!);
+        if (object !== undefined && !select(object)) break;
+      }
+    }
   }
 
   async count(resource: ResourceDefinition): Promise<number> {

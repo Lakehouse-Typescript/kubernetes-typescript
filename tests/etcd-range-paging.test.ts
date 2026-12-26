@@ -86,3 +86,32 @@ test("etcd retries a compacted current list and preserves exact revision errors"
     assert.equal(calls, 1);
   } finally { await store.close(); await gateway.close(); }
 });
+
+test("an exact name reads one etcd key and retains the list revision on hits and misses", async () => {
+  const gateway = new FakeEtcdGateway();
+  seed(gateway);
+  const store = new EtcdV3ObjectStore({ endpoints: [await gateway.listen()], compactionIntervalMs: 0 });
+  const reader = store as unknown as RangeReader;
+  const range = reader.listRangeRequest.bind(store);
+  const requests: Record<string, unknown>[] = [];
+  reader.listRangeRequest = async (...args) => {
+    requests.push(args[0]);
+    return range(...args);
+  };
+  try {
+    const options = { limit: 1, exactName: "item-0001" };
+    const hit = await store.listPage(configMaps, "default", options);
+    assert.equal(hit.revision, "1002");
+    assert.equal(hit.items[0]?.metadata.resourceVersion, "3");
+    assert.equal(hit.more, false);
+    assert.deepEqual(requests.slice(), [{ key: Buffer.from(prefix + options.exactName).toString("base64") }]);
+    await store.delete(configMaps, "default", options.exactName);
+    const miss = await store.listPage(configMaps, "default", options);
+    assert.equal(miss.revision, "1003");
+    assert.deepEqual(miss.items, []);
+    assert.deepEqual(await store.listPage(configMaps, "default", { ...options, revision: hit.revision }), hit);
+    assert.equal(requests.at(-1)?.revision, hit.revision);
+    await store.listPage(configMaps, undefined, options);
+    assert.ok(requests.at(-1)?.range_end);
+  } finally { await store.close(); await gateway.close(); }
+});

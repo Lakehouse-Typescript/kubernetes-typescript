@@ -410,6 +410,18 @@ export class EtcdV3ObjectStore implements ObjectStore {
     validateListPage(resource, namespace, options);
     const requested = options.revision === undefined ? undefined : parseStorageRevision(options.revision);
     if (requested === 0n) throw new ApiError("BadRequest", "an exact resourceVersion must be greater than zero");
+    // A single-key range still returns the list revision on a miss and honors exact historical reads.
+    if (options.exactName !== undefined && (!resource.namespaced || namespace !== undefined) && options.after === undefined) {
+      const response = await this.listRangeRequest({
+        key: encodeBytes(this.objectKey(resource, namespace, options.exactName)),
+        ...(requested === undefined ? {} : { revision: requested.toString() }),
+      }, requested?.toString(), options.signal);
+      const value = response.kvs?.[0];
+      const object = value === undefined ? undefined : await this.decodeObject(value, true);
+      const items = object !== undefined && (options.podNodeName === undefined || podNodeNameFor(object) === options.podNodeName)
+        ? [object] : [];
+      return { revision: requested?.toString() ?? revision(response.header?.revision), items, more: false, totalCount: items.length };
+    }
     if (options.podNodeName !== undefined) {
       const snapshot = this.podSnapshot(resource, namespace, options.podNodeName, undefined, requested?.toString(), options.limit, options.after);
       return options.signal === undefined ? snapshot : withAbortSignal(snapshot, options.signal);

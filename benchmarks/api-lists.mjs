@@ -13,11 +13,13 @@ const { values } = parseArgs({ options: {
   representation: { type: "string", default: "full" },
   method: { type: "string", default: "GET" },
   selector: { type: "string" },
+  "field-selector": { type: "string" },
+  limit: { type: "string" },
   build: { type: "string" },
   help: { type: "boolean", default: false },
 } });
 if (values.help) {
-  console.log("node --expose-gc --import tsx benchmarks/api-lists.mjs [--resource configmaps|pods] [--label-buckets 2] [--objects 12000] [--clients 3] [--bytes 4096] [--method GET|HEAD] [--representation full|metadata|table|protobuf|metadata-protobuf] [--selector app=even] [--build /path/to/project]");
+  console.log("node --expose-gc --import tsx benchmarks/api-lists.mjs [--resource configmaps|pods] [--label-buckets 2] [--objects 12000] [--clients 3] [--bytes 4096] [--method GET|HEAD] [--representation full|metadata|table|protobuf|metadata-protobuf] [--selector app=even] [--field-selector metadata.name=item-00000001] [--limit 500] [--build /path/to/project]");
   process.exit(0);
 }
 if (typeof global.gc !== "function") throw new Error("Run with --expose-gc");
@@ -64,6 +66,8 @@ try {
   if (address === undefined || address === null || typeof address === "string") throw new Error("The API server did not listen");
   const url = new URL(`http://127.0.0.1:${address.port}/api/v1/namespaces/default/${values.resource}`);
   if (values.selector !== undefined) url.searchParams.set("labelSelector", values.selector);
+  if (values["field-selector"] !== undefined) url.searchParams.set("fieldSelector", values["field-selector"]);
+  if (values.limit !== undefined) url.searchParams.set("limit", values.limit);
   global.gc(); global.gc();
   const before = process.memoryUsage(), cpu = process.cpuUsage(), start = performance.now();
   let peakHeap = before.heapUsed, peakRss = before.rss;
@@ -86,6 +90,7 @@ try {
   const elapsed = performance.now() - start, usage = process.cpuUsage(cpu);
   global.gc(); global.gc();
   console.log(JSON.stringify({ resource: values.resource, labelBuckets, objects, clients, bytes, method: values.method, representation: values.representation, sizes,
+    selector: values.selector, fieldSelector: values["field-selector"], limit: values.limit,
     elapsedMs: +elapsed.toFixed(1), cpuMs: +((usage.user + usage.system) / 1000).toFixed(1),
     baselineHeapMiB: +(before.heapUsed / 1048576).toFixed(1), peakHeapMiB: +(peakHeap / 1048576).toFixed(1),
     peakRssMiB: +(peakRss / 1048576).toFixed(1), retainedHeapDeltaMiB: +((process.memoryUsage().heapUsed - before.heapUsed) / 1048576).toFixed(2) }));

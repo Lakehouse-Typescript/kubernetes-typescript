@@ -156,13 +156,14 @@ export interface StoreListPageOptions extends StoreListOptions {
   revision?: string;
   after?: { namespace: string; name: string };
   limit: number;
+  // Optional hints. Stores may skip nonmatching objects. Callers still check the full selectors.
+  exactName?: string;
+  labelSelector?: string;
 }
 
 export interface StoreListSnapshotOptions extends StoreListPageOptions {
   // A store may return only apiVersion, kind and metadata for these pages.
   metadataOnly?: boolean;
-  // A store may omit objects that do not match this label selector.
-  labelSelector?: string;
 }
 
 export interface StoreListPage extends StoreList {

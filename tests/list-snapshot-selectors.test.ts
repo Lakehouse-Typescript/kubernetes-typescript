@@ -85,3 +85,79 @@ test("API label hints preserve list representations and combined selectors", { t
     assert.ok(selected.items.every((item) => item.metadata.labels?.cohort === "first"));
   } finally { await server.close(); await store.close(); }
 });
+
+test("name hints use the requested Pod version and respect node, namespace and cursor", async () => {
+  const store = new MemoryObjectStore();
+  try {
+    const original = await store.create(pods, pod(1));
+    const other = pod(1);
+    other.metadata.namespace = "other";
+    await store.create(pods, other);
+    const revision = await store.currentRevision();
+    await store.delete(pods, "default", "pod-001");
+    const replacement = pod(1);
+    replacement.spec!.nodeName = "node-b";
+    await store.create(pods, replacement);
+    await store.create(pods, pod(2));
+
+    const options = { exactName: "pod-001", limit: 1, podNodeName: "node-a" };
+    assert.deepEqual((await store.listPage(pods, "default", options)).items, []);
+    const first = await store.listPage(pods, undefined, { ...options, revision });
+    assert.deepEqual(first.items, [original]);
+    assert.equal(first.more, true);
+    const after = { namespace: "default", name: "pod-001" };
+    const next = await store.listPage(pods, undefined, { ...options, revision, after });
+    assert.deepEqual(next.items.map((item) => item.metadata.namespace), ["other"]);
+    assert.equal(next.more, false);
+    assert.deepEqual((await store.listPage(pods, "default", { ...options, revision, after })).items, []);
+    assert.deepEqual((await store.listPage(pods, "default", { revision, exactName: "pod-002", limit: 1 })).items, []);
+
+    const snapshot = await store.openListSnapshot(pods, "default", { ...options, revision });
+    const items: KubernetesObject[] = [];
+    for await (const page of snapshot.pages) items.push(...page);
+    assert.deepEqual(items, [original]);
+    items[0]!.metadata.labels!.app = "mutated";
+    assert.deepEqual((await store.listPage(pods, "default", { ...options, revision })).items, [original]);
+  } finally { await store.close(); }
+});
+
+test("API lists recheck name and label hints even when storage ignores them", async () => {
+  const store = new MemoryObjectStore();
+  for (let index = 0; index < 150; index++) await store.create(pods, pod(index));
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "test", shutdownGracePeriodMs: 0 });
+  try {
+    await server.listen();
+    const url = `http://127.0.0.1:${server.address!.port}/api/v1/namespaces/default/pods`;
+    const page = store.listPage.bind(store);
+    const open = store.openListSnapshot.bind(store);
+    let useHints = true;
+    const copied: number[] = [];
+    store.listPage = async (resource, namespace, options) => {
+      const { exactName, labelSelector, ...rest } = options;
+      const result = await page(resource, namespace, useHints ? options : rest);
+      if (exactName !== undefined || labelSelector !== undefined) copied.push(result.items.length);
+      return result;
+    };
+    store.openListSnapshot = (resource, namespace, options) => {
+      const { exactName: _name, labelSelector: _labels, ...rest } = options;
+      return open(resource, namespace, useHints ? options : rest);
+    };
+    const read = async (query: Record<string, string>) => {
+      const response = await fetch(url + "?" + new URLSearchParams(query), { headers: { authorization: "Bearer test" } });
+      assert.equal(response.status, 200);
+      return await response.json() as { items: KubernetesObject[] };
+    };
+    const named = { fieldSelector: "metadata.name==pod-149", limit: "1" };
+    assert.deepEqual((await read(named)).items.map((item) => item.metadata.name), ["pod-149"]);
+    assert.equal((await read({ labelSelector: "app=2", limit: "60" })).items.length, 50);
+    assert.deepEqual(copied, [1, 50]);
+    const queries: Record<string, string>[] = [named, { fieldSelector: "metadata.name=pod-001,metadata.name=pod-002" },
+      { fieldSelector: "metadata.name=pod-149", labelSelector: "app=0" }, { fieldSelector: "metadata.name!=pod-001" }];
+    for (const query of queries) {
+      useHints = true;
+      const result = await read(query);
+      useHints = false;
+      assert.deepEqual(result, await read(query));
+    }
+  } finally { await server.close(); await store.close(); }
+});

@@ -4860,6 +4860,13 @@ export class KubeApiServer {
       ? fields.find((field) => field.key === "spec.nodeName" && field.operator === "equals")?.values[0]
       : undefined;
     const storeOptions = { podNodeName, signal };
+    const directStorage = resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
+      builtinStorageVersion(resource) === undefined;
+    const exactName = directStorage ? fields.find((field) => field.key === "metadata.name" && field.operator === "equals")?.values[0] : undefined;
+    const hints = {
+      ...(exactName === undefined ? {} : { exactName }),
+      ...(directStorage && labels.length > 0 ? { labelSelector: url.searchParams.get("labelSelector")! } : {}),
+    };
     const selectRequestedVersion = (resource.customResourceDefinition !== undefined || isEventsV1(resource)) &&
       (labels.length > 0 || fields.length > 0);
     const selectItems = async (values: KubernetesObject[], consume = false): Promise<KubernetesObject[]> => {
@@ -4903,15 +4910,11 @@ export class KubeApiServer {
     let totalCount: number | undefined;
     try {
       if (limit === undefined && (json || protobufList) && !auditRequiresResponseObject(response)) {
-        const directStorage = resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
-          builtinStorageVersion(resource) === undefined;
         const metadataOnly = directStorage && (representation?.kind === "PartialObjectMetadataList" ||
           json && response.req.method === "HEAD" && representation?.kind === undefined) &&
           fields.every((field) => field.key === "metadata.name" || field.key === "metadata.namespace");
-        const labelSelector = directStorage && labels.length > 0 ? url.searchParams.get("labelSelector") ?? undefined : undefined;
         const snapshot = await withAbortSignal(openStoreListSnapshot(this.backingStore, resource, route.namespace, {
-          revision: resourceVersion, limit: listStreamPageSize, podNodeName, signal,
-          ...(labelSelector === undefined ? {} : { labelSelector }),
+          revision: resourceVersion, limit: listStreamPageSize, ...storeOptions, ...hints,
           ...(metadataOnly ? { metadataOnly: true } : {}),
           after: cursor === undefined ? undefined : { namespace: cursor.lastNamespace, name: cursor.lastName },
         }), signal);
@@ -4999,7 +5002,7 @@ export class KubeApiServer {
         let pageBytes = 0;
         while (true) {
           const batch = await withAbortSignal(this.store.listPage(resource, route.namespace, {
-            revision: resourceVersion, after, limit: batchLimit, podNodeName, signal,
+            revision: resourceVersion, after, limit: batchLimit, ...storeOptions, ...hints,
           }), signal);
           resourceVersion ??= batch.revision;
           if (resourceVersion === undefined) throw new Error("storage did not return a list resourceVersion");
