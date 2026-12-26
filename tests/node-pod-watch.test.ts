@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KubernetesObject } from "../src/api/types.js";
 import { NodeAgent } from "../src/node/node-agent.js";
-import { KubernetesApiError, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
+import { KubernetesApiClient, KubernetesApiError, type KubernetesWatchEvent } from "../src/node/kubernetes-api-client.js";
 
 test("a failed Pod cleanup leaves the watch running and is retried during resync", async (t) => {
   t.mock.method(console, "error", () => undefined);
@@ -96,4 +96,34 @@ test("Pod watch relists after resource expiry and continues after event errors",
   assert.equal(errors.length, 2);
   assert.equal(errors[0]?.[0], "Pod watch failed; reconnecting");
   assert.equal(errors[1]?.[0], "Pod event reconciliation failed; the watch will continue");
+});
+
+test("Pod watch reconnects before a split revision and picks up the second assignment", async (context) => {
+  const stop = new AbortController();
+  const requests: URL[] = [];
+  const queued: string[] = [];
+  const added = (name: string) => ({
+    type: "ADDED", object: { apiVersion: "v1", kind: "Pod", metadata: { name, uid: name, namespace: "ns", resourceVersion: "8" } },
+  });
+  const bookmark = { type: "BOOKMARK", object: { metadata: { resourceVersion: "8" } } };
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    requests.push(url);
+    const events = requests.length === 1 ? [added("a")] : [
+      ...(url.searchParams.get("resourceVersion") === "7" ? [added("a"), added("b")] : []), bookmark,
+    ];
+    return new Response(events.map(event => JSON.stringify(event) + "\n").join(""));
+  });
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node-1", api: new KubernetesApiClient("http://localhost", "test-token"),
+    async resyncAssignedPods() { return "7"; },
+    handlePodEvent(event: KubernetesWatchEvent) {
+      if (event.type === "BOOKMARK") stop.abort();
+      else queued.push((event.object as KubernetesObject).metadata.name!);
+    },
+  }) as unknown as { runPodWatch(signal: AbortSignal): Promise<void> };
+
+  await agent.runPodWatch(AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]));
+  assert.deepEqual(requests.map(url => url.searchParams.get("resourceVersion")), ["7", "7"]);
+  assert.ok(requests.every(url => url.searchParams.get("fieldSelector") === "spec.nodeName=node-1"));
+  assert.deepEqual(queued, ["a", "a", "b"]);
 });

@@ -23,7 +23,11 @@ test("deferred resize retries run in priority order and continue after a failure
     nodeName: "node",
     api: { async list(path: string) {
       assert.equal(new URL(path, "http://localhost").searchParams.get("fieldSelector"), "spec.nodeName=node");
-      return { items: [pending("low", 1), deleted, pending("infeasible", 20, "Infeasible"), pending("high", 10)] };
+      if (new URL(path, "http://localhost").searchParams.has("continue")) {
+        return { metadata: { resourceVersion: "8" }, items: [pending("high", 10)] };
+      }
+      return { metadata: { resourceVersion: "8", continue: "next" },
+        items: [pending("low", 1), deleted, pending("infeasible", 20, "Infeasible")] };
     } },
     async reconcileAssignedPod(value: KubernetesObject) {
       attempted.push(value.metadata.name!);
@@ -62,11 +66,23 @@ test("assigned Pod resync preserves static and pending cleanup identities", asyn
   const pending = pod("pending"), mirror = { ...pod("mirror"), metadata: { ...pod("mirror").metadata,
     annotations: { "kubernetes.io/config.mirror": "hash" } } };
   const queued: string[] = [], retained: string[][] = [], retired: string[] = [];
+  const cursors: Array<string | null> = [];
   const versions = new Map([["old", "1"], ["deleted", "2"], ["running", "3"]]);
   const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
     nodeName: "node", podVersions: versions, pendingDeletedPods: new Map([["deleted", 30]]), podWork: new Set(),
     staticPods: { getPods: () => [pod("static")] },
-    api: { async list() { return { metadata: { resourceVersion: "12" }, items: [pending, mirror, running] }; } },
+    api: { async list(path: string) {
+      const query = new URL(path, "http://localhost").searchParams;
+      assert.equal(query.get("fieldSelector"), "spec.nodeName=node");
+      assert.equal(query.get("limit"), "500");
+      cursors.push(query.get("continue"));
+      assert.deepEqual(retained, []);
+      assert.deepEqual(queued, []);
+      if (cursors.length === 1) return { metadata: { resourceVersion: "11", continue: "old" }, items: [pod("stale")] };
+      if (cursors.length === 2) throw new KubernetesApiError(410, "Expired", "snapshot expired");
+      if (cursors.length === 3) return { metadata: { resourceVersion: "12", continue: "next/+" }, items: [pending, mirror] };
+      return { metadata: { resourceVersion: "12" }, items: [running] };
+    } },
     podRuntime: {
       async refreshResourceHealth() {}, async retirePod(uid: string) { retired.push(uid); },
       async cleanupOrphanedPodSandboxes(uids: Set<string>) { retained.push([...uids].sort()); },
@@ -77,10 +93,33 @@ test("assigned Pod resync preserves static and pending cleanup identities", asyn
   }) as unknown as { resyncAssignedPods(signal: AbortSignal): Promise<string> };
   const signal = new AbortController().signal;
   assert.deepEqual(await Promise.all([agent.resyncAssignedPods(signal), agent.resyncAssignedPods(signal)]), ["12", "12"]);
+  assert.deepEqual(cursors, [null, "old", null, "next/+"]);
   assert.deepEqual(retired, ["deleted"]);
   assert.deepEqual(retained, [["pending", "running", "static"]]);
   assert.deepEqual(queued, ["running", "pending"]);
   assert.deepEqual([...versions], [["running", "3"]]);
+});
+
+test("assigned Pod resync never prunes or admits Pods from inconsistent pages", async () => {
+  const versions = new Map([["active", 10n]]);
+  const actions: string[] = [];
+  const agent = Object.assign(Object.create(NodeAgent.prototype) as object, {
+    nodeName: "node", podVersions: versions, pendingDeletedPods: new Map(), staticPods: { getPods: () => [] },
+    api: { async list(path: string) {
+      return path.includes("continue=")
+        ? { metadata: { resourceVersion: "12" }, items: [] }
+        : { metadata: { resourceVersion: "11", continue: "more" }, items: [pod("partial")] };
+    } },
+    podRuntime: {
+      async refreshResourceHealth() {},
+      async cleanupOrphanedPodSandboxes() { actions.push("cleanup"); },
+    },
+    queueAssignedPod() { actions.push("admit"); },
+  }) as unknown as { resyncAssignedPods(signal: AbortSignal): Promise<string> };
+
+  await assert.rejects(agent.resyncAssignedPods(new AbortController().signal), /share a resource version/);
+  assert.deepEqual(actions, []);
+  assert.equal(versions.get("active"), 10n);
 });
 
 test("assigned Pod resync keeps pending cleanup after recoverable runtime failures", async (context) => {
@@ -244,7 +283,9 @@ test("node pressure loops reconcile static Pods and collect images before evicti
     async runPeriodic(_signal: AbortSignal, _interval: number, _label: string, action: () => Promise<void>) { await action(); },
     api: { async list(path: string) {
       assert.equal(new URL(path, "http://local").searchParams.get("fieldSelector"), "spec.nodeName=node");
-      return { items: [assigned, mirror] };
+      return path.includes("continue=")
+        ? { metadata: { resourceVersion: "7" }, items: [assigned, mirror] }
+        : { metadata: { resourceVersion: "7", continue: "more" }, items: [] };
     } },
     staticPods: { getPods: () => [staticPod] },
     async resourcePressure() { pressureReads++; return { imageFs: pressureReads === 1 ? imageFs : undefined, evictionResource: resource }; },
