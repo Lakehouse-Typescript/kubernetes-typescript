@@ -245,6 +245,13 @@ type to helpers that use `cluster.server` and call `await cluster.close()` in
 the owner's `finally` block. For an API-only test, use `kubernetes-typescript/server`
 and close the API server directly.
 
+## Resource cleanup
+
+Use `await using` with `KubeApiServer` to call `close()` on scope exit.
+
+Keep the API server in scope while the cluster serves requests. Cleanup waits for the
+server shutdown promise.
+
 ## Development
 
 Use Node.js 22.13.0 or newer, then run:
