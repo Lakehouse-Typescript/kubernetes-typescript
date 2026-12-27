@@ -14,3 +14,4 @@ export {
   MemoryManagerAdmissionError,
   PodStreamError,
 } from './error-definitions.js';
+export { isKubernetesApiError } from './error-definitions.js';

@@ -252,6 +252,12 @@ Use `await using` with `KubeApiServer` to call `close()` on scope exit.
 Keep the API server in scope while the cluster serves requests. Cleanup waits for the
 server shutdown promise.
 
+## Narrow caught errors
+
+Import `isKubernetesApiError` from `kubernetes-typescript/errors`.
+`isKubernetesApiError(error, 404)` narrows `error.statusCode` to `404`. Pass
+several values to match any of them, or just `error` to match the class.
+
 ## Development
 
 Use Node.js 22.13.0 or newer, then run:

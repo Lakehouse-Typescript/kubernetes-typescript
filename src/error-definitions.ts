@@ -54,3 +54,19 @@ export class PodStreamError extends Error {
     this.name = 'PodStreamError';
   }
 }
+
+/** Match KubernetesApiError and optionally narrow its statusCode. */
+export function isKubernetesApiError<
+  Value extends KubernetesApiError['statusCode'],
+>(
+  error: unknown, status: Value, ...others: Value[]
+): error is KubernetesApiError & { readonly statusCode: Value };
+export function isKubernetesApiError(
+  error: unknown, ...statuses: KubernetesApiError['statusCode'][]
+): error is KubernetesApiError;
+export function isKubernetesApiError(
+  error: unknown, ...statuses: KubernetesApiError['statusCode'][]
+): error is KubernetesApiError {
+  return error instanceof KubernetesApiError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
