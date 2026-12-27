@@ -45,6 +45,18 @@ test("workload selectors validate expressions and template labels", () => {
   }
 });
 
+test("workload selectors count only string labels for keys shared with object methods", () => {
+  for (const [plural, kind] of workloads) {
+    const workload = spec();
+    workload.selector.matchExpressions = [{ key: "constructor", operator: "DoesNotExist" }];
+    assert.equal(normalize(plural, workload).kind, kind);
+    workload.selector.matchExpressions = [{ key: "constructor", operator: "Exists" }];
+    assert.ok(errorFields(() => normalize(plural, workload)).includes("spec.template.metadata.labels"), plural);
+    Object.assign(workload.template.metadata.labels, { constructor: "" });
+    assert.equal(normalize(plural, workload).kind, kind);
+  }
+});
+
 test("workload rollout strategies validate limits and feature gates", () => {
   const deployment = spec();
   const deploymentFields = errorFields(() => normalize("deployments", { ...deployment, replicas: -1, progressDeadlineSeconds: 0,

@@ -1,4 +1,5 @@
 import { record, records } from "../api/json.js";
+import { getLabel } from "../api/label-selector-validation.js";
 import { persistentVolumeProtectionFinalizer, volumeGroupSnapshotContentFinalizer as groupSnapshotContentFinalizer } from "../api/finalizers.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import * as grpc from "@grpc/grpc-js";
@@ -2594,10 +2595,9 @@ export class CsiControllerManager {
     if (driverInfo === undefined) return undefined;
     const keys = strings(driverInfo.topologyKeys);
     if (keys.length === 0) return {};
-    const labels = stringMap(node.metadata.labels);
     const topology: Record<string, string> = {};
     for (const key of keys) {
-      const value = labels[key];
+      const value = getLabel(node.metadata.labels, key);
       if (value === undefined) {
         throw new Error("Node " + objectName(node) + " is missing CSI topology label " + key);
       }

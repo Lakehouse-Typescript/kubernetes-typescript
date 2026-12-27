@@ -34,12 +34,20 @@ export function validateLabelSelector(value: unknown, field: string, causes: Sta
   }
 }
 
+// Only strings represent labels. An embedded store can supply inherited strings,
+// while ordinary objects inherit functions such as "constructor".
+export function getLabel(labels: Readonly<Record<string, unknown>> | undefined, key: string): string | undefined {
+  const value = labels?.[key];
+  return typeof value === "string" ? value : undefined;
+}
+
 export function labelSelectorMatches(selector: unknown, labels: Readonly<Record<string, unknown>>): boolean {
   if (!isRecord(selector)) return false;
-  return Object.entries(isRecord(selector.matchLabels) ? selector.matchLabels : {}).every(([key, value]) => labels[key] === value) &&
+  return Object.entries(isRecord(selector.matchLabels) ? selector.matchLabels : {}).every(([key, value]) =>
+    typeof value === "string" && getLabel(labels, key) === value) &&
     (Array.isArray(selector.matchExpressions) ? selector.matchExpressions : []).every((expression: unknown) => {
       if (!isRecord(expression) || typeof expression.key !== "string") return false;
-      const actual = labels[expression.key];
+      const actual = getLabel(labels, expression.key);
       const values: unknown[] = Array.isArray(expression.values) ? expression.values : [];
       switch (expression.operator) {
         case "In": return actual !== undefined && values.includes(actual);

@@ -1,3 +1,4 @@
+import { labelSelectorMatches as matchesLabelSelector } from "../api/label-selector-validation.js";
 import { randomInt, randomUUID } from "node:crypto";
 import { compareListCursor, ExpiredListContinuation, ListContinuationTokens, type ListCursor } from "./list-continuation.js";
 import { isIP, Socket, type AddressInfo } from "node:net";
@@ -519,26 +520,7 @@ function stringLabels(value: unknown): Record<string, string> {
 }
 
 function labelSelectorMatches(selector: unknown, labels: Record<string, string>): boolean {
-  if (!isRecord(selector)) return true;
-  const matchLabels = isRecord(selector.matchLabels) ? selector.matchLabels : {};
-  for (const [key, value] of Object.entries(matchLabels)) {
-    if (typeof value !== "string" || labels[key] !== value) return false;
-  }
-  const expressions = Array.isArray(selector.matchExpressions) ? selector.matchExpressions : [];
-  return expressions.every((rawExpression) => {
-    if (!isRecord(rawExpression) || typeof rawExpression.key !== "string" || typeof rawExpression.operator !== "string") return false;
-    const actual = labels[rawExpression.key];
-    const values = Array.isArray(rawExpression.values)
-      ? rawExpression.values.filter((value): value is string => typeof value === "string")
-      : [];
-    switch (rawExpression.operator) {
-      case "In": return actual !== undefined && values.includes(actual);
-      case "NotIn": return actual === undefined || !values.includes(actual);
-      case "Exists": return actual !== undefined;
-      case "DoesNotExist": return actual === undefined;
-      default: return false;
-    }
-  });
+  return !isRecord(selector) || matchesLabelSelector(selector, labels);
 }
 
 function webhookResourceMatches(pattern: string, resource: string, subresource: string | undefined): boolean {

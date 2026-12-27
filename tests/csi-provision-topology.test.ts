@@ -44,6 +44,12 @@ test("CSI topology requirements validate selected nodes and deduplicate immediat
     ] }]), "one", csiNodes, nodes), /has no CSI topology/);
     csiNodes.set("one", csiNode("one", ["region"]));
     assert.throws(() => manager.accessibilityRequirements(driver, storageClass(), "one", csiNodes, nodes), /missing CSI topology label/);
+    csiNodes.set("one", csiNode("one", ["constructor"]));
+    assert.throws(() => manager.accessibilityRequirements(driver, storageClass(), "one", csiNodes, nodes), /missing CSI topology label/);
+    nodes.set("one", node("one", { constructor: "east" }));
+    const term = { segments: { constructor: "east" } };
+    assert.deepEqual(manager.accessibilityRequirements(driver, storageClass(), "one", csiNodes, nodes),
+      { requisite: [term], preferred: [term] });
   } finally { await store.close(); }
 });
 

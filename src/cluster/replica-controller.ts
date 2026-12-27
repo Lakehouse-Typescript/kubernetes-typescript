@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 import { ObjectReconciler } from "./reconcile-each.js";
@@ -180,7 +181,7 @@ function selectorExpressionMatches(
     throw new Error("selector expression values must be strings");
   }
   const values = (rawValues ?? []) as string[];
-  const actual = labels[key];
+  const actual = getLabel(labels, key);
   switch (operator) {
     case "In":
       return actual !== undefined && values.includes(actual);

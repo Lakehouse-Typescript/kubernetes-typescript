@@ -1,3 +1,4 @@
+import { labelSelectorMatches } from "./label-selector-validation.js";
 import { readFileSync } from "node:fs";
 import { copyPlainObject } from "../util/clone.js";
 import { duplicateFieldProblems, duplicateFieldWarning } from "./request-decoding.js";
@@ -1408,20 +1409,7 @@ function validateReplicaController(object: KubernetesObject): void {
   if (selector === undefined || Object.keys(matchLabels).length === 0 && expressions.length === 0) {
     causes.push({ reason: "FieldValueRequired", message: "a non-empty selector is required", field: "spec.selector" });
   } else if (template !== undefined) {
-    const matchesLabels = Object.entries(matchLabels).every(([key, value]) => labels[key] === value);
-    const matchesExpressions = expressions.every((expression) => {
-      if (!isRecord(expression) || typeof expression.key !== "string") return false;
-      const actual = labels[expression.key];
-      const values = Array.isArray(expression.values) ? expression.values : [];
-      switch (expression.operator) {
-        case "In": return actual !== undefined && values.includes(actual);
-        case "NotIn": return actual === undefined || !values.includes(actual);
-        case "Exists": return actual !== undefined;
-        case "DoesNotExist": return actual === undefined;
-        default: return false;
-      }
-    });
-    if (!matchesLabels || !matchesExpressions) {
+    if (!labelSelectorMatches({ matchLabels, matchExpressions: expressions }, labels)) {
       causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
     }
   }
@@ -1499,22 +1487,7 @@ function validateDeployment(object: KubernetesObject): void {
     causes.push({ reason: "FieldValueRequired", message: "template is required", field: "spec.template" });
   } else if (selector !== undefined) {
     const labels = isRecord(templateMetadata?.labels) ? templateMetadata.labels : {};
-    const matchesLabels = Object.entries(isRecord(selector.matchLabels) ? selector.matchLabels : {})
-      .every(([key, value]) => labels[key] === value);
-    const expressions = Array.isArray(selector.matchExpressions) ? selector.matchExpressions : [];
-    const matchesExpressions = expressions.every((entry) => {
-      if (!isRecord(entry) || typeof entry.key !== "string") return false;
-      const actual = labels[entry.key];
-      const values = Array.isArray(entry.values) ? entry.values : [];
-      switch (entry.operator) {
-        case "In": return actual !== undefined && values.includes(actual);
-        case "NotIn": return actual === undefined || !values.includes(actual);
-        case "Exists": return actual !== undefined;
-        case "DoesNotExist": return actual === undefined;
-        default: return false;
-      }
-    });
-    if (!matchesLabels || !matchesExpressions) {
+    if (!labelSelectorMatches(selector, labels)) {
       causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
     }
   }
@@ -1625,22 +1598,7 @@ function validateDaemonSet(object: KubernetesObject): void {
     causes.push({ reason: "FieldValueRequired", message: "template is required", field: "spec.template" });
   } else if (selector !== undefined) {
     const labels = isRecord(templateMetadata?.labels) ? templateMetadata.labels : {};
-    const matchesLabels = Object.entries(isRecord(selector.matchLabels) ? selector.matchLabels : {})
-      .every(([key, value]) => labels[key] === value);
-    const expressions = Array.isArray(selector.matchExpressions) ? selector.matchExpressions : [];
-    const matchesExpressions = expressions.every((entry) => {
-      if (!isRecord(entry) || typeof entry.key !== "string") return false;
-      const actual = labels[entry.key];
-      const values = Array.isArray(entry.values) ? entry.values : [];
-      switch (entry.operator) {
-        case "In": return actual !== undefined && values.includes(actual);
-        case "NotIn": return actual === undefined || !values.includes(actual);
-        case "Exists": return actual !== undefined;
-        case "DoesNotExist": return actual === undefined;
-        default: return false;
-      }
-    });
-    if (!matchesLabels || !matchesExpressions) {
+    if (!labelSelectorMatches(selector, labels)) {
       causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
     }
   }
@@ -1820,20 +1778,7 @@ function validateStatefulSet(object: KubernetesObject, allowRecreateStrategy: bo
         causes.push({ reason: "FieldValueNotSupported", message: "operator must be In, NotIn, Exists, or DoesNotExist", field: `spec.selector.matchExpressions[${index}].operator` });
       }
     });
-    const matchesLabels = Object.entries(matchLabels).every(([key, value]) => labels[key] === value);
-    const matchesExpressions = matchExpressions.every((expression) => {
-      if (!isRecord(expression) || typeof expression.key !== "string") return false;
-      const actual = labels[expression.key];
-      const values = Array.isArray(expression.values) ? expression.values : [];
-      switch (expression.operator) {
-        case "In": return actual !== undefined && values.includes(actual);
-        case "NotIn": return actual === undefined || !values.includes(actual);
-        case "Exists": return actual !== undefined;
-        case "DoesNotExist": return actual === undefined;
-        default: return false;
-      }
-    });
-    if (!matchesLabels || !matchesExpressions) {
+    if (!labelSelectorMatches({ matchLabels, matchExpressions }, labels)) {
       causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
     }
   }
@@ -2130,20 +2075,7 @@ function validateJob(object: KubernetesObject): void {
         causes.push({ reason: "FieldValueInvalid", message: "manual selector must not be empty", field: "spec.selector" });
       }
       const labels = isRecord(templateMetadata?.labels) ? templateMetadata.labels : {};
-      const matchesLabels = Object.entries(matchLabels).every(([key, value]) => labels[key] === value);
-      const matchesExpressions = expressions.every((entry) => {
-        if (!isRecord(entry) || typeof entry.key !== "string") return false;
-        const actual = labels[entry.key];
-        const values = Array.isArray(entry.values) ? entry.values : [];
-        switch (entry.operator) {
-          case "In": return actual !== undefined && values.includes(actual);
-          case "NotIn": return actual === undefined || !values.includes(actual);
-          case "Exists": return actual !== undefined;
-          case "DoesNotExist": return actual === undefined;
-          default: return false;
-        }
-      });
-      if (!matchesLabels || !matchesExpressions) {
+      if (!labelSelectorMatches(selector, labels)) {
         causes.push({ reason: "FieldValueInvalid", message: "selector does not match template labels", field: "spec.template.metadata.labels" });
       }
     }

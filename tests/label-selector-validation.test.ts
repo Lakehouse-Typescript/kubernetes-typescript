@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { StatusCause } from "../src/api/types.js";
-import { validateLabelSelector } from "../src/api/label-selector-validation.js";
+import { labelSelectorMatches, validateLabelSelector } from "../src/api/label-selector-validation.js";
 
 function validate(value: unknown, allowInvalidValues = false): StatusCause[] {
   const causes: StatusCause[] = [];
@@ -57,4 +57,19 @@ test("allowInvalidValues skips value checks but retains selector structure valid
   assert.deepEqual(causes.map((cause) => cause.field), [
     "selector.matchLabels", "selector.matchExpressions[0].key",
   ]);
+});
+
+test("selector expressions distinguish absent labels from empty values and inherited methods", () => {
+  for (const key of ["constructor", "toString", "hasOwnProperty"]) {
+    const inherited = {};
+    const matches = (operator: string, labels: Record<string, string>) =>
+      labelSelectorMatches({ matchExpressions: [{ key, operator, values: ["", "green"] }] }, labels);
+    for (const operator of ["In", "Exists", "NotIn", "DoesNotExist"]) {
+      const wantsPresent = operator === "In" || operator === "Exists";
+      assert.equal(matches(operator, inherited), !wantsPresent, key + " " + operator);
+      assert.equal(matches(operator, { [key]: "" }), wantsPresent, key + " " + operator);
+    }
+    assert.equal(labelSelectorMatches({ matchLabels: { [key]: "green" } }, inherited), false);
+    assert.equal(labelSelectorMatches({ matchLabels: { [key]: "green" } }, { [key]: "green" }), true);
+  }
 });

@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { ApiError } from "../api/errors.js";
@@ -116,7 +117,7 @@ function labelsMatchSelector(labels: Record<string, string>, selector: unknown):
   return (Array.isArray(expressions) ? expressions : []).every((value) => {
     const expression = record(value);
     if (expression === undefined || typeof expression.key !== "string") return false;
-    const actual = labels[expression.key];
+    const actual = getLabel(labels, expression.key);
     const values = Array.isArray(expression.values)
       ? expression.values.filter((entry): entry is string => typeof entry === "string")
       : [];

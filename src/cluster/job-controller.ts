@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { runWatchLoop } from "../storage/watch-loop.js";
 import { NamespacedReconcileQueue } from "./namespaced-reconcile-queue.js";
 import { ObjectReconciler } from "./reconcile-each.js";
@@ -132,11 +133,12 @@ function selectorExpressionMatches(labels: Record<string, string>, expression: u
   const operator = stringValue(item?.operator);
   const values = Array.isArray(item?.values) ? item.values as string[] : [];
   if (key === undefined || operator === undefined) throw new Error("Job selector expressions need a key and operator");
+  const actual = getLabel(labels, key);
   switch (operator) {
-    case "In": return labels[key] !== undefined && values.includes(labels[key] as string);
-    case "NotIn": return labels[key] === undefined || !values.includes(labels[key]);
-    case "Exists": return labels[key] !== undefined;
-    case "DoesNotExist": return labels[key] === undefined;
+    case "In": return actual !== undefined && values.includes(actual);
+    case "NotIn": return actual === undefined || !values.includes(actual);
+    case "Exists": return actual !== undefined;
+    case "DoesNotExist": return actual === undefined;
     default: throw new Error("unsupported Job selector operator " + operator);
   }
 }

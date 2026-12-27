@@ -69,6 +69,26 @@ test("hard spread ignores nodes that lack any hard constraint topology key", asy
   } finally { await f.close(); }
 });
 
+test("spread and required affinity need a real topology label even for object method names", async () => {
+  for (const spec of [
+    { topologySpreadConstraints: [spread("constructor")] },
+    { affinity: { podAffinity: { requiredDuringSchedulingIgnoredDuringExecution: [
+      { topologyKey: "constructor", labelSelector: { matchLabels: { app: "web" } } },
+    ] } } },
+  ]) {
+    const f = fixture();
+    try {
+      await f.node("missing", {});
+      await f.pod("incoming", spec);
+      await f.scheduler.reconcile();
+      assert.equal(await f.get("incoming"), undefined);
+      await f.node("present", { constructor: "" });
+      await f.scheduler.reconcile();
+      assert.equal(await f.get("incoming"), "present");
+    } finally { await f.close(); }
+  }
+});
+
 test("soft spread ignores pods on nodes that lack any soft constraint topology key", async () => {
   // Upstream PreScore (requireAllTopologies for explicit constraints) does not count pods on
   // node c, which lacks the rack label, toward zone z1.

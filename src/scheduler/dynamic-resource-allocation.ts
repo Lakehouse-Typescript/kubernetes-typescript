@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { record } from "../api/json.js";
 import { randomUUID } from "node:crypto";
 import type { ParseResult } from "@marcbachmann/cel-js";
@@ -205,7 +206,7 @@ function labelsFor(object: KubernetesObject): Record<string, string> {
 function selectorExpressionMatches(rawExpression: unknown, values: Record<string, string>): boolean {
   const expression = record(rawExpression);
   if (expression === undefined || typeof expression.key !== "string" || typeof expression.operator !== "string") return false;
-  const actual = values[expression.key];
+  const actual = getLabel(values, expression.key);
   const expected = array(expression.values).filter((value): value is string => typeof value === "string");
   switch (expression.operator) {
     case "In": return actual !== undefined && expected.includes(actual);

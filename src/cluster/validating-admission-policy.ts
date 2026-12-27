@@ -1,3 +1,4 @@
+import { labelSelectorMatches as matchesLabelSelector } from "../api/label-selector-validation.js";
 import { record } from "../api/json.js";
 import { ApiError, invalid } from "../api/errors.js";
 import type { ResourceDefinition, ResourceRegistry } from "../api/resources.js";
@@ -237,25 +238,7 @@ function stringLabels(value: unknown): Record<string, string> {
 }
 
 function labelSelectorMatches(selector: unknown, labels: Record<string, string>): boolean {
-  if (selector === undefined || selector === null) return true;
-  const value = record(selector);
-  if (value === undefined) return false;
-  const matchLabels = record(value.matchLabels) ?? {};
-  if (Object.entries(matchLabels).some(([key, expected]) => typeof expected !== "string" || labels[key] !== expected)) return false;
-  const expressions = Array.isArray(value.matchExpressions) ? value.matchExpressions : [];
-  return expressions.every((rawExpression) => {
-    const expression = record(rawExpression);
-    if (expression === undefined || typeof expression.key !== "string") return false;
-    const actual = labels[expression.key];
-    const values = strings(expression.values);
-    switch (expression.operator) {
-      case "In": return actual !== undefined && values.includes(actual);
-      case "NotIn": return actual === undefined || !values.includes(actual);
-      case "Exists": return actual !== undefined;
-      case "DoesNotExist": return actual === undefined;
-      default: return false;
-    }
-  });
+  return selector === undefined || selector === null || matchesLabelSelector(selector, labels);
 }
 
 export function resourcePatternMatches(pattern: string, resource: string, subresource: string | undefined): boolean {

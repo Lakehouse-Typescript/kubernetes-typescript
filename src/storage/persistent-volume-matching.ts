@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { record } from "../api/json.js";
 import type { KubernetesObject } from "../api/types.js";
 import { parseResourceQuantity } from "../scheduler/quantities.js";
@@ -39,7 +40,7 @@ function selectorRequirementMatches(
   const operator = stringValue(item?.operator);
   if (key === undefined || operator === undefined) return false;
   const values = stringValues(item?.values);
-  const actual = labels[key];
+  const actual = getLabel(labels, key);
   switch (operator) {
     case "In":
       return actual !== undefined && values.includes(actual);

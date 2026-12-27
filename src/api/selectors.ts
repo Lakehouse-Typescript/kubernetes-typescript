@@ -1,7 +1,8 @@
+import { getLabel } from "./label-selector-validation.js";
 import { ApiError } from "./errors.js";
-import { record, records } from "./json.js";
+import { record } from "./json.js";
 import type { ResourceDefinition } from "./resources.js";
-import { type KubernetesObject } from "./types.js";
+import { isRecord, type KubernetesObject } from "./types.js";
 
 type Operator = "equals" | "notEquals" | "in" | "notIn" | "exists" | "notExists" | "greaterThan" | "lessThan";
 
@@ -9,6 +10,7 @@ interface Requirement {
   key: string;
   operator: Operator;
   values: string[];
+  valueSet?: ReadonlySet<string>;
 }
 
 const labelNamePattern = /^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/;
@@ -106,7 +108,11 @@ export function parseLabelSelector(value: string | null): Requirement[] {
             expectingValue = false;
           }
         }
-        requirements.push({ key, operator: operator === "in" ? "in" : "notIn", values: [...new Set(values)] });
+        const unique = new Set(values);
+        const requirement: Requirement = { key, operator: operator === "in" ? "in" : "notIn", values: [...unique] };
+        // Keep the index built during parsing for repeated lookups across large lists and watches.
+        if (unique.size > 8) requirement.valueSet = unique;
+        requirements.push(requirement);
       } else {
         const operators: Record<string, Operator> = {
           "=": "equals", "==": "equals", "!=": "notEquals", ">": "greaterThan", "<": "lessThan",
@@ -125,15 +131,14 @@ export function parseLabelSelector(value: string | null): Requirement[] {
   return requirements;
 }
 
-function labelValue(labels: Record<string, unknown> | undefined, key: string): string | undefined {
-  const value = labels?.[key];
-  return typeof value === "string" ? value : undefined;
+function includesLabel(requirement: Requirement, value: string): boolean {
+  return requirement.valueSet?.has(value) ?? requirement.values.includes(value);
 }
 
 export function matchesLabels(object: KubernetesObject, requirements: Requirement[]): boolean {
   const labels = object.metadata.labels;
   for (const requirement of requirements) {
-    const actual = labelValue(labels, requirement.key);
+    const actual = getLabel(labels, requirement.key);
     switch (requirement.operator) {
       case "exists":
         if (actual === undefined) return false;
@@ -148,10 +153,10 @@ export function matchesLabels(object: KubernetesObject, requirements: Requiremen
         if (actual === requirement.values[0]) return false;
         break;
       case "in":
-        if (actual === undefined || !requirement.values.includes(actual)) return false;
+        if (actual === undefined || !includesLabel(requirement, actual)) return false;
         break;
       case "notIn":
-        if (actual !== undefined && requirement.values.includes(actual)) return false;
+        if (actual !== undefined && includesLabel(requirement, actual)) return false;
         break;
       case "greaterThan":
       case "lessThan": {
@@ -188,6 +193,9 @@ const builtinFieldSelectors: Record<string, readonly string[]> = {
   "resource.k8s.io/ResourceSlice": ["metadata.name", "spec.nodeName", "spec.driver", "spec.pool.name"],
 };
 
+// Built-in field selectors run for every object in a list or watch. Only cache this finite set of paths.
+const builtinFieldPaths = new Map(Object.values(builtinFieldSelectors).flat().map(key => [key, key.split(".")]));
+
 function fieldSelectorKey(resource: ResourceDefinition, key: string): string {
   const allowed = resource.customResourceDefinition !== undefined
     ? ["metadata.name", ...(resource.namespaced ? ["metadata.namespace"] : []), ...(resource.customSelectableFields ?? [])]
@@ -200,7 +208,8 @@ function fieldValue(object: KubernetesObject, key: string): string {
   const coreKind = object.apiVersion === "v1" ? object.kind : undefined;
   if (coreKind === "Pod" && key === "status.podIPs") return "";
   if (coreKind === "Pod" && key === "status.podIP") {
-    const ip = records(object.status?.podIPs)[0]?.ip;
+    const ips = object.status?.podIPs;
+    const ip = Array.isArray(ips) ? ips.find(isRecord)?.ip : undefined;
     return typeof ip === "string" ? ip : "";
   }
   if (object.kind === "Job" && object.apiVersion.startsWith("batch/") && key === "status.successful") {
@@ -217,7 +226,7 @@ function fieldValue(object: KubernetesObject, key: string): string {
     return typeof object.reportingComponent === "string" ? object.reportingComponent : "";
   }
   let value: unknown = object;
-  for (const segment of key.split(".")) {
+  for (const segment of builtinFieldPaths.get(key) ?? key.split(".")) {
     const current = record(value);
     if (current === undefined || !Object.hasOwn(current, segment)) return "";
     value = current[segment];

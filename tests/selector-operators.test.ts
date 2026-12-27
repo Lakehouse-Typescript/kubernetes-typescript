@@ -43,3 +43,19 @@ test("field selectors decode escapes and use resource-specific values", () => {
     assert.throws(() => parseFieldSelector(selector), /field selector/);
   }
 });
+
+test("large label sets preserve empty values, missing keys and membership across objects", () => {
+  const values = Array.from({ length: 512 }, (_, i) => "value-" + i);
+  const list = [...values, "", values[0]].join(",");
+  const inside = parseLabelSelector("team in (" + list + ")");
+  const outside = parseLabelSelector("team notin (" + list + ")");
+  assert.equal(inside[0]?.values.length, values.length + 1);
+  for (const [labels, matches] of [
+    [undefined, false], [{ team: "" }, true], [{ team: "value-511" }, true], [{ team: "other" }, false],
+    [Object.create({ team: "value-1" }) as Record<string, string>, true],
+  ] as const) {
+    const object = { ...pod, metadata: { labels } };
+    assert.equal(matchesLabels(object, inside), matches);
+    assert.equal(matchesLabels(object, outside), !matches);
+  }
+});

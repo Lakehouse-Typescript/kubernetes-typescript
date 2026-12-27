@@ -1,3 +1,4 @@
+import { getLabel } from "../api/label-selector-validation.js";
 import { randomInt } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -686,7 +687,7 @@ function storageClassTopologyMatches(storageClass: KubernetesObject, node: Kuber
       const key = stringValue(requirement?.key);
       const values = stringValues(requirement?.values);
       if (key === undefined || values.length === 0) return false;
-      const value = labels[key];
+      const value = getLabel(labels, key);
       return value !== undefined && values.includes(value);
     });
   });
@@ -1167,7 +1168,7 @@ function selectorExpressionMatches(
   const key = item.key;
   const operator = item.operator;
   const values = Array.isArray(item.values) ? item.values.filter((value): value is string => typeof value === "string") : [];
-  const actual = labels[key];
+  const actual = getLabel(labels, key);
   switch (operator) {
     case "In":
       return actual !== undefined && values.includes(actual);
@@ -1284,7 +1285,7 @@ function topologySpreadSelectorMatches(
   const matchLabels = record(selector?.matchLabels);
   const expressions = Array.isArray(selector?.matchExpressions) ? selector.matchExpressions : [];
   const hasSelectorRequirements = Object.keys(matchLabels ?? {}).length > 0 || expressions.length > 0;
-  const matchLabelKeys = constraint.matchLabelKeys.filter((key) => podLabels[key] !== undefined);
+  const matchLabelKeys = constraint.matchLabelKeys.filter((key) => getLabel(podLabels, key) !== undefined);
   if (!hasSelectorRequirements && matchLabelKeys.length === 0) return false;
   if (hasSelectorRequirements && !labelSelectorMatches(selector, candidateLabels)) return false;
   return matchLabelKeys.every((key) => candidateLabels[key] === podLabels[key]);
@@ -1472,8 +1473,8 @@ function topologyDomainsForConstraint(
   for (const node of nodes) {
     const name = objectName(node);
     if (name === undefined || !topologySpreadNodeIncluded(podSpec, constraint, node, comparisonOperators)) continue;
-    const labels = labelsFor(node), domain = labels[constraint.topologyKey];
-    if (domain === undefined || requiredKeys.some((required) => labels[required] === undefined)) continue;
+    const labels = node.metadata.labels, domain = getLabel(labels, constraint.topologyKey);
+    if (domain === undefined || requiredKeys.some((required) => getLabel(labels, required) === undefined)) continue;
     byNode.set(name, domain);
     domains.add(domain);
   }
@@ -1583,10 +1584,10 @@ function topologySpreadAllowsNode(
   node: KubernetesObject,
   constraints: TopologySpreadConstraintState[],
 ): boolean {
-  const labels = labelsFor(node);
+  const labels = node.metadata.labels;
   for (const constraint of constraints) {
     if (constraint.whenUnsatisfiable !== "DoNotSchedule") continue;
-    const domain = labels[constraint.topologyKey];
+    const domain = getLabel(labels, constraint.topologyKey);
     if (domain === undefined) return false;
     // Counts stay fixed while this Pod's candidate nodes are evaluated. A Pod
     // outside its own selector still cannot land in an over-skewed domain.
@@ -1618,14 +1619,14 @@ function scoreTopologySpreadCandidates(
   const requireAllTopologies = softConstraints.some((constraint) => !constraint.systemDefaulted);
   const eligibleCandidates = requireAllTopologies
     ? candidates.filter((candidate) =>
-        softConstraints.every((constraint) => labelsFor(candidate.object)[constraint.topologyKey] !== undefined))
+        softConstraints.every((constraint) => getLabel(candidate.object.metadata.labels, constraint.topologyKey) !== undefined))
     : candidates;
   const topologyWeights = new Map<TopologySpreadConstraintState, number>();
   for (const constraint of softConstraints) {
     const domainCount = constraint.topologyKey === "kubernetes.io/hostname"
       ? eligibleCandidates.length
       : new Set(eligibleCandidates.map((candidate) =>
-          labelsFor(candidate.object)[constraint.topologyKey] ?? "",
+          getLabel(candidate.object.metadata.labels, constraint.topologyKey) ?? "",
         )).size;
     topologyWeights.set(constraint, Math.log(domainCount + 2));
   }
@@ -1633,7 +1634,7 @@ function scoreTopologySpreadCandidates(
   for (const candidate of eligibleCandidates) {
     let score = 0;
     for (const constraint of softConstraints) {
-      const domain = labelsFor(candidate.object)[constraint.topologyKey];
+      const domain = getLabel(candidate.object.metadata.labels, constraint.topologyKey);
       if (domain === undefined) continue;
       const topologyWeight = topologyWeights.get(constraint) ?? 0;
       const matchingCount = constraint.topologyKey === "kubernetes.io/hostname"
@@ -1726,11 +1727,11 @@ function podAffinityTermMatchesPod(term: ResolvedPodAffinityTerm, pod: Kubernete
   const labels = labelsFor(pod);
   if (!labelSelectorMatches(term.selector, labels)) return false;
   for (const key of term.matchLabelKeys) {
-    const value = term.ownerLabels[key];
+    const value = getLabel(term.ownerLabels, key);
     if (value !== undefined && labels[key] !== value) return false;
   }
   for (const key of term.mismatchLabelKeys) {
-    const value = term.ownerLabels[key];
+    const value = getLabel(term.ownerLabels, key);
     if (value !== undefined && labels[key] === value) return false;
   }
   return true;
@@ -1766,7 +1767,7 @@ function addInterPodAffinityScore(
   weight: number,
 ): void {
   if (!podAffinityTermMatchesPod(term, pod)) return;
-  const topologyValue = labelsFor(node)[term.topologyKey];
+  const topologyValue = getLabel(node.metadata.labels, term.topologyKey);
   if (topologyValue === undefined) return;
   const scoresByValue = scoresByTopology.get(term.topologyKey) ?? new Map<string, number>();
   scoresByValue.set(topologyValue, (scoresByValue.get(topologyValue) ?? 0) + weight);
@@ -1844,19 +1845,19 @@ function addExistingPod(
   const pod = state.pod, spec = record(existingPod.spec), nodeName = stringValue(spec?.nodeName);
   const node = nodeName === undefined ? undefined : nodesByName.get(nodeName);
   if (node === undefined) return;
-  const nodeLabels = labelsFor(node);
+  const nodeLabels = node.metadata.labels;
   const matchesAllRequiredAffinityTerms = state.requiredAffinityTerms.length > 0 &&
     state.requiredAffinityTerms.every((term) => podAffinityTermMatchesPod(term, existingPod));
   if (matchesAllRequiredAffinityTerms) {
     for (const term of state.requiredAffinityTerms) {
-      const topologyValue = nodeLabels[term.topologyKey];
+      const topologyValue = getLabel(nodeLabels, term.topologyKey);
       if (topologyValue === undefined) continue;
       incrementTermTopologyCount(state.affinityCountsByTerm, term, topologyValue, direction);
       state.existingAffinityMatches += direction;
     }
   }
   for (const term of state.requiredAntiAffinityTerms) {
-    const topologyValue = nodeLabels[term.topologyKey];
+    const topologyValue = getLabel(nodeLabels, term.topologyKey);
     if (topologyValue !== undefined && podAffinityTermMatchesPod(term, existingPod)) {
       incrementTermTopologyCount(state.antiAffinityCountsByTerm, term, topologyValue, direction);
     }
@@ -1886,7 +1887,7 @@ function addExistingPod(
     namespaces,
   );
   for (const term of existingRequiredAntiAffinityTerms) {
-    const topologyValue = nodeLabels[term.topologyKey];
+    const topologyValue = getLabel(nodeLabels, term.topologyKey);
     if (topologyValue !== undefined && podAffinityTermMatchesPod(term, pod)) {
       incrementTopologyCount(state.existingAntiAffinityCountsByTopology, term.topologyKey, topologyValue, direction);
     }
@@ -1908,27 +1909,27 @@ function addExistingPod(
 }
 
 function interPodAffinityAllowsNode(node: KubernetesObject, state: InterPodAffinityState): boolean {
-  const nodeLabels = labelsFor(node);
+  const nodeLabels = node.metadata.labels;
   if (state.requiredAffinityTerms.length > 0) {
     const affinitySatisfied = state.requiredAffinityTerms.every((term) => {
-      const topologyValue = nodeLabels[term.topologyKey];
+      const topologyValue = getLabel(nodeLabels, term.topologyKey);
       return topologyValue !== undefined &&
         (state.affinityCountsByTerm.get(term)?.get(topologyValue) ?? 0) > 0;
     });
     if (!affinitySatisfied) {
       if (state.existingAffinityMatches > 0 ||
         !state.requiredAffinityTerms.every((term) => podAffinityTermMatchesPod(term, state.pod)) ||
-        state.requiredAffinityTerms.some((term) => nodeLabels[term.topologyKey] === undefined)) return false;
+        state.requiredAffinityTerms.some((term) => getLabel(nodeLabels, term.topologyKey) === undefined)) return false;
     }
   }
 
   for (const term of state.requiredAntiAffinityTerms) {
-    const topologyValue = nodeLabels[term.topologyKey];
+    const topologyValue = getLabel(nodeLabels, term.topologyKey);
     if (topologyValue !== undefined &&
       (state.antiAffinityCountsByTerm.get(term)?.get(topologyValue) ?? 0) > 0) return false;
   }
   for (const [topologyKey, countsByValue] of state.existingAntiAffinityCountsByTopology) {
-    const topologyValue = nodeLabels[topologyKey];
+    const topologyValue = getLabel(nodeLabels, topologyKey);
     if (topologyValue !== undefined && (countsByValue.get(topologyValue) ?? 0) > 0) return false;
   }
   return true;
@@ -1940,10 +1941,10 @@ function scoreInterPodAffinityCandidates(
 ): void {
   if (state.topologyScores.size === 0) return;
   const rawScores = candidates.map((candidate) => {
-    const labels = labelsFor(candidate.object);
+    const labels = candidate.object.metadata.labels;
     let score = 0;
     for (const [topologyKey, scoresByValue] of state.topologyScores) {
-      const topologyValue = labels[topologyKey];
+      const topologyValue = getLabel(labels, topologyKey);
       if (topologyValue !== undefined) score += scoresByValue.get(topologyValue) ?? 0;
     }
     return { candidate, score };
@@ -3590,14 +3591,14 @@ export class DefaultScheduler {
       const nodeName = stringValue(record(pod.spec)?.nodeName);
       if (nodeName === undefined || !groupIds.has(schedulingGroupKey(pod) ?? "") || podIsTerminal(pod)) continue;
       const node = snapshot.nodes.find((item) => objectName(item) === nodeName);
-      const value = node === undefined ? undefined : labelsFor(node)[key];
+      const value = node === undefined ? undefined : getLabel(node.metadata.labels, key);
       if (value === undefined) return [];
       existing.add(value);
     }
     if (existing.size > 1) return [];
     const domains = new Map<string, Set<string>>();
     for (const node of snapshot.nodes) {
-      const name = objectName(node), value = labelsFor(node)[key];
+      const name = objectName(node), value = getLabel(node.metadata.labels, key);
       if (name === undefined || value === undefined || (allowedNodes !== undefined && !allowedNodes.has(name)) ||
         (existing.size > 0 && !existing.has(value))) continue;
       const domain = domains.get(value) ?? new Set<string>();
