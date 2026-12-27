@@ -57,6 +57,11 @@ The response contains a `NamespaceList`. Memory storage keeps objects until
 the process stops. In a job-control shell, use `fg` and press Ctrl+C to
 stop the background server.
 
+For a large namespace list, start with `/api/v1/namespaces?limit=100`.
+When `metadata.continue` contains a token, URL-encode it as the `continue`
+parameter on the next request. Keep the same limit and selectors and
+stop when the server returns an empty or absent token.
+
 The server uses etcd by default. Set `ETCD_ENDPOINTS` for persistent storage or
 `KUBERNETES_STORAGE_BACKEND=memory` for a temporary cluster. See
 [cluster operations](docs/operations.md#control-plane-services).
