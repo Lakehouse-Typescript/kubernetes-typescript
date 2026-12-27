@@ -47,7 +47,7 @@ List every etcd member in `ETCD_ENDPOINTS`. The API server prefers members that 
 
 Etcd watch streams stay open while resources are idle and close when the caller cancels. After an interruption, a watch resumes after the last event it delivered, without missing or repeating events. When compaction has removed those events, clients receive HTTP 410 and relist. Start etcd with `--watch-progress-notify-interval=60s` to keep quiet watches ahead of compaction and to send clients regular bookmarks. The etcd default is ten minutes, which is longer than the default compaction interval.
 
-If a connection fails after a write was sent, the API server reads the object back to learn whether etcd applied it. It repeats a write only when that cannot apply it twice. When the result cannot be determined, the request returns HTTP 504. Read the object before trying again.
+After a disconnect during a write, the API server reads the object back to check whether etcd applied the change. It retries only when it can guarantee a single application of the write. HTTP 504 indicates an uncertain outcome. Read the object before trying again.
 
 ## Reconciling an uncertain write
 

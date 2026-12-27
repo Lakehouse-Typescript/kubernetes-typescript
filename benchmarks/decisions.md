@@ -432,7 +432,7 @@ fixture and module loading contribute to the process high-water mark.
 
 The API client resumes healthy watches from a completed resource version and
 replays the latest revision when needed. Safety relists run at a randomized
-interval of 45 to 60 minutes. Expired versions and incomplete events trigger an
+interval of 45 to 60 minutes. Expired versions and partial events trigger an
 earlier relist.
 
 | Approach | Cold CPU | Warm CPU | Memory | Compatibility | Maintenance | Overall |
@@ -1560,7 +1560,7 @@ median CPU moved from 1,029 ms to 1,042 ms. Response signatures matched.
 ## Shared object copies
 
 JSON-shaped objects use a graph-preserving copy. Accessors, other prototypes,
-proxies and unsupported types use the native clone. Stored immutable trees
+proxies and other types outside the JSON data model use the native clone. Stored immutable trees
 continue to use their cached shape for repeated reads.
 
 The estimates weight CPU at 50%, correctness at 30%, memory at 10% and

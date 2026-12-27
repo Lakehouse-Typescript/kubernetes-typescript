@@ -1,6 +1,6 @@
 # Full cluster implementation roadmap
 
-This roadmap preserves the objective of implementing a complete Kubernetes cluster in TypeScript. Milestones describe implementation order; they do not narrow the target.
+The goal is a complete Kubernetes cluster in TypeScript. The milestones below describe the implementation order.
 
 ## 1. API and storage foundation
 
@@ -115,7 +115,7 @@ Optional topology-aware scheduling places group members within a shared node-lab
 
 ResourceClaim and ResourceClaimTemplate capacity requests are validated as non-negative quantities. ResourceSlices validate device capacities and consumable-capacity policies, including defaults, allowed values and ranges, capacity bounds, and step alignment across the v1, v1beta1, and v1beta2 APIs.
 
-Pod requests for DeviceClass extended resources, including implicit `deviceclass.resource.kubernetes.io/<class>` names, use device-plugin capacity when a node advertises the resource and DRA allocation when it does not. The scheduler creates and reserves a Pod-owned ResourceClaim and records container-to-request mappings in Pod status before binding.
+Pod requests for DeviceClass extended resources, including implicit `deviceclass.resource.kubernetes.io/<class>` names, use device-plugin capacity when a node advertises the resource and fall back to DRA allocation otherwise. The scheduler creates and reserves a Pod-owned ResourceClaim and records container-to-request mappings in Pod status before binding.
 
 Node agents discover DRA kubelet plugins, negotiate v1 and v1beta1 services, prepare allocated claims before starting Pods, and pass request-scoped CDI device IDs through CRI. Prepared claim state is checkpointed for restart recovery, and shared allocations are unprepared after their final Pod releases them.
 

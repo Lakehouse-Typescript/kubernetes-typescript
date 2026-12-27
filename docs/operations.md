@@ -98,8 +98,8 @@ certificates, set `NODE_EXTRA_CA_CERTS` to the CA bundle.
 Set `KUBERNETES_CLUSTER_DOMAIN` to configure the cluster DNS suffix (default
 `cluster.local`). `KUBERNETES_NODE_RESOLV_CONF` selects the node resolver file used by
 DNS forwarding and Pod DNS configuration (default `/etc/resolv.conf`). An empty value
-selects loopback DNS for Pods using the node resolver. New sandboxes retry when the
-configured file cannot be read.
+selects loopback DNS for Pods using the node resolver. New sandboxes retry
+until they can read the configured file.
 
 The node also accepts `clusterDomain`, `clusterDNS`, and `resolvConf` in its
 KubeletConfiguration. Explicit environment settings take precedence. Set

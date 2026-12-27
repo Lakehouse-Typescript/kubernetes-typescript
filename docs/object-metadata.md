@@ -26,10 +26,9 @@ A delete accepts its options in the query or in a `DeleteOptions` body. A dry
 run requested in either place leaves the object stored. Repeat a delete with
 another propagation policy to change how dependents are handled.
 
-Jobs and ReplicationControllers orphan their Pods when the request names no
-propagation policy; the Job response carries a warning. Other resources use
-background deletion. The `default`, `kube-system`, and `kube-public` namespaces
-cannot be deleted, and namespaces have no collection delete.
+By default, Jobs and ReplicationControllers orphan their Pods. The Job response
+includes a warning. Other resources use background deletion. Delete namespaces
+individually. The API protects `default`, `kube-system` and `kube-public` from deletion.
 
 ## Managed fields
 

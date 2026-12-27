@@ -26,10 +26,9 @@ defaulting also use the control plane's implemented behavior.
 
 The API server supports Kubernetes Protobuf for built-in resources, including lists and
 watch streams. Metadata-only responses also support Protobuf for custom resources.
-Objects and lists are also available as YAML through `Accept: application/yaml`. A
-request body with an unsupported content type returns 415, and an `Accept` header the
-server cannot satisfy returns 406. Request bodies can hold up to 3 MiB; larger ones
-return 413.
+Request YAML objects and lists with `Accept: application/yaml`. For HTTP 415, check the
+request’s `Content-Type`. For HTTP 406, choose an available response format in `Accept`.
+Request bodies can hold up to 3 MiB. Larger requests receive HTTP 413.
 YAML in requests, static Pod manifests, and configuration files is read like Kubernetes
 reads it: `0644` is octal, and `yes`, `no`, `on`, and `off` are booleans. Repeated keys
 produce a warning in requests, or an error with `fieldValidation=Strict`. Files with

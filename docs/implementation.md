@@ -25,10 +25,10 @@ changes retain the previous labels so both sets of Services are reconciled.
 PriorityClass admission validates user-defined and system-critical classes, enforces
 default-class uniqueness and immutable values, and resolves each Pod's priority and
 preemption policy. The scheduler selects pending Pods by descending priority, with
-creation time breaking ties. When a Pod cannot fit, it can preempt a minimal set of
-lower-priority Pods, prefers candidates with fewer PodDisruptionBudget violations,
-nominates the selected node, and honors victim termination grace periods. PDBs guide
-candidate preference while preemption remains available when a budget cannot be met.
+creation time breaking ties. When placement requires preemption, the scheduler
+selects a minimal set of lower-priority Pods, nominates the node and honors
+termination grace periods. It prefers candidates with fewer PodDisruptionBudget
+violations. A budget guides selection and still permits preemption.
 
 ## Node and network services
 
@@ -152,7 +152,7 @@ ingress addresses. It balances ready endpoints, supports `ClientIP` affinity and
 internal and external traffic policies, and uses local serving endpoints during
 external-policy termination. EndpointSlice topology hints and `PreferSameZone` traffic
 distribution select same-zone endpoints when node and endpoint topology is available,
-with a cluster-wide fallback when hints are incomplete. LoadBalancer source ranges
+with a cluster-wide fallback for partial topology hints. LoadBalancer source ranges
 filter LoadBalancer VIP traffic; NodePort traffic can be limited to configured
 destination CIDRs.
 
@@ -403,7 +403,7 @@ across the v1, v1beta1, and v1beta2 APIs.
 
 Pod requests for DeviceClass extended resources, including implicit
 `deviceclass.resource.kubernetes.io/<class>` names, use device-plugin capacity when a
-node advertises the resource and DRA allocation when it does not. The scheduler creates
+node advertises the resource and fall back to DRA allocation otherwise. The scheduler creates
 and reserves a Pod-owned ResourceClaim and records container-to-request mappings in Pod
 status before binding.
 
@@ -515,9 +515,9 @@ node-pressure eviction candidates.
 
 APIService registrations add API groups and versions to discovery, route requests to
 backing HTTPS Services, merge OpenAPI v2 paths and schemas with conflict-safe
-references, and merge native OpenAPI v3 discovery and document routes. When a backend
-does not serve native OpenAPI v3, its filtered v2 paths, schemas, parameters, request
-bodies, responses, and security schemes are converted into a hash-addressed v3 document.
+references, and merge native OpenAPI v3 discovery and document routes. For a v2-only
+backend, the aggregator converts filtered paths, schemas, parameters, request bodies,
+responses and security schemes into a hash-addressed v3 document.
 The v2 aggregator revalidates service schemas with ETags when available and retains the
 last successful schema across temporary endpoint failures. TLS verification uses the
 configured APIService CA bundle or system trust roots; a configured aggregation client

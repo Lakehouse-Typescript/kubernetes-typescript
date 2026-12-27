@@ -96,6 +96,12 @@ test("etcd watches survive idle HTTP timeouts and respond to cancellation", { ti
     const ordinary = await transport.fetch(endpoint, { signal: requestController.signal });
     requestController.abort(new DOMException("Request timed out", "TimeoutError"));
     await assert.rejects(ordinary.text(), { name: "TimeoutError" });
+    const pendingWatch = await transport.fetch(endpoint + "/pending", {}, true);
+    const pendingReader = pendingWatch.body!.getReader();
+    assert.equal((await pendingReader.read()).done, false);
+    const pending = pendingReader.read();
+    await pendingReader.cancel();
+    assert.equal((await pending).done, true);
     const watch = await transport.fetch(endpoint + "/watch", { headersTimeoutMs: 1_000 }, true);
     await delay(1_100);
     finishWatch[0]!();

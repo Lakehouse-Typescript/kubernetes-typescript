@@ -114,11 +114,13 @@ Policies, webhooks, LimitRanges, and quotas also apply to the objects that built
 
 String extensions support Unicode character positions, ASCII case conversion, trimming, replacement, splitting, formatting, and quoting. Set expressions support containment, equivalence, and intersection using CEL equality.
 
-CEL matching and custom resource schema patterns use RE2. An expression that does not fit in the memory of the RE2 engine is rejected. CEL expressions also support finding the first match and collecting matches with an optional limit.
+CEL matching and custom resource schema patterns use RE2. Keep expressions within the engine’s memory budget to pass validation. CEL expressions can find the first match or collect matches with an optional limit.
 
 URL expressions expose the scheme, host, port, escaped path, and query values using Kubernetes request URL parsing rules.
 
-Named format expressions validate DNS names, labels, UUIDs, base64 values, dates, and request URLs. Custom resource schemas evaluate CEL validation rules on writes, including transition rules, optional old values, field paths, and dynamic messages. Unchanged values support validation ratcheting when schemas evolve. Rules follow the schema: set and map lists compare without regard to order, and fields that the schema does not describe cannot be read. Rules have fixed evaluation limits instead of upstream's cost estimates. String formats in custom resource schemas are checked like upstream, and unknown formats accept every value.
+Named format expressions validate DNS names, labels, UUIDs, base64 values, dates and request URLs. On writes, custom resource schemas evaluate CEL rules for transitions, optional old values, field paths and dynamic messages. Unchanged values support validation ratcheting as schemas evolve.
+
+Rules can read only schema-defined fields. Set and map lists compare independently of order. Rules use fixed evaluation limits, while upstream Kubernetes estimates evaluation cost. Known string formats follow upstream validation. Unknown formats accept every value.
 
 ## Pod Security Admission
 
@@ -215,7 +217,7 @@ Controllers and the scheduler consume API watches, read current state, and make 
 
 The scheduler and controller manager acquire distinct `coordination.k8s.io/v1` Lease locks in `kube-system`. Their workers start only for the lease holder and stop when leadership changes. Election defaults follow v1.37 at 15 seconds for lease duration, 10 seconds for renewal deadline, and 2 seconds between retries; API servers continue serving requests on every replica.
 
-PriorityClass admission validates user-defined and system-critical classes, enforces default-class uniqueness and immutable values, and resolves each Pod's priority and preemption policy. The scheduler selects pending Pods by descending priority, with creation time breaking ties. When a Pod cannot fit, the scheduler chooses a minimal lower-priority victim set, prefers nodes with fewer PodDisruptionBudget violations, records the nominated node, and waits for the victims' termination grace periods before binding.
+PriorityClass admission validates user-defined and system-critical classes, enforces default-class uniqueness and immutable values, and resolves each Pod's priority and preemption policy. The scheduler selects pending Pods by descending priority, with creation time breaking ties. When placement requires preemption, the scheduler chooses a minimal lower-priority victim set, prefers nodes with fewer PodDisruptionBudget violations, records the nominated node, and waits for the victims' termination grace periods before binding.
 
 The ResourceQuota controller recalculates each namespaced quota's `status.hard` and `status.used` from stored resources. The API serializes namespaced creates and updates while checking those writes against matching hard limits. Accounting covers object counts, Pod requests and limits, PVC storage requests, and Service NodePort and LoadBalancer usage, including Pod scope and priority-class selectors.
 

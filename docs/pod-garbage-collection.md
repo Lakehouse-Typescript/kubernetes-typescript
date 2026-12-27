@@ -4,7 +4,7 @@ The controller manager checks Pods every 20 seconds. It collects:
 
 - Terminal Pods above the configured cluster threshold, preferring evicted
   Pods and then older Pods.
-- Terminating Pods on Nodes that are not ready and carry the
+- Terminating Pods on Nodes in a non-ready state that carry the
   `node.kubernetes.io/out-of-service` taint.
 - Pods assigned to a Node that remains absent for 40 seconds.
 - Terminating Pods that have not been assigned to a Node.

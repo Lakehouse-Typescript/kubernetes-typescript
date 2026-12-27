@@ -152,7 +152,7 @@ maxPods: 110
 
 The file supports the fields shown above, `cgroupDriver`, `enforceNodeAllocatable`, `systemReservedCgroup`, `kubeReservedCgroup`, and `podPidsLimit`. Reservations also accept `pid`. The `KUBERNETES_NODE_MAX_PODS`, `KUBERNETES_NODE_EVICTION_HARD`, and `KUBERNETES_NODE_CGROUP_DRIVER` settings take precedence over their file values. With `mergeDefaultEvictionSettings: true`, omitted hard thresholds use their defaults.
 
-The node obtains the cgroup driver from the CRI runtime at startup. When the runtime does not provide this setting, `cgroupDriver` selects `systemd` or `cgroupfs` and defaults to `cgroupfs`. Pod sandbox requests use the corresponding QoS and Pod cgroup paths.
+The node uses the cgroup driver reported by the CRI runtime at startup. If the runtime omits this setting, `cgroupDriver` selects `systemd` or `cgroupfs` and defaults to `cgroupfs`. Pod sandbox requests use the corresponding QoS and Pod cgroup paths.
 
 `enforceNodeAllocatable: [pods]` is the default. It applies the host and Kubernetes reservations to the aggregate Pod cgroup. `podPidsLimit` sets a process limit for each Pod. The `systemd` backend uses `busctl` and `systemctl` to manage slices; the `cgroupfs` backend manages the mounted controllers directly. Both backends apply Pod CPU, memory, and huge page limits and release Pod cgroups during cleanup.
 
@@ -252,7 +252,7 @@ The built-in network-policy backends retain the Pod fields used for policy
 selection, addresses and named ports. They read Pod snapshots in pages. Healthy
 watches resume from a completed resource version and replay the latest revision
 when needed. A safety relist runs every 45 to 60 minutes. Expired versions and
-incomplete events prompt an earlier relist.
+partial events prompt an earlier relist.
 Pods with identical generated rules share a kernel chain and its counters.
 
 ## Pod hostnames and hosts files
@@ -264,8 +264,8 @@ file as their base. A container can supply its own `/etc/hosts` volume mount.
 
 `setHostnameAsFQDN` sets the kernel hostname to the qualified name when a
 subdomain is present. `hostnameOverride` sets the hostname independently and
-is available by default in v1.37. It cannot be combined with `hostNetwork` or
-`setHostnameAsFQDN`.
+is available by default in v1.37. To use `hostnameOverride`, leave both
+`hostNetwork` and `setHostnameAsFQDN` off.
 
 The controller manager checks Node Ready conditions and Node Lease renewals every five seconds. A Node with a Ready condition has a 50-second monitoring grace period. A Node awaiting its first Ready condition has a 60-second startup grace period. A change in the Ready heartbeat or a newer Lease renewal refreshes the local observation time.
 

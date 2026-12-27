@@ -93,18 +93,29 @@ function responseBody(response: IncomingMessage, signal: AbortSignal): ReadableS
     strategy: { highWaterMark: 64 * 1024, size: (chunk: Uint8Array) => chunk.byteLength },
   }) as ReadableStream<Uint8Array>;
   const reader = stream.getReader();
+  let canceled = false;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const chunk = await reader.read();
-        if (chunk.done) controller.close();
-        else controller.enqueue(chunk.value);
+        if (canceled) return;
+        signal.throwIfAborted();
+        if (!chunk.done) return controller.enqueue(chunk.value);
+        controller.close();
       } catch (error) {
+        if (canceled) return;
         controller.error(signal.aborted ? signal.reason : error);
       }
+      reader.releaseLock();
     },
-    cancel(reason) { return reader.cancel(reason); },
-  });
+    cancel(reason) {
+      // An outstanding pull resolves as done when the reader is canceled.
+      canceled = true;
+      const cleanup = reader.cancel(reason);
+      reader.releaseLock();
+      return cleanup;
+    },
+  }, { highWaterMark: 0 });
 }
 
 export class EtcdHttpTransport {

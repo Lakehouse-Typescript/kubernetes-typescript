@@ -4,14 +4,16 @@ Run a Kubernetes-compatible cluster in TypeScript with a control plane and worke
 
 Node.js 22.13.0+ · [`kubernetes-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Commands](#commands) · [Guides](#guides) ·
+[Quick start](#quick-start) · [Embedded API](#embedded-api) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Commands](#commands) · [Guides](#guides) ·
 [Development](#development) · [License](#license)
 
 ## Quick start
 
-You need Node.js 22.13.0 or newer and npm.
+Use Node.js 22.13.0 or newer and npm. The example starts a temporary control
+plane on the loopback interface. To keep cluster objects between runs, see
+[the etcd configuration](docs/operations.md#control-plane-services).
 
-Create a project directory and install the package:
+Create a project directory and install the package.
 
 ```sh
 mkdir kube-demo
@@ -19,7 +21,7 @@ cd kube-demo
 npm install kubernetes-typescript
 ```
 
-Start a local control plane with in-memory storage:
+On macOS or Linux, generate an administrator token and start the control plane in the background.
 
 ```sh
 # macOS or Linux
@@ -27,7 +29,7 @@ export KUBERNETES_API_TOKEN="$(node -p "require('node:crypto').randomBytes(32).t
 KUBERNETES_STORAGE_BACKEND=memory npx kubernetes &
 ```
 
-In PowerShell, use:
+In PowerShell, run the following commands in the foreground.
 
 ```powershell
 $env:KUBERNETES_API_TOKEN = node -p "require('node:crypto').randomBytes(32).toString('hex')"
@@ -75,8 +77,8 @@ describes these settings and API server TLS.
 
 ## Embedded API
 
-Applications can start the API server and use the in-memory object store
-through supported package entry points:
+Use the `/server` and `/storage` entry points to start a temporary API server
+inside your application. Port `0` lets the operating system choose a free port.
 
 Save this as `example.mts` and run `node --experimental-strip-types example.mts`.
 The server prints its temporary loopback address and then closes.
