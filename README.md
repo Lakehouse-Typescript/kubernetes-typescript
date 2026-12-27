@@ -24,7 +24,7 @@ Start a local control plane with in-memory storage:
 ```sh
 # macOS or Linux
 export KUBERNETES_API_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
-KUBERNETES_STORAGE_BACKEND=memory npx kubernetes
+KUBERNETES_STORAGE_BACKEND=memory npx kubernetes &
 ```
 
 In PowerShell, use:
@@ -35,22 +35,28 @@ $env:KUBERNETES_STORAGE_BACKEND = "memory"
 npx kubernetes
 ```
 
-The token grants local cluster-administrator access. Configure clients with it
-as a bearer token to create and update resources. Keep the token private.
-For example, with the same environment variable in the client terminal, run
+The token grants local cluster-administrator access. Keep it private.
 
-```sh
-curl -H "Authorization: Bearer $KUBERNETES_API_TOKEN" http://127.0.0.1:6443/api/v1/namespaces
-```
-
-The API server listens on `127.0.0.1:6443` by default. In another terminal,
-check that it is ready:
+The API server listens on `127.0.0.1:6443` by default. On macOS and Linux,
+the server runs in the background so you can use the same terminal for
+both checks. In PowerShell, open a second terminal for the readiness check.
 
 ```sh
 curl --fail --show-error http://127.0.0.1:6443/readyz
 ```
 
-The response is `ok`. Memory storage keeps objects until the process stops.
+The response is `ok`. On macOS and Linux, use the token from the first
+command to list namespaces.
+
+```sh
+curl --fail -H "Authorization: Bearer $KUBERNETES_API_TOKEN" \
+  http://127.0.0.1:6443/api/v1/namespaces
+```
+
+The response contains a `NamespaceList`. Memory storage keeps objects until
+the process stops. In a job-control shell, use `fg` and press Ctrl+C to
+stop the background server.
+
 The server uses etcd by default. Set `ETCD_ENDPOINTS` for persistent storage or
 `KUBERNETES_STORAGE_BACKEND=memory` for a temporary cluster. See
 [cluster operations](docs/operations.md#control-plane-services).
