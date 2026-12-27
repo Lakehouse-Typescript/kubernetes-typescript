@@ -163,14 +163,19 @@ test("DNS over TCP bounds idle clients, pipelining and connections", { timeout: 
   }
   assert.equal(answers, 50);
 
-  const tracked = (server as unknown as { tcpClients: Map<unknown, string> }).tcpClients;
+  const { tcpClients: tracked, tcpClientsPerAddress } = server as unknown as {
+    tcpClients: Set<Socket>; tcpClientsPerAddress: Map<string, number>;
+  };
   const empty = await connect();
   empty.resume();
   empty.write(Buffer.from([0, 0]));
   await Promise.race([once(empty, "end"), once(empty, "close")]);
   const idle = await Promise.all(Array.from({ length: 140 }, connect));
   await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.ok(tracked.size <= 128);
+  assert.ok(tracked.size > 0 && tracked.size <= 128);
+  assert.deepEqual([...tcpClientsPerAddress.values()], [tracked.size]);
+  // Each client has its own deadline, starting when the server accepts it.
+  const closed = Promise.all(Array.from(tracked, (socket) => once(socket, "close")));
 
   const slow = idle[0]!;
   const started = performance.now();
@@ -179,8 +184,9 @@ test("DNS over TCP bounds idle clients, pipelining and connections", { timeout: 
   await Promise.race([once(slow, "end"), once(slow, "close")]);
   clearInterval(dribble);
   assert.ok(performance.now() - started < 9_500);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await closed;
   assert.equal(tracked.size, 0);
+  assert.equal(tcpClientsPerAddress.size, 0);
 
   const open = await connect();
   open.resume();

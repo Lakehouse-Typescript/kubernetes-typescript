@@ -354,7 +354,8 @@ export class ClusterDnsServer {
   private forwardConfig: DnsForwardConfig = { stubDomains: [] };
   private udpServers: DatagramSocket[] = [];
   private tcpServers: TcpServer[] = [];
-  private readonly tcpClients = new Map<TcpSocket, string>();
+  private readonly tcpClients = new Set<TcpSocket>();
+  private readonly tcpClientsPerAddress = new Map<string, number>();
   private activeForwards = 0;
 
   constructor(private readonly api: KubernetesApiClient, private readonly options: ClusterDnsServerOptions) {
@@ -526,7 +527,7 @@ export class ClusterDnsServer {
   close(): void {
     for (const udp of this.udpServers) udp.close();
     for (const tcp of this.tcpServers) tcp.close();
-    for (const socket of this.tcpClients.keys()) socket.destroy();
+    for (const socket of this.tcpClients) socket.destroy();
     this.udpServers = [];
     this.tcpServers = [];
     this.localCache.clear();
@@ -1193,19 +1194,22 @@ export class ClusterDnsServer {
   private handleTcpConnection(socket: TcpSocket): void {
     socket.on("error", () => undefined);
     const address = socket.remoteAddress ?? "";
-    let held = 0;
-    for (const client of this.tcpClients.values()) if (client === address) held += 1;
+    const held = this.tcpClientsPerAddress.get(address) ?? 0;
     if (this.tcpClients.size >= MAX_TCP_CLIENTS || held >= MAX_TCP_CLIENTS_PER_ADDRESS) {
       socket.destroy();
       return;
     }
-    this.tcpClients.set(socket, address);
+    this.tcpClients.add(socket);
+    this.tcpClientsPerAddress.set(address, held + 1);
     // The deadline covers a whole exchange. Neither a query sent byte by byte
     // nor a client that never reads its answers can hold the connection.
     const deadline = setTimeout(() => socket.destroy(), TCP_IDLE_MS);
     socket.once("close", () => {
       clearTimeout(deadline);
       this.tcpClients.delete(socket);
+      const remaining = this.tcpClientsPerAddress.get(address)! - 1;
+      if (remaining === 0) this.tcpClientsPerAddress.delete(address);
+      else this.tcpClientsPerAddress.set(address, remaining);
     });
     let buffer = Buffer.alloc(0);
     const answerQueries = async (): Promise<void> => {
