@@ -267,6 +267,16 @@ npm run build
 See [local development](docs/development.md) for coverage and integration
 checks.
 
+### Check a cached pod list
+
+Read successive pages while pods move between nodes or receive status
+updates. The fixtures check page order, membership and counts alongside watch
+bookmarks at transaction boundaries.
+
+```sh
+node --import tsx --test tests/cached-pod-pages.test.ts
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
