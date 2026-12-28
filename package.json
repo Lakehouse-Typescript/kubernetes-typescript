@@ -18,7 +18,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/kubernetes-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/kubernetes-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/kubernetes-typescript#readme",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -68,6 +68,8 @@
     "upstream/v1.37",
     "!upstream/v1.37/conformance.json",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "ROADMAP.md",
     "LICENSE"
   ],

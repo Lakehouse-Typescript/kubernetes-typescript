@@ -2,7 +2,7 @@
 
 Run a Kubernetes-compatible cluster in Node.js. Manage namespaces, Pods and other workloads through the API server, CLI or an embedded TypeScript application.
 
-Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
