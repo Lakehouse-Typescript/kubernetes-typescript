@@ -14,6 +14,83 @@ function pod(index: number): KubernetesObject {
   }, spec: { nodeName: index % 2 ? "node-a" : "node-b", containers: [{ name: "main", image: "example" }] } };
 }
 
+test("repeated label lists keep current keys ordered and snapshots isolated across writes", async () => {
+  const store = new MemoryObjectStore();
+  try {
+    const make = (index: number, app: string, namespace = "default") => {
+      const object = pod(index);
+      object.metadata.namespace = namespace;
+      object.metadata.labels = { app, tier: index % 2 ? "web" : "db" };
+      return object;
+    };
+    for (let i = 150; i > 0; i--) await store.create(pods, make(i, i % 50 === 0 ? "api" : "other"));
+    await store.create(pods, make(50, "api", "second"));
+    const options = { limit: 10, labelSelector: "app=api" };
+    for (const scope of ["default", undefined]) {
+      await store.listPage(pods, scope, { ...options, labelSelector: "app=missing" });
+      assert.equal((await store.listPage(pods, scope, options)).items.length, scope === undefined ? 4 : 3);
+    }
+    const snapshot = await store.openListSnapshot(pods, "default", { ...options, limit: 1 });
+    const [first, second, third] = (await store.listPage(pods, "default", options)).items;
+    await store.transact([
+      { type: "update", resource: pods, object: make(50, "other"), expectedResourceVersion: first!.metadata.resourceVersion! },
+      { type: "delete", resource: pods, object: second!, expectedResourceVersion: second!.metadata.resourceVersion! },
+      { type: "update", resource: pods, object: { ...third!, status: { phase: "Running" } },
+        expectedResourceVersion: third!.metadata.resourceVersion! },
+    ]);
+    await store.create(pods, make(0, "api"));
+    await store.update(pods, make(21, "api"));
+    await store.create(pods, make(100, ""));
+    const page = await store.listPage(pods, "default", { limit: 2, labelSelector: "app in (api)" });
+    assert.deepEqual(page.items.map(item => item.metadata.name), ["pod-000", "pod-021"]);
+    assert.equal(page.more, true);
+    const rest = await store.listPage(pods, undefined, { ...options, after: { namespace: "default", name: "pod-021" } });
+    assert.deepEqual(rest.items.map(item => [item.metadata.namespace, item.metadata.name]),
+      [["default", "pod-150"], ["second", "pod-050"]]);
+    assert.equal(rest.items[0]!.status?.phase, "Running");
+    assert.equal(rest.more, false);
+    for (const filter of [{ labelSelector: "app==api,tier=web" }, { labelSelector: "app=api", podNodeName: "node-a" }]) {
+      const selected = await store.listPage(pods, "default", { limit: 10, ...filter });
+      assert.deepEqual(selected.items.map(item => item.metadata.name), ["pod-021"]);
+    }
+    assert.equal((await store.listPage(pods, "default", { ...options, labelSelector: "app=" })).items[0]?.metadata.name, "pod-100");
+    const original: KubernetesObject[] = [];
+    for await (const batch of snapshot.pages) original.push(...batch);
+    assert.deepEqual(original, [first, second, third]);
+    const historical = await store.listPage(pods, "default", { ...options, revision: snapshot.revision });
+    assert.deepEqual(historical.items, original);
+  } finally { await store.close(); }
+});
+
+test("label lists fall back to a scan after write bursts and excessive distinct values", async () => {
+  const store = new MemoryObjectStore(0);
+  try {
+    const read = async (labelSelector: string) =>
+      (await store.listPage(pods, "default", { limit: 5000, labelSelector })).items.map(item => item.metadata.name);
+    const add = async (i: number) => {
+      const item = pod(i);
+      item.metadata.labels!.id = String(i);
+      await store.create(pods, item);
+    };
+    for (let i = 0; i < 150; i++) await add(i);
+    await read("id=missing");
+    assert.deepEqual(await read("id=149"), ["pod-149"]);
+    for (let i = 150; i < 4096; i++) await add(i);
+    assert.deepEqual(await read("id=4095"), ["pod-4095"]);
+    await add(4096);
+    assert.deepEqual(await read("id=4096"), ["pod-4096"]);
+    await store.delete(pods, "default", "pod-149");
+    assert.deepEqual(await read("id=149"), []);
+    await add(4097);
+    // Evict the skipped index and retry the build with more than 4,096 distinct values.
+    for (const label of ["one", "two", "three", "four"]) {
+      assert.deepEqual(await read(label + "="), []);
+      assert.deepEqual(await read(label + "="), []);
+    }
+    for (let i = 0; i < 2; i++) assert.deepEqual(await read("id=4097"), ["pod-4097"]);
+  } finally { await store.close(); }
+});
+
 test("label hints preserve historical versions, cursors and node selection", async () => {
   const store = new MemoryObjectStore(100);
   try {

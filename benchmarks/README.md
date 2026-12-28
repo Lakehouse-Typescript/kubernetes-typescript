@@ -4,6 +4,17 @@ The [design choices](decisions.md) include ranked approaches and local measureme
 
 Run each scenario in its own process with Node.js 22.13 or newer and the project dependencies installed.
 
+Measure repeated Pod lists with a different value of the same label on each request.
+The benchmark warms up with ten lists, then checks every returned name, its order
+and whether another page is available. Use `--http` for the local API server or
+`--build /path/to/project` to compare compiled revisions.
+
+```sh
+node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 1000 --iterations 100
+node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 1000 --iterations 100 --http
+node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 2 --limit 10 --iterations 1000
+```
+
 Measure the heap retained by the DNS Pod cache after one refresh from a local
 HTTP fixture. The benchmark checks the snapshot version, cache size and every
 Pod address. Run it in separate processes to compare revisions.

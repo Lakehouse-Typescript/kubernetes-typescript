@@ -1,5 +1,6 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
+import { getLabel } from "../api/label-selector-validation.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
 import type { KubernetesObject } from "../api/types.js";
@@ -111,7 +112,35 @@ interface MemoryCollection {
   orderedKeys?: string[];
   namespaceKeys?: Map<string, string[]>;
   podIndex?: PodNodeIndex;
+  labelIndexes?: LabelIndex[];
   indexWrites?: number;
+}
+
+interface LabelIndex {
+  namespace?: string;
+  label: string;
+  // Undefined until a second query. Null means too many distinct values to index.
+  values?: Map<string, string[]> | null;
+  writes: number;
+}
+
+const maxLabelIndexes = 4;
+const maxLabelValues = 4096;
+const minLabelIndexKeys = 128;
+
+function groupLabelKeys(
+  objects: ReadonlyMap<string, KubernetesObject>, keys: readonly string[], label: string,
+): Map<string, string[]> | null {
+  const groups = new Map<string, string[]>();
+  for (const key of keys) {
+    const value = getLabel(objects.get(key)!.metadata.labels, label);
+    if (value === undefined) continue;
+    const group = groups.get(value);
+    if (group !== undefined) group.push(key);
+    else if (groups.size === maxLabelValues) return null;
+    else groups.set(value, [key]);
+  }
+  return groups;
 }
 
 interface RewoundKey {
@@ -366,10 +395,30 @@ export class MemoryObjectStore implements ObjectStore {
     } else if (requested !== this.revision) {
       this.visitAtRevision(resource, namespace, requested, after, podNodeName, select);
     } else if (collection !== undefined) {
-      const keys = this.orderedKeys(collection, namespace, podNodeName);
-      for (let index = listPageStart(keys, collection.objects, after); index < keys.length; index++) {
-        const object = collection.objects.get(keys[index]!);
+      let keys = this.orderedKeys(collection, namespace, podNodeName);
+      const term = podNodeName === undefined && keys.length >= minLabelIndexKeys
+        ? labels?.find(({ operator, values }) => operator === "equals" || operator === "in" && values.length === 1)
+        : undefined;
+      const cached = term && collection.labelIndexes?.find(entry => entry.namespace === namespace && entry.label === term.key);
+      if (cached !== undefined && term !== undefined) {
+        if (cached.values === undefined && after === undefined) {
+          cached.values = groupLabelKeys(collection.objects, keys, cached.label);
+        }
+        if (cached.values) {
+          cached.writes = 0;
+          keys = cached.values.get(term.values[0]!) ?? [];
+        }
+      }
+      let position = listPageStart(keys, collection.objects, after);
+      while (position < keys.length) {
+        const object = collection.objects.get(keys[position++]!);
         if (object !== undefined && !select(object)) break;
+      }
+      // Only consider an index after a query scanned at least half of this scope.
+      if (term !== undefined && after === undefined && cached === undefined && position * 2 >= keys.length) {
+        const indexes = collection.labelIndexes ??= [];
+        if (indexes.length === maxLabelIndexes) indexes.shift();
+        indexes.push({ namespace, label: term.key, writes: 0 });
       }
     }
   }
@@ -812,6 +861,7 @@ export class MemoryObjectStore implements ObjectStore {
       (previous.metadata.namespace ?? "") !== (object.metadata.namespace ?? "") ||
       previous.metadata.namespace !== object.metadata.namespace ||
       (previous.metadata.name ?? "") !== (object.metadata.name ?? "");
+    if (collection.labelIndexes) this.updateLabelIndexes(collection, key, previous, object, orderChanged);
     const updateIndexes = orderChanged && this.prepareIndexWrite(collection);
     if (updateIndexes && previous !== undefined) {
       this.removeOrderedKey(collection, collection.orderedKeys, key, previous);
@@ -843,6 +893,7 @@ export class MemoryObjectStore implements ObjectStore {
     const previous = collection?.objects.get(key);
     if (collection === undefined || previous === undefined) return;
     collection.podIndex?.update(key, previous, undefined);
+    if (collection.labelIndexes) this.updateLabelIndexes(collection, key, previous, undefined, true);
     const updateIndexes = this.prepareIndexWrite(collection);
     if (updateIndexes) this.removeOrderedKey(collection, collection.orderedKeys, key, previous);
     const namespace = previous.metadata.namespace;
@@ -853,6 +904,35 @@ export class MemoryObjectStore implements ObjectStore {
     }
     collection.objects.delete(key);
     if (collection.objects.size === 0) this.collections.delete(collectionKey);
+  }
+
+  // Only keys are cached. Status changes replace the stored version without touching its bucket.
+  private updateLabelIndexes(
+    collection: MemoryCollection, key: string, previous: KubernetesObject | undefined,
+    current: KubernetesObject | undefined, orderChanged: boolean,
+  ): void {
+    for (const index of collection.labelIndexes!) {
+      const groups = index.values;
+      if (!groups) continue;
+      const before = previous && sameScope(previous, index.namespace) ? getLabel(previous.metadata.labels, index.label) : undefined;
+      const after = current && sameScope(current, index.namespace) ? getLabel(current.metadata.labels, index.label) : undefined;
+      if (before === after && (!orderChanged || before === undefined)) continue;
+      if (++index.writes > orderedIndexWriteLimit) {
+        index.values = undefined;
+        continue;
+      }
+      if (before !== undefined) {
+        const group = groups.get(before)!;
+        this.removeOrderedKey(collection, group, key, previous!);
+        if (group.length === 0) groups.delete(before);
+      }
+      if (after !== undefined) {
+        const group = groups.get(after);
+        if (group !== undefined) this.insertOrderedKey(collection, group, key, current!);
+        else if (groups.size === maxLabelValues) index.values = null;
+        else groups.set(after, [key]);
+      }
+    }
   }
 
   private orderedKeys(collection: MemoryCollection, namespace?: string, podNodeName?: string): readonly string[] {
