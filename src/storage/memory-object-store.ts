@@ -4,6 +4,7 @@ import type { ResourceDefinition } from "../api/resources.js";
 import { matchesLabels, parseLabelSelector } from "../api/selectors.js";
 import type { KubernetesObject } from "../api/types.js";
 import { cloneIncomingObject, cloneStoredObject } from "./clone-stored-object.js";
+import { withAbortSignal } from "./abortable.js";
 import { storageResourceKey } from "./resource-key.js";
 import { averageSerializedObjectSize, clonePageObject, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
 import { mapInSlices } from "./map-in-slices.js";
@@ -131,8 +132,15 @@ interface Rewind {
 // Clients page through a few snapshots at a time. An evicted entry is rebuilt from history.
 const maxRewinds = 16;
 
+interface MemoryWrite {
+  resource: ResourceDefinition;
+  key: string;
+  change: StoreChange;
+}
+
 interface StoreWatcher {
   resourceKey: string;
+  liveAfter?: bigint;
   namespace?: string;
   metadataFields?: readonly string[];
   metadataChangesOnly?: boolean;
@@ -174,6 +182,7 @@ export class MemoryObjectStore implements ObjectStore {
   private readonly watchTotals = { replayedEvents: 0, completedReplays: 0, replaySeconds: 0, overflows: 0, expired: 0 };
   private readonly collections = new Map<string, MemoryCollection>();
   private readonly watchers = new Set<StoreWatcher>();
+  private readonly publications: MemoryWrite[][] = [];
   private readonly completionWatchers = new Set<StoreWatcher>();
   private readonly watchersByResource = new Map<string, Set<StoreWatcher>>();
   private readonly podWatchersByNode = new Map<string, Set<StoreWatcher>>();
@@ -391,13 +400,7 @@ export class MemoryObjectStore implements ObjectStore {
         kind: resource.kind,
       });
     }
-    const stored = cloneIncomingObject(object);
-    const change = this.nextChange(resource, "ADDED", stored);
-    stored.metadata.resourceVersion = change.revision;
-    this.setObject(resource, key, stored);
-    this.publish(resource, change);
-    this.scheduleEventExpiration(resource, namespace, name, stored);
-    return cloneStoredObject(stored);
+    return this.commitSingle(resource, key, "ADDED", cloneIncomingObject(object));
   }
 
   async update(
@@ -419,13 +422,7 @@ export class MemoryObjectStore implements ObjectStore {
     }
     if (storedObjectsEqual(current, object)) return cloneStoredObject(current);
 
-    const stored = cloneIncomingObject(object);
-    const change = this.nextChange(resource, "MODIFIED", stored, current);
-    stored.metadata.resourceVersion = change.revision;
-    this.setObject(resource, key, stored);
-    this.publish(resource, change);
-    this.scheduleEventExpiration(resource, namespace, name, stored);
-    return cloneStoredObject(stored);
+    return this.commitSingle(resource, key, "MODIFIED", cloneIncomingObject(object), current);
   }
 
   async delete(
@@ -440,20 +437,17 @@ export class MemoryObjectStore implements ObjectStore {
     if (expectedResourceVersion !== undefined && expectedResourceVersion !== current.metadata.resourceVersion) {
       throw objectModified(resource.kind, name);
     }
-    const deleted = cloneStoredObject(current);
-    const change = this.nextChange(resource, "DELETED", deleted, current);
-    deleted.metadata.resourceVersion = change.revision;
-    this.deleteObject(resource, key);
-    this.cancelEventExpiration(key);
-    this.publish(resource, change);
-    return cloneStoredObject(change.object);
+    return this.commitSingle(resource, key, "DELETED", cloneStoredObject(current), current);
   }
 
   async transact(operations: StoreTransactionOperation[]): Promise<KubernetesObject[]> {
     if (operations.length === 0) return [];
     const keys = new Set<string>();
-    // Updates that change nothing keep their version and emit no event.
-    const unchanged = new Map<StoreTransactionOperation, KubernetesObject>();
+    const baseRevision = this.revision;
+    const revision = (baseRevision + 1n).toString();
+    const results: KubernetesObject[] = [];
+    const writes: MemoryWrite[] = [];
+    // Copy every input and result before changing the store. A later object may fail to clone.
     for (const operation of operations) {
       const name = operation.object.metadata.name;
       if (typeof name !== "string" || name.length === 0) {
@@ -480,60 +474,18 @@ export class MemoryObjectStore implements ObjectStore {
         if (operation.expectedResourceVersion !== current.metadata.resourceVersion) {
           throw objectModified(operation.resource.kind, name);
         }
-        if (operation.type === "update" && storedObjectsEqual(current, operation.object)) unchanged.set(operation, current);
+        if (operation.type === "update" && storedObjectsEqual(current, operation.object)) {
+          results.push(cloneStoredObject(current));
+          continue;
+        }
       }
+      const type = operation.type === "create" ? "ADDED" : operation.type === "update" ? "MODIFIED" : "DELETED";
+      const object = operation.type === "delete" ? cloneStoredObject(current!) : cloneIncomingObject(operation.object);
+      writes.push(this.prepareWrite(operation.resource, key, type, object, current, revision));
+      results.push(cloneStoredObject(object));
     }
-    if (unchanged.size === operations.length) return [...unchanged.values()].map(cloneStoredObject);
-
-    const transactionRevision = (this.revision + 1n).toString();
-    this.revision += 1n;
-    const results: KubernetesObject[] = [];
-    const changedResources = new Set<string>();
-    for (const operation of operations) {
-      const kept = unchanged.get(operation);
-      if (kept !== undefined) {
-        results.push(cloneStoredObject(kept));
-        continue;
-      }
-      changedResources.add(resourceKey(operation.resource));
-      const name = operation.object.metadata.name as string;
-      const namespace = operation.resource.namespaced ? operation.object.metadata.namespace : undefined;
-      const key = objectKey(operation.resource, namespace, name);
-      if (operation.type === "create") {
-        const stored = cloneIncomingObject(operation.object);
-        const change = this.nextChange(operation.resource, "ADDED", stored, undefined, transactionRevision);
-        stored.metadata.resourceVersion = change.revision;
-        this.setObject(operation.resource, key, stored);
-        this.publish(operation.resource, change, false);
-        this.scheduleEventExpiration(operation.resource, namespace, name, stored);
-        results.push(cloneStoredObject(stored));
-        continue;
-      }
-
-      const current = this.collection(operation.resource)?.objects.get(key);
-      if (current === undefined) throw new Error("storage transaction precondition changed during synchronous commit");
-      if (operation.type === "update") {
-        const stored = cloneIncomingObject(operation.object);
-        const change = this.nextChange(operation.resource, "MODIFIED", stored, current, transactionRevision);
-        stored.metadata.resourceVersion = change.revision;
-        this.setObject(operation.resource, key, stored);
-        this.publish(operation.resource, change, false);
-        this.scheduleEventExpiration(operation.resource, namespace, name, stored);
-        results.push(cloneStoredObject(stored));
-        continue;
-      }
-
-      const deleted = cloneStoredObject(current);
-      const change = this.nextChange(operation.resource, "DELETED", deleted, current, transactionRevision);
-      deleted.metadata.resourceVersion = change.revision;
-      this.deleteObject(operation.resource, key);
-      this.cancelEventExpiration(key);
-      this.publish(operation.resource, change, false);
-      results.push(cloneStoredObject(change.object));
-    }
-    if (this.completionWatchers.size > 0) {
-      for (const key of changedResources) this.publishCompleted(key, transactionRevision);
-    }
+    if (this.revision !== baseRevision) throw new Error("storage transaction precondition changed during synchronous commit");
+    if (writes.length > 0) this.commit(writes);
     return results;
   }
 
@@ -546,6 +498,8 @@ export class MemoryObjectStore implements ObjectStore {
     const queue = createWatchQueue(copyEvents, this.watchQueueLimits);
     const watcher: StoreWatcher = {
       resourceKey: resourceKey(options.resource),
+      // A watch opened by a projection already covers committed writes via its snapshot or replay.
+      liveAfter: this.publications.length === 0 ? undefined : this.revision,
       namespace: options.namespace,
       metadataFields: fields,
       metadataChangesOnly: options.metadataChangesOnly,
@@ -577,21 +531,27 @@ export class MemoryObjectStore implements ObjectStore {
     let watchResourceVersion = this.revision.toString();
 
     if (options.includeInitialState) {
+      const { resource, namespace, podNodeName, signal, projectInitialObject } = options;
       try {
-        if (options.projectInitialObject !== undefined) {
-          const snapshot = await this.openListSnapshot(options.resource, options.namespace, {
-            limit: 256, podNodeName: options.podNodeName, signal: options.signal,
-          });
+        if (projectInitialObject !== undefined) {
+          const limit = 256;
+          const snapshot = await this.openListSnapshot(resource, namespace, { limit, podNodeName, signal });
           watchResourceVersion = snapshot.revision;
           for await (const page of snapshot.pages) {
-            for (const object of page) initial.push({ type: "ADDED", revision: snapshot.revision,
-              object: options.projectInitialObject(fields === undefined ? object : projectObjectMetadata(object, fields)) });
+            for (const object of page) {
+              signal?.throwIfAborted();
+              initial.push({ type: "ADDED", revision: snapshot.revision,
+                object: projectInitialObject(fields === undefined ? object : projectObjectMetadata(object, fields)) });
+            }
+            // The in-memory pages resolve immediately. Give pending disconnects a turn between them.
+            if (signal !== undefined && page.length === limit) await nextTurn();
           }
+          signal?.throwIfAborted();
         } else {
-          const snapshot = options.podNodeName !== undefined
-            ? this.podNodeList(options.resource, options.namespace, options.podNodeName, fields)
-            : fields === undefined ? await this.list(options.resource, options.namespace) :
-              this.metadataList(options.resource, options.namespace, fields);
+          const projection = fields === undefined ? undefined : { metadataFields: fields };
+          const reading = this.list(resource, namespace, projection, { podNodeName, signal });
+          const snapshot = await (signal === undefined ? reading : withAbortSignal(reading, signal));
+          signal?.throwIfAborted();
           watchResourceVersion = snapshot.revision;
           for (const object of snapshot.items) initial.push({ type: "ADDED", revision: snapshot.revision, object });
         }
@@ -661,32 +621,68 @@ export class MemoryObjectStore implements ObjectStore {
     }
   }
 
-  private nextChange(
-    resource: ResourceDefinition,
-    type: StoreChange["type"],
-    object: KubernetesObject,
-    previous?: KubernetesObject,
-    transactionRevision?: string,
-  ): StoreChange {
-    if (transactionRevision === undefined) this.revision += 1n;
-    const change: StoreChange = {
-      type,
-      revision: transactionRevision ?? this.revision.toString(),
-      // Stored versions are immutable after publication. History and watch queues
-      // share them; callers receive copies at the store boundary.
-      object,
-      previous,
-    };
+  private prepareWrite(
+    resource: ResourceDefinition, key: string, type: StoreChange["type"], object: KubernetesObject,
+    previous: KubernetesObject | undefined, revision: string,
+  ): MemoryWrite {
+    const { name, namespace } = object.metadata;
+    if (name === undefined || objectKey(resource, resource.namespaced ? namespace : undefined, name) !== key) {
+      throw new Error("storage transaction precondition changed during synchronous commit");
+    }
+    // The ordered index encodes each key as UTF-8. A lone surrogate would fail during insertion.
+    if (/\p{Surrogate}/u.test(name) || namespace !== undefined && /\p{Surrogate}/u.test(namespace)) {
+      throw new ApiError("Invalid", "metadata.name and metadata.namespace must contain valid Unicode");
+    }
+    object.metadata.resourceVersion = revision;
+    return { resource, key, change: { type, revision, object, previous } };
+  }
+
+  private commitSingle(
+    resource: ResourceDefinition, key: string, type: StoreChange["type"], object: KubernetesObject, previous?: KubernetesObject,
+  ): KubernetesObject {
+    const write = this.prepareWrite(resource, key, type, object, previous, (this.revision + 1n).toString());
+    const result = cloneStoredObject(object);
+    this.commit([write]);
+    return result;
+  }
+
+  private commit(writes: MemoryWrite[]): void {
+    this.revision += 1n;
+    for (const write of writes) this.commitChange(write);
+    if (this.watchers.size === 0) return;
+
+    // Live projections can read the store and trigger writes. Commit synchronously,
+    // then deliver each complete revision before any writes triggered by it.
+    this.publications.push(writes);
+    if (this.publications.length > 1) return;
+    try {
+      for (const batch of this.publications) {
+        for (const { resource, change } of batch) this.publish(resource, change, batch.length === 1);
+        if (batch.length > 1 && this.completionWatchers.size > 0) {
+          const changedResources = new Set(batch.map(({ resource }) => resourceKey(resource)));
+          for (const key of changedResources) this.publishCompleted(key, batch[0]!.change.revision);
+        }
+      }
+    } finally { this.publications.length = 0; }
+  }
+
+  private commitChange({ resource, key, change }: MemoryWrite): void {
     const removed = this.history.push(change, resourceKey(resource));
     if (removed !== undefined) {
       this.compactedRevision = BigInt(removed.revision);
       // Release the versions a compacted snapshot kept alive.
       for (const [key, rewind] of this.rewinds) if (rewind.revision < this.compactedRevision) this.rewinds.delete(key);
     }
-    return change;
+    if (change.type === "DELETED") {
+      this.deleteObject(resource, key);
+      this.cancelEventExpiration(key);
+    } else {
+      this.setObject(resource, key, change.object);
+      this.scheduleEventExpiration(resource, key, change.object);
+    }
   }
 
-  private publish(resource: ResourceDefinition, change: StoreChange, complete = true): void {
+  private publish(resource: ResourceDefinition, change: StoreChange, complete: boolean): void {
     const key = resourceKey(resource);
     this.publishToWatchers(this.watchersByResource.get(key), change);
     if (this.podWatchersByNode.size > 0 && isCorePodResource(resource)) {
@@ -702,13 +698,18 @@ export class MemoryObjectStore implements ObjectStore {
 
   private publishCompleted(key: string, revision: string): void {
     for (const watcher of this.completionWatchers) {
-      if (watcher.resourceKey === key) this.enqueueEvent(watcher, { type: "BOOKMARK", revision });
+      if (watcher.resourceKey === key && (watcher.liveAfter === undefined || BigInt(revision) > watcher.liveAfter)) {
+        this.enqueueEvent(watcher, { type: "BOOKMARK", revision });
+      }
     }
   }
 
   private publishToWatchers(watchers: Set<StoreWatcher> | undefined, change: StoreChange): void {
     if (watchers === undefined) return;
-    for (const watcher of watchers) if (sameScope(change.object, watcher.namespace)) this.enqueueChange(watcher, change);
+    for (const watcher of watchers) {
+      if (watcher.liveAfter !== undefined && BigInt(change.revision) <= watcher.liveAfter) continue;
+      if (sameScope(change.object, watcher.namespace)) this.enqueueChange(watcher, change);
+    }
   }
 
   private enqueueChange(watcher: StoreWatcher, change: StoreChange): void {
@@ -744,16 +745,11 @@ export class MemoryObjectStore implements ObjectStore {
     if (this.eventExpirations.delete(key)) this.armEventExpiration();
   }
 
-  private scheduleEventExpiration(
-    resource: ResourceDefinition,
-    namespace: string | undefined,
-    name: string,
-    object: KubernetesObject,
-  ): void {
+  private scheduleEventExpiration(resource: ResourceDefinition, key: string, object: KubernetesObject): void {
     if (!isExpiringEvent(resource) || this.eventTtlSeconds === 0) return;
-    const key = objectKey(resource, namespace, name);
-    this.eventExpirations.set({ key, deadline: Date.now() + this.eventTtlSeconds * 1000, resource, namespace, name,
-      resourceVersion: object.metadata.resourceVersion });
+    const { namespace, name, resourceVersion } = object.metadata;
+    this.eventExpirations.set({ key, deadline: Date.now() + this.eventTtlSeconds * 1000, resource, namespace,
+      name: name!, resourceVersion });
     this.armEventExpiration();
   }
 
@@ -801,24 +797,6 @@ export class MemoryObjectStore implements ObjectStore {
 
   private collection(resource: ResourceDefinition): MemoryCollection | undefined {
     return this.collections.get(resourceKey(resource));
-  }
-
-  private metadataList(resource: ResourceDefinition, namespace: string | undefined, fields: readonly string[]): StoreList {
-    const collection = this.collection(resource);
-    const items: KubernetesObject[] = [];
-    if (collection !== undefined) {
-      for (const key of this.orderedKeys(collection, namespace)) {
-        const object = collection.objects.get(key);
-        if (object !== undefined) items.push(projectObjectMetadata(object, fields));
-      }
-    }
-    return { revision: this.revision.toString(), items };
-  }
-
-  private podNodeList(resource: ResourceDefinition, namespace: string | undefined, nodeName: string, fields?: readonly string[]): StoreList {
-    const items = this.orderedObjects(resource, namespace, nodeName)
-      .map((object) => fields === undefined ? cloneStoredObject(object) : projectObjectMetadata(object, fields));
-    return { revision: this.revision.toString(), items };
   }
 
   private setObject(resource: ResourceDefinition, key: string, object: KubernetesObject): void {

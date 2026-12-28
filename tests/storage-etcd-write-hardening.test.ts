@@ -177,6 +177,11 @@ etcdTest("an unchanged update confirms the stored version in one request and wri
       { type: "update", resource: configMaps, object: same, expectedResourceVersion: version, previous: created },
     ]), [created]);
     assert.deepEqual([proxy.count(txn), proxy.count(range)], [before[0]! + 2, before[1]]);
+    assert.deepEqual(await store.update(configMaps, created), created);
+    assert.deepEqual(await store.update(configMaps, same, version), created);
+    assert.deepEqual(await store.transact([
+      { type: "update", resource: configMaps, object: same, expectedResourceVersion: version },
+    ]), [created]);
     assert.deepEqual(await store.update(configMaps, same), created);
     const cached = new ReadCachingObjectStore(store);
     assert.deepEqual(await cached.update(configMaps, same, version, { previous: created }), created);
@@ -197,6 +202,33 @@ etcdTest("an unchanged update confirms the stored version in one request and wri
     const first = await nextChange(watch.events);
     assert.equal(first.revision, changed.metadata.resourceVersion);
   } finally { watch.close(); }
+});
+
+etcdTest("a transaction with an unchanged update cannot recreate a deleted object on retry", async ({ store, other, proxy }) => {
+  const kept = await store.create(configMaps, configMap("kept"));
+  proxy.failNext(txn, "drop-response", () => other.delete(configMaps, "default", "temporary"));
+  await assert.rejects(store.transact([
+    { type: "update", resource: configMaps, object: kept, expectedResourceVersion: kept.metadata.resourceVersion!, previous: kept },
+    { type: "create", resource: configMaps, object: configMap("temporary") },
+  ]), reason("Timeout"));
+  assert.equal(await other.get(configMaps, "default", "temporary"), undefined);
+  assert.deepEqual(await other.get(configMaps, "default", "kept"), kept);
+});
+
+etcdTest("invalid resource versions cannot match missing keys in an update or deletion", async ({ store, other }) => {
+  const missing = configMap("missing");
+  await assert.rejects(store.update(configMaps, missing, "0"), reason("Conflict"));
+  // JavaScript callers can also omit a transaction precondition entirely.
+  for (const version of ["0", "000", "9223372036854775808", undefined]) {
+    for (const type of ["update", "delete"] as const) {
+      await assert.rejects(store.transact([
+        { type, resource: configMaps, object: missing, expectedResourceVersion: version! },
+        { type: "create", resource: configMaps, object: configMap("other") },
+      ]), reason("Conflict"));
+    }
+  }
+  assert.equal(await other.get(configMaps, "default", "missing"), undefined);
+  assert.equal(await other.get(configMaps, "default", "other"), undefined);
 });
 
 etcdTest("a transaction writes only its changed objects and checks all versions", async ({ store, other }) => {

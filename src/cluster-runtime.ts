@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { parseFeatureGates, resolveFeatureGates } from "./config/feature-gates.js";
+import { readCsiControllerEndpoints, type CommandLineSettings } from "./config/cluster-startup.js";
 import { parseEmulationVersion } from "./config/effective-version.js";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { startApiServer, type KubeApiServerOptions } from "./server/kube-api-server.js";
+import { KubeApiServer, type KubeApiServerOptions } from "./server/kube-api-server.js";
 import { ComponentHealthServer } from "./server/component-health-server.js";
 import { DefaultScheduler } from "./scheduler/default-scheduler.js";
 import { readSchedulerConfiguration } from "./scheduler/scheduler-config.js";
@@ -74,23 +75,60 @@ export function createCluster(options: ClusterOptions = {}): Promise<ClusterHand
   return startCluster(options);
 }
 
-export function startCommandLineCluster(environment: NodeJS.ProcessEnv) {
-  return startCluster({ environment, cli: true });
+type StartupOptions = ClusterOptions & { cli?: CommandLineSettings };
+
+export function startCommandLineCluster(environment: NodeJS.ProcessEnv, cli: CommandLineSettings) {
+  return startCluster({ environment, cli, apiServer: { port: cli.port } });
 }
 
-async function startCluster(options: ClusterOptions & { cli?: boolean }) {
-  const environment = options.environment ?? {};
-  let failed = false;
+// Register each service as it starts so a partial startup can use the normal shutdown path.
+class ClusterServices {
+  readonly shutdown = new AbortController();
+  server?: KubeApiServer;
+  ownedStore?: ObjectStore;
+  components: ComponentHealthServer[] = [];
+  private readonly tasks: Promise<void>[] = [];
+  private failed = false;
 
-
-  function readPort(value: string | undefined): number {
-    if (value === undefined || value === "") return 6443;
-    const port = Number(value);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error("KUBERNETES_API_PORT must be an integer from 1 to 65535");
-    }
-    return port;
+  track(name: string, task: Promise<void>): void {
+    this.tasks.push(task.catch((error: unknown) => this.reportFailure(name, error)));
   }
+
+  reportFailure(name: string, error: unknown): void {
+    console.error(name + " stopped unexpectedly", error);
+    this.failed = true;
+  }
+
+  async close(): Promise<void> {
+    this.shutdown.abort();
+    try {
+      const results = await Promise.allSettled([
+        this.server?.close(),
+        ...this.components.map((component) => component.close()),
+        ...this.tasks,
+      ]);
+      const rejected = results.find((result) => result.status === "rejected");
+      if (rejected?.status === "rejected") throw rejected.reason;
+      if (this.failed) throw new Error("A cluster component stopped unexpectedly");
+    } finally {
+      const store = this.server?.store ?? this.ownedStore;
+      await store?.close?.();
+    }
+  }
+}
+
+async function startCluster(options: StartupOptions) {
+  const services = new ClusterServices();
+  try {
+    return await startServices(options, services);
+  } catch (error) {
+    await services.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function startServices(options: StartupOptions, services: ClusterServices) {
+  const environment = options.environment ?? {};
 
   function readList(value: string | undefined): string[] | undefined {
     if (value === undefined || value.trim() === "") return undefined;
@@ -122,28 +160,6 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
     const port = readOptionalNonNegativeInteger(value, name) ?? defaultPort;
     if (port > 65_535) throw new Error(name + " must be a port from 0 to 65535");
     return port;
-  }
-
-  function readCsiControllerEndpoints(value: string | undefined): Record<string, string> | undefined {
-    if (value === undefined || value.trim() === "") return undefined;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(value) as unknown;
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "invalid JSON";
-      throw new Error("KUBERNETES_CSI_CONTROLLER_ENDPOINTS must be a JSON object: " + detail, { cause: error });
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error("KUBERNETES_CSI_CONTROLLER_ENDPOINTS must be a JSON object of driver names to Unix socket endpoints");
-    }
-    const endpoints: Record<string, string> = {};
-    for (const [driver, endpoint] of Object.entries(parsed)) {
-      if (driver.trim() === "" || typeof endpoint !== "string" || endpoint.trim() === "") {
-        throw new Error("KUBERNETES_CSI_CONTROLLER_ENDPOINTS values must be non-empty Unix socket endpoints keyed by driver name");
-      }
-      endpoints[driver] = endpoint;
-    }
-    return endpoints;
   }
 
   function readTokenWebhookVersion(value: string | undefined): TokenWebhookReviewVersion | undefined {
@@ -313,7 +329,7 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
   const componentTlsReloadIntervalMs = readOptionalInteger(
     environment.KUBERNETES_TLS_RELOAD_INTERVAL_MS, "KUBERNETES_TLS_RELOAD_INTERVAL_MS",
   );
-  const server = await startApiServer({
+  const serverOptions: KubeApiServerOptions = {
     clusterTrustBundle: featureGates.ClusterTrustBundle === true,
     clusterTrustBundleProjection: featureGates.ClusterTrustBundleProjection === true,
     podCertificateRequest: featureGates.PodCertificateRequest === true,
@@ -457,9 +473,14 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
     ),
     ...(options.apiServer ?? {}),
     host: options.apiServer?.host ?? environment.KUBERNETES_API_BIND ?? "127.0.0.1",
-    port: options.apiServer?.port ?? (options.cli ? readPort(environment.KUBERNETES_API_PORT) : 0),
-    store: options.apiServer?.store ?? createStore(configuredEventTtlSeconds),
-  });
+    port: options.apiServer?.port ?? 0,
+  };
+  if (serverOptions.store === undefined) {
+    services.ownedStore = createStore(configuredEventTtlSeconds);
+    serverOptions.store = services.ownedStore;
+  }
+  const server = new KubeApiServer(serverOptions);
+  services.server = server;
 
   /** What a component that needs leader election writes with. Each write fails once this instance may no longer lead. */
   function leaderAccess(component: string) {
@@ -476,12 +497,14 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
   const manager = leaderAccess("kube-controller-manager");
   const rootCaPublisher = new RootCaPublisher(manager.store, server.registry, rootCaBundle);
 
-  const shutdownAbort = new AbortController();
-  const leaderElectionEnabled = readBoolean(environment.KUBERNETES_LEADER_ELECTION, "KUBERNETES_LEADER_ELECTION", options.cli === true);
+  const shutdownAbort = services.shutdown;
+  const leaderElectionEnabled = readBoolean(environment.KUBERNETES_LEADER_ELECTION, "KUBERNETES_LEADER_ELECTION", options.cli !== undefined);
   const storageVersionMigratorEnabled = readBoolean(
     environment.KUBERNETES_STORAGE_VERSION_MIGRATOR, "KUBERNETES_STORAGE_VERSION_MIGRATOR", true,
   );
-  const csiControllerEndpoints = readCsiControllerEndpoints(environment.KUBERNETES_CSI_CONTROLLER_ENDPOINTS);
+  const csiControllerEndpoints = options.cli === undefined
+    ? readCsiControllerEndpoints(environment.KUBERNETES_CSI_CONTROLLER_ENDPOINTS)
+    : options.cli.csiControllerEndpoints;
   const snapshotCommonControllerEnabled = readBoolean(
     environment.KUBERNETES_SNAPSHOT_COMMON_CONTROLLER, "KUBERNETES_SNAPSHOT_COMMON_CONTROLLER", true,
   );
@@ -537,6 +560,11 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
   configureElection("kube-scheduler", schedulerConfiguration.leaderElection);
   configureElection("kube-controller-manager");
   if (cloudProviderSocket) configureElection("cloud-controller-manager");
+  const coordinatedElection = featureGates.CoordinatedLeaderElection === true
+    ? new LeaseLeaderElection(server.controllerStore, server.registry, {
+      ...leaderElectionOptions, namespace: "kube-system", leaseName: "leader-election-controller",
+      componentName: "kube-apiserver",
+    }) : undefined;
 
   const podGarbageCollector = new PodGarbageCollector(manager.store, server.registry,
     manager.fence(server.forceDeletePodFromController.bind(server)),
@@ -544,7 +572,7 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
   const endpointSliceMirroring = new EndpointSliceMirroringController(manager.store, server.registry,
     (resource, slice) => manager.deleteObject(resource, slice, "Background", true));
 
-  const componentServers = (options.componentServers ?? options.cli ?? false) ? [
+  services.components = (options.componentServers ?? options.cli !== undefined) ? [
     ["kube-scheduler", schedulerSecurePort],
     ["kube-controller-manager", controllerSecurePort],
   ].map(([name, port]) => new ComponentHealthServer({
@@ -556,14 +584,8 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
       ? () => podGarbageCollector.metrics() + endpointSliceMirroring.metrics() : undefined,
     shuttingDown: () => shutdownAbort.signal.aborted,
   })) : [];
-  try {
-    for (const component of componentServers) await component.start();
-  } catch (error) {
-    await Promise.allSettled(componentServers.map((component) => component.close()));
-    await server.close();
-    await server.store.close?.();
-    throw error;
-  }
+  await server.listen();
+  for (const component of services.components) await component.start();
 
   const runWithLeadership = (
     name: string, leadership: ComponentLeadership, runAsLeader: (signal: AbortSignal) => Promise<void>,
@@ -579,22 +601,18 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
     });
   };
 
-  const coordinator = leaderAccess("leader-election-controller");
-  const coordinatedElectionTask = featureGates.CoordinatedLeaderElection === true
-    ? runWithLeadership("leader-election-controller", coordinator.leadership, (signal) => new CoordinatedLeaderElectionController(
-      coordinator.store, server.registry,
-      (resource, candidate) => coordinator.deleteObject(resource, candidate, "Background", true),
-    ).run(signal), new LeaseLeaderElection(server.controllerStore, server.registry, {
-      ...leaderElectionOptions, namespace: "kube-system", leaseName: "leader-election-controller",
-      componentName: "kube-apiserver",
-    })).catch((error: unknown) => {
-      console.error("coordinated leader election controller stopped unexpectedly", error);
-      failed = true;
-    })
-    : Promise.resolve();
+  if (coordinatedElection !== undefined) {
+    const coordinator = leaderAccess("leader-election-controller");
+    services.track("coordinated leader election controller", runWithLeadership(
+      "leader-election-controller", coordinator.leadership, (signal) => new CoordinatedLeaderElectionController(
+        coordinator.store, server.registry,
+        (resource, candidate) => coordinator.deleteObject(resource, candidate, "Background", true),
+      ).run(signal), coordinatedElection,
+    ));
+  }
 
   const schedulerAccess = leaderAccess("kube-scheduler");
-  const schedulerTask = runWithLeadership("kube-scheduler", schedulerAccess.leadership, (signal) => {
+  services.track("scheduler", runWithLeadership("kube-scheduler", schedulerAccess.leadership, (signal) => {
     const scheduler = new DefaultScheduler(fenceControllerStore(server.schedulerStore, schedulerAccess.leadership), server.registry, {
       profiles: schedulerConfiguration.profiles,
       extenders: schedulerConfiguration.extenders,
@@ -613,35 +631,31 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
       onPreemptResize: schedulerAccess.fence(server.preemptResizePods.bind(server)),
     });
     return scheduler.run(signal);
-  }).catch((error: unknown) => {
-    console.error("scheduler stopped unexpectedly", error);
-    failed = true;
-  });
+  }));
 
-  const cloud = leaderAccess("cloud-controller-manager");
-  const cloudControllerTask = cloudProviderSocket ? runWithLeadership("cloud-controller-manager", cloud.leadership, async (signal) => {
-    const adapter = new UnixCloudProvider(cloudProviderSocket);
-    while (!signal.aborted) {
-      try {
-        const provider = await adapter.connect(signal);
-        await new CloudController(cloud.store, server.registry, provider, {
-          clusterName: cloudClusterName,
-          clusterCidrs: cloudClusterCidrs,
-          finalize: cloud.updateObject,
-          deleteNode: (resource, object) => cloud.deleteObject(resource, object, "Background"),
-        }).run(signal);
-      } catch (error) {
-        if (signal.aborted) return;
-        console.error("cloud controller connection failed", error);
-        await waitForAbort(signal, 5_000);
+  if (cloudProviderSocket) {
+    const cloud = leaderAccess("cloud-controller-manager");
+    services.track("cloud controller", runWithLeadership("cloud-controller-manager", cloud.leadership, async (signal) => {
+      const adapter = new UnixCloudProvider(cloudProviderSocket);
+      while (!signal.aborted) {
+        try {
+          const provider = await adapter.connect(signal);
+          await new CloudController(cloud.store, server.registry, provider, {
+            clusterName: cloudClusterName,
+            clusterCidrs: cloudClusterCidrs,
+            finalize: cloud.updateObject,
+            deleteNode: (resource, object) => cloud.deleteObject(resource, object, "Background"),
+          }).run(signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          console.error("cloud controller connection failed", error);
+          await waitForAbort(signal, 5_000);
+        }
       }
-    }
-  }).catch((error: unknown) => {
-    console.error("cloud controller stopped unexpectedly", error);
-    failed = true;
-  }) : Promise.resolve();
+    }));
+  }
 
-  const controllerManagerTask = runWithLeadership("kube-controller-manager", manager.leadership, async (signal) => {
+  services.track("controller manager", runWithLeadership("kube-controller-manager", manager.leadership, async (signal) => {
     const controllers: Array<{ name: string; run: () => Promise<void> }> = [
       { name: "Certificate controller", run: () => new CertificateController(manager.store, server.registry, {
         signers: certificateAuthorities,
@@ -766,38 +780,17 @@ async function startCluster(options: ClusterOptions & { cli?: boolean }) {
         await controller.run();
       } catch (error) {
         if (signal.aborted) return;
-        console.error(controller.name + " stopped unexpectedly", error);
-        failed = true;
+        services.reportFailure(controller.name, error);
       }
     }));
-  }).catch((error: unknown) => {
-    console.error("controller manager stopped unexpectedly", error);
-    failed = true;
-  });
+  }));
 
   let closing: Promise<void> | undefined;
   return {
     server,
     shutdownTimeoutMs: Math.min(2_147_483_647, shutdownDelayMs + shutdownGracePeriodMs + 5_000),
     close(): Promise<void> {
-      return closing ??= (async () => {
-        shutdownAbort.abort();
-        try {
-          const results = await Promise.allSettled([
-            server.close(),
-            ...componentServers.map((component) => component.close()),
-            schedulerTask,
-            controllerManagerTask,
-            cloudControllerTask,
-            coordinatedElectionTask,
-          ]);
-          const rejected = results.find((result) => result.status === "rejected");
-          if (rejected?.status === "rejected") throw rejected.reason;
-          if (failed) throw new Error("A cluster component stopped unexpectedly");
-        } finally {
-          await server.store.close?.();
-        }
-      })();
+      return closing ??= services.close();
     },
   };
 }

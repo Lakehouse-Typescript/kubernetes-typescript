@@ -71,6 +71,7 @@ test("a failed node snapshot rejects its batch and allows a later snapshot", { t
 test("node lists and watches share a snapshot while preserving projections and history", { timeout: 20_000 }, async () => {
   const gateway = new FakeEtcdGateway();
   const store = new EtcdV3ObjectStore({ endpoints: [await gateway.listen()], compactionIntervalMs: 0 });
+  const cancel = new AbortController();
   let watch: Awaited<ReturnType<typeof store.watch>> | undefined;
   try {
     const a = await store.create(pods, pod("a", "node-a"));
@@ -83,6 +84,7 @@ test("node lists and watches share a snapshot while preserving projections and h
     store.listPage = async (resource, namespace, options) => {
       const page = await listPage(resource, namespace, { ...options, limit: 2 });
       if (++pages === 1 && !wrote) {
+        cancel.abort();
         wrote = true;
         await store.update(pods, { ...a, spec: { nodeName: "node-b" } }, a.metadata.resourceVersion);
       }
@@ -92,6 +94,7 @@ test("node lists and watches share a snapshot while preserving projections and h
       store.list(pods, "default", undefined, { podNodeName: "node-a" }),
       store.list(pods, "default", { metadataFields: ["name"], statusFields: ["phase"] }, { podNodeName: "node-b" }),
       store.watch({ resource: pods, namespace: "default", includeInitialState: true, podNodeName: "node-a" }),
+      assert.rejects(store.list(pods, "default", undefined, { podNodeName: "node-a", signal: cancel.signal }), { name: "AbortError" }),
     ]);
     watch = initial;
     assert.equal(pages, 2);
@@ -161,6 +164,60 @@ test("closing storage rejects node snapshots waiting to start", async () => {
     await store.close();
     await rejected;
   } finally { await store.close(); await gateway.close(); }
+});
+
+test("canceling a queued node list or watch avoids reading the Pod collection", async () => {
+  const gateway = new FakeEtcdGateway();
+  const store = new EtcdV3ObjectStore({ endpoints: [await gateway.listen()], compactionIntervalMs: 0 });
+  try {
+    const cancel = new AbortController();
+    const options = { podNodeName: "worker", signal: cancel.signal };
+    const pending = [
+      store.list(pods, undefined, undefined, options),
+      store.listPage(pods, undefined, { ...options, limit: 1 }),
+      store.listAtRevision(pods, undefined, "1", options),
+      store.watch({ ...options, resource: pods, includeInitialState: true }),
+    ];
+    cancel.abort(new Error("client left"));
+    await Promise.all(pending.map(request => assert.rejects(request, error => error === cancel.signal.reason)));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(gateway.countRequests("/v3/kv/range"), 0);
+    assert.equal(gateway.watchCount, 0);
+    assert.deepEqual((await store.list(pods, undefined, undefined, { podNodeName: "worker" })).items, []);
+    assert.equal(gateway.countRequests("/v3/kv/range"), 1);
+  } finally { await store.close(); await gateway.close(); }
+});
+
+test("a shared Pod scan runs until its last client cancels", async () => {
+  const store = new EtcdV3ObjectStore({ compactionIntervalMs: 0 });
+  const watch = new AbortController(), list = new AbortController();
+  let started!: (signal: AbortSignal | undefined) => void;
+  const reading = new Promise<AbortSignal | undefined>(resolve => { started = resolve; });
+  let finish!: () => void;
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  store.listPage = async (_resource, _namespace, { signal }) => {
+    started(signal);
+    await release;
+    return { items: [pod("example", "worker")], more: false, revision: "1" };
+  };
+  const pending = store.watch({ resource: pods, podNodeName: "worker", includeInitialState: true, signal: watch.signal });
+  const other = store.list(pods, undefined, undefined, { podNodeName: "worker", signal: list.signal });
+  try {
+    const scan = await reading;
+    assert.ok(scan);
+    watch.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(scan.aborted, false);
+    list.abort();
+    await assert.rejects(other, { name: "AbortError" });
+    assert.equal(scan.aborted, true);
+  } finally {
+    watch.abort();
+    list.abort();
+    finish();
+    await Promise.allSettled([pending, other]);
+    await store.close();
+  }
 });
 
 test("continuation pages share a scan and retain their individual cursors", { timeout: 20_000 }, async () => {

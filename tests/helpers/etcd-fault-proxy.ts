@@ -65,7 +65,9 @@ export class EtcdFaultProxy {
     const body = Buffer.concat(chunks);
     this.requests.push({ path, body: body.toString("utf8") });
     if (this.frozen) return;
-    const index = this.faults.findIndex((fault) => fault.path === path);
+    // Write failures target the commit, even when a read-only transaction checks for unchanged objects first.
+    const readOnly = path === "/v3/kv/txn" && !body.includes('"request_put"') && !body.includes('"request_delete_range"');
+    const index = readOnly ? -1 : this.faults.findIndex((fault) => fault.path === path);
     const planned = index < 0 ? undefined : this.faults.splice(index, 1)[0];
     if (planned?.fault === "drop-request") {
       await planned.before?.();

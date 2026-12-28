@@ -344,6 +344,7 @@ export class ClusterDnsServer {
   private readonly pods = new Map<string, KubernetesObject>();
   private readonly podAddressCounts = new Map<string, number>();
   private readonly namespaces = new Map<string, KubernetesObject>();
+  private readonly initialVersions = new Map<string, string>();
   private reverseIndex?: Map<string, string[]>;
   private serial = Math.floor(Date.now() / 1000) >>> 0;
   private readonly clientAccess: DnsClientAccess;
@@ -530,6 +531,7 @@ export class ClusterDnsServer {
     for (const socket of this.tcpClients) socket.destroy();
     this.udpServers = [];
     this.tcpServers = [];
+    this.initialVersions.clear();
     this.localCache.clear();
     this.forwardCache.clear();
     this.upstreamPool.stop();
@@ -553,7 +555,10 @@ export class ClusterDnsServer {
       this.reverseIndex = undefined;
       this.serial = Math.max(this.serial + 1, Math.floor(Date.now() / 1000)) >>> 0;
     }
-    return snapshot.metadata?.resourceVersion;
+    const version = stringValue(snapshot.metadata?.resourceVersion);
+    if (version) this.initialVersions.set(path, version);
+    else this.initialVersions.delete(path);
+    return version;
   }
 
   private async watchResource(path: string, cache: Map<string, KubernetesObject>, signal: AbortSignal): Promise<void> {
@@ -568,7 +573,10 @@ export class ClusterDnsServer {
     };
     while (!signal.aborted) {
       try {
-        const resourceVersion = await this.refreshCache(path, cache, signal);
+        // Consume the startup snapshot once. A later watch needs a fresh list, including removals.
+        const resourceVersion = this.initialVersions.get(path) ?? await this.refreshCache(path, cache, signal);
+        this.initialVersions.delete(path);
+        if (signal.aborted) return;
         const query: Record<string, string> = resourceVersion === undefined ? {} : { resourceVersion };
         try {
           for await (const event of this.api.watch(path, query, signal, {

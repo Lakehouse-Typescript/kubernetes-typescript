@@ -28,7 +28,6 @@ import { EtcdCompactor } from "./etcd-compactor.js";
 import { createWatchQueue } from "./watch-queue.js";
 import { ResourceWatchHub } from "./resource-watch-hub.js";
 import { waitForAbort } from "./watch-loop.js";
-import { withAbortSignal } from "./abortable.js";
 
 interface EtcdHeader {
   revision?: string;
@@ -132,11 +131,16 @@ interface WatchEventSink {
   completeRevision?(revision: string): boolean;
 }
 
-interface PodSnapshotRequest {
-  node: string;
+interface PodSnapshotOptions {
   projection?: StoreListProjection;
   limit?: number;
   after?: StoreListPageOptions["after"];
+  revision?: string;
+  signal?: AbortSignal;
+}
+
+interface PodSnapshotRequest extends Pick<PodSnapshotOptions, "projection" | "limit" | "after"> {
+  node: string;
   more: boolean;
   items: KubernetesObject[];
   resolve: (snapshot: StoreListPage) => void;
@@ -147,7 +151,9 @@ interface PodSnapshotBatch {
   resource: ResourceDefinition;
   namespace?: string;
   revision?: string;
-  requests: PodSnapshotRequest[];
+  requests: Set<PodSnapshotRequest>;
+  remaining: number;
+  controller: AbortController;
   scheduled?: NodeJS.Immediate;
 }
 
@@ -267,8 +273,16 @@ function alreadyExists({ resource, name }: StorageWrite): ApiError {
 }
 
 function storageRevision(value: string | undefined, resource: ResourceDefinition, name: string): string {
-  if (value !== undefined && /^\d+$/.test(value)) return value;
-  throw new ApiError("Conflict", "metadata.resourceVersion must be a valid etcd revision", { name, kind: resource.kind });
+  // etcd treats MOD=0 as a match for an absent key. Only creates may match absence.
+  if (typeof value === "string") {
+    try {
+      const parsed = parseStorageRevision(value);
+      if (parsed > 0n) return parsed.toString();
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+    }
+  }
+  throw new ApiError("Conflict", "metadata.resourceVersion must be a positive etcd revision", { name, kind: resource.kind });
 }
 
 function storedVersion(object: KubernetesObject, resourceVersion: string): KubernetesObject {
@@ -385,8 +399,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     options?.signal?.throwIfAborted();
     validatePodNodeSelector(resource, options?.podNodeName);
     if (options?.podNodeName !== undefined) {
-      const snapshot = this.podSnapshot(resource, namespace, options.podNodeName, projection);
-      const { revision, items } = await (options.signal === undefined ? snapshot : withAbortSignal(snapshot, options.signal));
+      const { revision, items } = await this.podSnapshot(resource, namespace, options.podNodeName, { projection, signal: options.signal });
       return { revision, items };
     }
     return this.listRange(resource, namespace, undefined, projection, options?.signal);
@@ -398,8 +411,9 @@ export class EtcdV3ObjectStore implements ObjectStore {
     const requested = parseStorageRevision(revision);
     if (requested === 0n) throw new ApiError("BadRequest", "an exact resourceVersion must be greater than zero");
     if (options?.podNodeName !== undefined) {
-      const snapshot = this.podSnapshot(resource, namespace, options.podNodeName, undefined, requested.toString());
-      const { revision: snapshotRevision, items } = await (options.signal === undefined ? snapshot : withAbortSignal(snapshot, options.signal));
+      const { revision: snapshotRevision, items } = await this.podSnapshot(resource, namespace, options.podNodeName, {
+        revision: requested.toString(), signal: options.signal,
+      });
       return { revision: snapshotRevision, items };
     }
     return this.listRange(resource, namespace, requested.toString(), undefined, options?.signal);
@@ -423,8 +437,9 @@ export class EtcdV3ObjectStore implements ObjectStore {
       return { revision: requested?.toString() ?? revision(response.header?.revision), items, more: false, totalCount: items.length };
     }
     if (options.podNodeName !== undefined) {
-      const snapshot = this.podSnapshot(resource, namespace, options.podNodeName, undefined, requested?.toString(), options.limit, options.after);
-      return options.signal === undefined ? snapshot : withAbortSignal(snapshot, options.signal);
+      return this.podSnapshot(resource, namespace, options.podNodeName, {
+        revision: requested?.toString(), limit: options.limit, after: options.after, signal: options.signal,
+      });
     }
     const prefix = this.collectionPrefix(resource, namespace);
     let start = prefix;
@@ -556,15 +571,16 @@ export class EtcdV3ObjectStore implements ObjectStore {
     expectedResourceVersion?: string,
     options?: StoreUpdateOptions,
   ): Promise<KubernetesObject> {
+    const write = this.storageWrite("update", resource, object);
     let expected = expectedResourceVersion ?? object.metadata.resourceVersion;
     let previous = options?.previous;
     if (expected === undefined) {
-      const { namespace, name } = this.storageWrite("update", resource, object);
+      const { namespace, name } = write;
       previous = await this.get(resource, namespace, name);
       if (previous === undefined) throw notFound(resource.kind, name, namespace);
       expected = previous.metadata.resourceVersion;
     }
-    const write = this.storageWrite("update", resource, object, expected);
+    write.expected = storageRevision(expected, resource, write.name);
     const [updated] = await this.write([write], [previous]);
     if (updated !== undefined) return updated;
     if (await this.get(resource, write.namespace, write.name) === undefined) throw notFound(resource.kind, write.name, write.namespace);
@@ -598,8 +614,10 @@ export class EtcdV3ObjectStore implements ObjectStore {
     if (operations.length === 0) return [];
     const keys = new Set<string>();
     const writes = operations.map((operation) => {
-      const write = this.storageWrite(operation.type, operation.resource, operation.object,
-        operation.type === "create" ? undefined : operation.expectedResourceVersion);
+      const write = this.storageWrite(operation.type, operation.resource, operation.object);
+      if (operation.type !== "create") {
+        write.expected = storageRevision(operation.expectedResourceVersion, operation.resource, write.name);
+      }
       if (operation.resource.namespaced && typeof write.namespace !== "string") {
         throw new ApiError("Invalid", "metadata.namespace is required");
       }
@@ -622,13 +640,12 @@ export class EtcdV3ObjectStore implements ObjectStore {
   }
 
   private storageWrite(
-    type: StorageWrite["type"], resource: ResourceDefinition, object: KubernetesObject, expected?: string,
+    type: StorageWrite["type"], resource: ResourceDefinition, object: KubernetesObject,
   ): StorageWrite {
     const name = object.metadata.name;
     if (typeof name !== "string" || name.length === 0) throw new ApiError("Invalid", "metadata.name is required");
     const namespace = resource.namespaced ? object.metadata.namespace : undefined;
-    return { type, resource, namespace, name, key: this.objectKey(resource, namespace, name), object,
-      ...(expected === undefined ? {} : { expected: storageRevision(expected, resource, name) }) };
+    return { type, resource, namespace, name, key: this.objectKey(resource, namespace, name), object };
   }
 
   // Returns no results when a precondition no longer holds.
@@ -647,12 +664,13 @@ export class EtcdV3ObjectStore implements ObjectStore {
     return writes.map((write) => write.unchanged ?? storedVersion(write.object, committed));
   }
 
-  // Find the updates that would store what etcd already has. The read confirms the stored value,
-  // its version and its encryption key at one revision, so the hint itself need not be trusted.
+  // A known change can go directly to commit. Check all other updates in one read
+  // so a caller without a previous object also gets the stored version on a no-op.
   private async confirmUnchanged(writes: StorageWrite[], previous: Array<KubernetesObject | undefined>): Promise<boolean> {
     const candidates = writes.filter((write, index) => {
       const hint = previous[index];
-      return write.type === "update" && hint !== undefined && storedObjectsEqual(hint, write.object);
+      return write.type === "update" &&
+        (hint === undefined || hint.metadata.resourceVersion !== write.expected || storedObjectsEqual(hint, write.object));
     });
     if (candidates.length === 0) return true;
     const response = await this.request<EtcdTransactionResponse>("/v3/kv/txn", {
@@ -865,30 +883,35 @@ export class EtcdV3ObjectStore implements ObjectStore {
 
   private watchSnapshot(options: WatchOptions): Promise<StoreList> {
     const node = options.podNodeName;
-    const project = (object: KubernetesObject): KubernetesObject => options.projectInitialObject?.(object) ?? object;
+    const project = (object: KubernetesObject): KubernetesObject => {
+      options.signal?.throwIfAborted();
+      return options.projectInitialObject?.(object) ?? object;
+    };
     if (node === undefined) {
       const items: KubernetesObject[] = [];
       return this.scanSnapshot(options.resource, options.namespace, (object) => {
         items.push(project(options.metadataFields === undefined ? object : projectObjectMetadata(object, options.metadataFields)));
       }, () => { items.length = 0; }, undefined, undefined, options.signal).then((snapshotRevision) => ({ revision: snapshotRevision, items }));
     }
-    return this.podSnapshot(options.resource, options.namespace, node, options.metadataFields === undefined ?
-      undefined : { metadataFields: options.metadataFields }).then((snapshot) => options.projectInitialObject === undefined ? snapshot :
-        { ...snapshot, items: snapshot.items.map(project) });
+    return this.podSnapshot(options.resource, options.namespace, node, {
+      signal: options.signal,
+      projection: options.metadataFields === undefined ? undefined : { metadataFields: options.metadataFields },
+    }).then((snapshot) => options.projectInitialObject === undefined ? snapshot : { ...snapshot, items: snapshot.items.map(project) });
   }
 
   private podSnapshot(
-    resource: ResourceDefinition, namespace: string | undefined, node: string, projection?: StoreListProjection,
-    revision?: string, limit?: number, after?: StoreListPageOptions["after"],
+    resource: ResourceDefinition, namespace: string | undefined, node: string,
+    { projection, revision, limit, after, signal }: PodSnapshotOptions,
   ): Promise<StoreListPage> {
     const key = JSON.stringify([this.collectionPrefix(resource, namespace), revision ?? null]);
     let batch = this.podSnapshotBatches.get(key);
     if (batch === undefined) {
-      const created: PodSnapshotBatch = { resource, namespace, revision, requests: [] };
+      const created: PodSnapshotBatch = { resource, namespace, revision, requests: new Set(), remaining: 0, controller: new AbortController() };
       batch = created;
       this.podSnapshotBatches.set(key, created);
       // Collect requests arriving in this turn before choosing the snapshot revision.
       created.scheduled = setImmediate(() => {
+        created.scheduled = undefined;
         this.podSnapshotBatches.delete(key);
         void this.readPodSnapshots(created).catch((error: unknown) => {
           for (const request of created.requests) request.reject(error);
@@ -900,9 +923,29 @@ export class EtcdV3ObjectStore implements ObjectStore {
       ...(projection.specFields === undefined ? {} : { specFields: [...projection.specFields] }),
       ...(projection.statusFields === undefined ? {} : { statusFields: [...projection.statusFields] }),
     };
-    return new Promise<StoreListPage>((resolve, reject) => batch.requests.push({
-      node, projection: fields, limit, after: after === undefined ? undefined : { ...after }, more: false, items: [], resolve, reject,
-    }));
+    return new Promise<StoreListPage>((resolve, reject) => {
+      const request: PodSnapshotRequest = {
+        node, projection: fields, limit, after: after === undefined ? undefined : { ...after }, more: false, items: [],
+        resolve: page => { signal?.removeEventListener("abort", cancel); resolve(page); },
+        reject: error => { signal?.removeEventListener("abort", cancel); reject(error); },
+      };
+      const cancel = (): void => {
+        batch.requests.delete(request);
+        if (!request.more) batch.remaining--;
+        request.items.length = 0;
+        request.reject(signal?.reason);
+        // The range request belongs to every caller sharing this snapshot.
+        if (batch.requests.size > 0) return;
+        if (batch.scheduled !== undefined) {
+          clearImmediate(batch.scheduled);
+          this.podSnapshotBatches.delete(key);
+        }
+        batch.controller.abort(signal?.reason);
+      };
+      batch.requests.add(request);
+      batch.remaining++;
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
   }
 
   private async readPodSnapshots(batch: PodSnapshotBatch): Promise<void> {
@@ -920,31 +963,31 @@ export class EtcdV3ObjectStore implements ObjectStore {
     }
     // Each request keeps its cursor while the shared scan starts at the earliest one.
     if (startsAtBeginning) start = undefined;
-    let remaining = batch.requests.length;
     const revision = await this.scanSnapshot(batch.resource, batch.namespace, (object) => {
+      if (batch.remaining === 0) return false;
       const node = nodes.get(podNodeNameFor(object));
       if (node === undefined) return;
       for (const request of node.requests) {
-        if (request.more) continue;
+        if (request.more || !batch.requests.has(request)) continue;
         const after = request.after;
         if (after !== undefined && compareListKeys(object.metadata.namespace ?? "", object.metadata.name ?? "", after.namespace, after.name) <= 0) continue;
         if (request.limit !== undefined && request.items.length === request.limit) {
           request.more = true;
-          remaining--;
+          batch.remaining--;
           continue;
         }
         const projection = request.projection;
         request.items.push(projection !== undefined ? projectStoreObject(object, projection) :
           request === node.lastFull ? object : clonePageObject(object));
       }
-      if (remaining === 0) return false;
+      if (batch.remaining === 0) return false;
     }, () => {
-      remaining = batch.requests.length;
+      batch.remaining = batch.requests.size;
       for (const request of batch.requests) {
         request.items.length = 0;
         request.more = false;
       }
-    }, batch.revision, start);
+    }, batch.revision, start, batch.controller.signal);
     for (const request of batch.requests) request.resolve({ revision, items: request.items, more: request.more });
   }
 

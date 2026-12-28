@@ -38,7 +38,8 @@ function fakeLocalVolumes() {
         const source = args.at(-2)!;
         const file = source === "/dev/disk" ? directory(42n, 2n) : await operations.stat(source);
         const device = file.dev === 42n ? "8:42" : "8:1";
-        mounts.set(target, { file, device, root: file.dev === 42n ? "/" : "/disk", readOnly: args.includes("bind,ro") });
+        const options = args.includes("-o") ? args[args.indexOf("-o") + 1]!.split(",") : [];
+        mounts.set(target, { file, device, root: file.dev === 42n ? "/" : "/disk", readOnly: options.includes("ro") });
       }
       if (command === "umount") mounts.delete(args[0]!);
       return "";
@@ -67,6 +68,21 @@ test("local directories are bound per Pod and ownership is applied once while sh
   await mounter.mount({ ...input, target: target("three"), readOnly: true });
   assert.deepEqual(calls.at(-1)?.args, ["-o", "bind,ro", "--", "/disk", target("three")]);
   assert.equal(ownership, 1);
+});
+
+test("read-only local binds retain restrictions from the source mount", { skip: process.platform !== "linux" }, async () => {
+  const { operations, calls, mounter } = fakeLocalVolumes();
+  const mountInfo = operations.mountInfo;
+  operations.mountInfo = async () => [
+    "11 10 8:1 / /disk rw,nosuid,nodev,noexec,relatime - ext4 /dev/disk rw",
+    "12 10 8:1 / /disk-backup rw,noatime - ext4 /dev/disk rw",
+    "10 0 8:2 / / rw,relatime - ext4 /dev/root rw",
+    await mountInfo(),
+  ].join("\n");
+  const input = { source: "/disk", volumeName: "pv", block: false, readOnly: true, options: ["nodev"], target: target("one") };
+  await mounter.mount(input);
+  await mounter.mount(input);
+  assert.deepEqual(calls, [{ command: "mount", args: ["-o", "bind,nodev,nosuid,noexec,ro", "--", "/disk", target("one")] }]);
 });
 
 test("local filesystem devices share a global mount and recover after restart", { skip: process.platform !== "linux" }, async () => {

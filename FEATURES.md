@@ -17,4 +17,4 @@
 - Choose storage, API behavior and node settings for each cluster.
 - Recover a slow watch by rebuilding local state and resuming from a current version.
 
-[Embedded API](README.md#embedded-api) · [Recover a slow watch](README.md#recover-a-slow-watch) · [Cluster configuration](docs/cluster-configuration.md) · [Operations](docs/operations.md)
+[Embedded API](GUIDE.md#embedded-api) · [Recover a slow watch](GUIDE.md#recover-a-slow-watch) · [Cluster configuration](docs/cluster-configuration.md) · [Operations](docs/operations.md)

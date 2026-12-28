@@ -211,8 +211,9 @@ export class KubernetesApiClient {
   }
 
   async apply<T = KubernetesObject>(path: string, value: unknown, fieldManager: string, signal?: AbortSignal): Promise<T> {
-    const query = new URLSearchParams({ fieldManager });
-    return this.request<T>(path + "?" + query, {
+    const url = this.url(path);
+    url.searchParams.set("fieldManager", fieldManager);
+    return this.request<T>(url.pathname + url.search, {
       method: "PATCH",
       headers: { "content-type": "application/apply-patch+yaml" },
       body: JSON.stringify(value),
@@ -225,7 +226,9 @@ export class KubernetesApiClient {
     status: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
-    return this.patch<T>(path + "/status", {
+    const url = this.url(path);
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/status";
+    return this.patch<T>(url.pathname + url.search, {
       metadata: resourceVersion === undefined ? {} : { resourceVersion },
       status,
     }, signal);
@@ -237,8 +240,16 @@ export class KubernetesApiClient {
     signal: AbortSignal,
     options: { restartOnExpired?: boolean; replayLastRevision?: boolean; onRetry?: (error: unknown) => void } = {},
   ): AsyncGenerator<KubernetesWatchEvent> {
-    let resourceVersion: string | undefined = query.resourceVersion;
+    const base = this.url(path);
+    for (const [key, value] of Object.entries(query)) base.searchParams.set(key, value);
+    base.searchParams.set("watch", "true");
+    base.searchParams.set("allowWatchBookmarks", "true");
+    base.searchParams.set("timeoutSeconds", "300");
+    let resourceVersion = base.searchParams.get("resourceVersion") ?? undefined;
     if (options.replayLastRevision && !resourceVersion) throw new Error("Replaying watch revisions requires a starting resource version");
+    const initial = base.searchParams.get("sendInitialEvents");
+    const sendInitialEvents = initial === null ? undefined : initial !== "0" && initial.toLowerCase() !== "false";
+    let awaitingSnapshot = sendInitialEvents ?? (!resourceVersion || resourceVersion === "0");
     let retryDelayMs = 250;
 
     while (!signal.aborted) {
@@ -247,32 +258,36 @@ export class KubernetesApiClient {
         retryDelayMs = 250;
         const next = watchResourceVersion(event.object);
         if (!next) return;
+        // Synthetic ADDED events carry individual object versions in key order.
+        // Only the bookmark checkpoints the entire initial snapshot.
+        if (awaitingSnapshot) {
+          if (event.type !== "BOOKMARK") return;
+          awaitingSnapshot = false;
+        }
         if (!options.replayLastRevision || event.type === "BOOKMARK") resourceVersion = next;
         // Several objects can share a revision. Replay the last revision on
         // reconnect until a later revision or bookmark confirms it is complete.
         else if (next !== observedVersion) resourceVersion = observedVersion;
         observedVersion = next;
       };
-      const parameters = new URLSearchParams(query);
-      parameters.set("watch", "true");
-      parameters.set("allowWatchBookmarks", "true");
-      parameters.set("timeoutSeconds", "300");
+      const url = new URL(base);
+      const parameters = url.searchParams;
+      if (sendInitialEvents && !awaitingSnapshot) {
+        parameters.delete("sendInitialEvents");
+        parameters.delete("resourceVersionMatch");
+      }
       if (resourceVersion !== undefined) parameters.set("resourceVersion", resourceVersion);
       else parameters.delete("resourceVersion");
 
       try {
-        const response = await fetch(this.url(path, parameters), {
+        const response = await fetch(url, {
           headers: this.headers({ accept: "application/json;stream=watch" }),
           signal,
           cache: "no-store",
         });
         if (response.status === 410) {
           await response.body?.cancel();
-          if (options.restartOnExpired) throw new KubernetesApiError(410, "Expired", "Kubernetes watch resource version expired");
-          resourceVersion = undefined;
-          retryDelayMs = 250;
-          await waitForRetry(retryDelayMs, signal);
-          continue;
+          throw new KubernetesApiError(410, "Expired", "Kubernetes watch resource version expired");
         }
         if (!response.ok) {
           throw statusError(response.status, await readJson(response));
@@ -308,6 +323,7 @@ export class KubernetesApiClient {
         if (error instanceof KubernetesApiError && error.statusCode === 410) {
           if (options.restartOnExpired) throw error;
           resourceVersion = undefined;
+          awaitingSnapshot = sendInitialEvents ?? true;
           retryDelayMs = 250;
         } else if (!isRetryable(error)) throw error;
         else options.onRetry?.(error);
@@ -335,11 +351,9 @@ export class KubernetesApiClient {
     return value as T;
   }
 
-  private url(path: string, query?: URLSearchParams): URL {
+  private url(path: string): URL {
     const relativePath = path.replace(/^\/+/, "");
-    const url = new URL(relativePath, this.baseUrl);
-    if (query !== undefined) url.search = query.toString();
-    return url;
+    return new URL(relativePath, this.baseUrl);
   }
 
   private headers(extra?: HeadersInit): Headers {

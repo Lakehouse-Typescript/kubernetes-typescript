@@ -865,6 +865,7 @@ export class KubeApiServer {
   private readonly podDeletionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly definitionWatchAbort = new AbortController();
   private readonly backingStore: ObjectStore;
+  private readonly cachedBackingStore: ReadCachingObjectStore;
   private readonly registeredDefinitions = new Set<string>();
   private readonly terminatingDefinitions = new Map<string, { timer: ReturnType<typeof setTimeout>; due: number } | undefined>();
   private definitionWork: Promise<unknown> = Promise.resolve();
@@ -884,6 +885,7 @@ export class KubeApiServer {
   private activeRequests = 0;
   private readonly metrics: ControlPlaneMetrics;
   private activeNonLongRunningRequests = 0;
+  private startupPromise: Promise<void> | undefined;
   private shutdownPromise: Promise<void> | undefined;
 
   get address(): AddressInfo | undefined {
@@ -1008,6 +1010,7 @@ export class KubeApiServer {
     // synchronously. A second collection cache would duplicate its objects.
     const cachedBackingStore = new ReadCachingObjectStore(backingStore, true,
       backingStore.constructor !== MemoryObjectStore);
+    this.cachedBackingStore = cachedBackingStore;
     this.resourceQuotaController = new ResourceQuotaController(cachedBackingStore, this.registry, {
       podLevelResources: this.podLevelResources,
       fixPodLevelQosClass: this.fixPodLevelQosClass,
@@ -1270,9 +1273,23 @@ export class KubeApiServer {
   }
 
   async listen(): Promise<void> {
-    if (this.server !== undefined) throw new Error("API server is already running");
-    await this.authenticator.initialize();
-    await this.store.initialize?.();
+    if (this.shuttingDown) throw new Error("API server is closed");
+    if (this.startupPromise !== undefined) throw new Error("API server is already running");
+    this.startupPromise = this.start();
+    try {
+      await this.startupPromise;
+    } catch (error) {
+      await this.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async start(): Promise<void> {
+    const signal = this.definitionWatchAbort.signal;
+    await withAbortSignal(this.authenticator.initialize(), signal);
+    signal.throwIfAborted();
+    await withAbortSignal(this.store.initialize(), signal);
+    signal.throwIfAborted();
     await this.relocateLegacyBuiltinVersions();
     await this.serviceAllocator.initialize();
     await this.bootstrapSystemNamespaces();
@@ -1282,9 +1299,12 @@ export class KubeApiServer {
       void tracking.run(this.definitionWatchAbort.signal);
     }
     await this.resourceQuotaController.initialize();
+    signal.throwIfAborted();
     await this.authorizer.start();
+    signal.throwIfAborted();
     await this.apiPriorityAndFairness.initialize();
     await this.resumePodDeletions();
+    signal.throwIfAborted();
     const handler = (request: IncomingMessage, response: ServerResponse): void => {
       void this.handle(request, response).catch((error: unknown) => {
         console.error("API request boundary failed", error);
@@ -1358,35 +1378,28 @@ export class KubeApiServer {
         server.on("error", (error) => console.error("API listener failed to accept a connection", error));
         resolve();
       });
-    }).catch((error: unknown) => {
-      this.tlsReloader?.stop();
-      this.aggregationTlsReloader?.stop();
-      throw error;
     });
-    try {
-      const address = this.server.address();
-      if (address === null || typeof address === "string") throw new Error("API server has no TCP address");
-      const boundAddress = address.address;
-      const advertiseAddress = this.advertiseAddress ??
-        (["0.0.0.0", "::"].includes(boundAddress)
-          ? Object.values(os.networkInterfaces()).flatMap((entries) => entries ?? [])
-            .filter((entry) => !entry.internal && (!("scopeid" in entry) || entry.scopeid === 0))
-            .sort((left, right) => Number(right.family === "IPv4") - Number(left.family === "IPv4"))[0]?.address
-          : boundAddress);
-      if (advertiseAddress === undefined) throw new Error("set an API advertise address for a wildcard listener");
-      this.kubernetesServiceEndpoints = new KubernetesServiceEndpoints(
-        this.backingStore, this.registry, advertiseAddress, this.advertisePort ?? address.port,
-      );
-      await this.kubernetesServiceEndpoints.start();
-      this.serviceIPMaintenance = this.serviceAllocator.runMaintenance(this.definitionWatchAbort.signal)
-        .catch((error: unknown) => console.error("Service IP maintenance stopped", error));
-      if (this.embeddedServiceAccountController) {
-        this.serviceAccountWatch = this.serviceAccountController.run(this.definitionWatchAbort.signal)
-          .catch((error: unknown) => console.error("Service account controller stopped", error));
-      }
-    } catch (error) {
-      await this.close();
-      throw error;
+    signal.throwIfAborted();
+    const address = this.server.address();
+    if (address === null || typeof address === "string") throw new Error("API server has no TCP address");
+    const boundAddress = address.address;
+    const advertiseAddress = this.advertiseAddress ??
+      (["0.0.0.0", "::"].includes(boundAddress)
+        ? Object.values(os.networkInterfaces()).flatMap((entries) => entries ?? [])
+          .filter((entry) => !entry.internal && (!("scopeid" in entry) || entry.scopeid === 0))
+          .sort((left, right) => Number(right.family === "IPv4") - Number(left.family === "IPv4"))[0]?.address
+        : boundAddress);
+    if (advertiseAddress === undefined) throw new Error("set an API advertise address for a wildcard listener");
+    this.kubernetesServiceEndpoints = new KubernetesServiceEndpoints(
+      this.backingStore, this.registry, advertiseAddress, this.advertisePort ?? address.port,
+    );
+    await this.kubernetesServiceEndpoints.start();
+    signal.throwIfAborted();
+    this.serviceIPMaintenance = this.serviceAllocator.runMaintenance(this.definitionWatchAbort.signal)
+      .catch((error: unknown) => console.error("Service IP maintenance stopped", error));
+    if (this.embeddedServiceAccountController) {
+      this.serviceAccountWatch = this.serviceAccountController.run(this.definitionWatchAbort.signal)
+        .catch((error: unknown) => console.error("Service account controller stopped", error));
     }
   }
 
@@ -1402,7 +1415,7 @@ export class KubeApiServer {
     this.aggregationTlsReloader?.stop();
     this.definitionWatchAbort.abort();
     this.clearPodDeletionTimers();
-    this.shutdownPromise = this.shutdown();
+    this.shutdownPromise = this.shutdown().finally(() => this.cachedBackingStore.stopCaching());
     return this.shutdownPromise;
   }
 
@@ -1943,13 +1956,15 @@ export class KubeApiServer {
   private async shutdown(): Promise<void> {
     this.authenticator.close();
     this.authorizer.close();
+    await this.kubernetesServiceEndpoints?.close().catch((error: unknown) =>
+      console.error("API service endpoint cleanup failed", error));
+    // A pending listen can still be initializing storage or binding its socket.
+    await this.startupPromise?.catch(() => undefined);
     await this.definitionWatch;
     await this.serviceAccountWatch;
     await this.serviceIPMaintenance;
-    await this.kubernetesServiceEndpoints?.close().catch((error: unknown) =>
-      console.error("API service endpoint cleanup failed", error));
     const server = this.server;
-    if (this.shutdownDelayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, this.shutdownDelayMs));
+    if (server?.listening && this.shutdownDelayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, this.shutdownDelayMs));
     const retryShutdownDeadline = this.shutdownSendRetryAfter
       ? Date.now() + this.shutdownGracePeriodMs
       : undefined;

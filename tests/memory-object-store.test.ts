@@ -226,6 +226,147 @@ test("memory transactions publish one completion bookmark per changed resource",
   }
 });
 
+test("invalid list keys leave existing indexes and revisions intact", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  const original = await store.create(configMaps, configMap("original"));
+  const snapshot = await store.list(configMaps);
+  await assert.rejects(store.create(configMaps, configMap("bad\ud800")), apiError("Invalid"));
+  await assert.rejects(store.transact([
+    { type: "delete", resource: configMaps, object: original, expectedResourceVersion: original.metadata.resourceVersion! },
+    { type: "create", resource: configMaps, object: configMap("another", "bad\udc00") },
+  ]), apiError("Invalid"));
+  assert.deepEqual(await store.list(configMaps), snapshot);
+});
+
+test("watch projections see the complete transaction from its first event", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  const original = await store.create(configMaps, configMap("original"));
+  const snapshots: Array<ReturnType<typeof store.list>> = [];
+  const watch = await store.watch({
+    resource: configMaps, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true,
+    projectLiveChange(change) {
+      snapshots.push(store.list(configMaps));
+      return change;
+    },
+  });
+  const [added, removed] = await store.transact([
+    { type: "create", resource: configMaps, object: configMap("replacement") },
+    { type: "delete", resource: configMaps, object: original, expectedResourceVersion: original.metadata.resourceVersion! },
+  ]);
+  assert.equal(added?.metadata.resourceVersion, "2");
+  assert.equal(removed?.metadata.resourceVersion, "2");
+  const expected = { revision: "2", items: [added] };
+  assert.deepEqual(await Promise.all(snapshots), [expected, expected]);
+  watch.close();
+  const changes = [];
+  for await (const change of watch.events) changes.push([change.type, change.revision]);
+  assert.deepEqual(changes, [["ADDED", "2"], ["DELETED", "2"], ["BOOKMARK", "2"]]);
+});
+
+test("a write and watch opened by a projection respect revision boundaries", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  const options = { resource: configMaps, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true };
+  let nested: ReturnType<typeof store.watch> | undefined;
+  let write: ReturnType<typeof store.create> | undefined;
+  const watch = await store.watch({ ...options, projectLiveChange(change) {
+    if (change.object.metadata.name === "first") {
+      nested = store.watch({ ...options, includeInitialState: true });
+      write = store.create(configMaps, configMap("third"));
+    }
+    return change;
+  } });
+  await store.transact(["first", "second"].map((name) => ({ type: "create", resource: configMaps, object: configMap(name) })));
+  await write;
+  const joined = await nested;
+  assert.ok(joined);
+  assert.deepEqual(joined.initial.map(change => change.object.metadata.name), ["first", "second"]);
+  const drain = async (subscription: typeof watch) => {
+    subscription.close();
+    const entries = [];
+    for await (const event of subscription.events) {
+      entries.push([event.type === "BOOKMARK" ? event.type : event.object.metadata.name, event.revision]);
+    }
+    return entries;
+  };
+  const later = [["third", "2"], ["BOOKMARK", "2"]];
+  assert.deepEqual(await drain(watch), [["first", "1"], ["second", "1"], ["BOOKMARK", "1"], ...later]);
+  assert.deepEqual(await drain(joined), later);
+});
+
+test("canceling a pending initial list releases its watcher and queued changes", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  const controller = new AbortController();
+  const reason = new Error("stop reading");
+  const list = store.list.bind(store);
+  let resume!: () => void;
+  const blocked = new Promise<void>((resolve) => { resume = resolve; });
+  let received: AbortSignal | undefined;
+  store.list = async (...args) => {
+    received = args[3]?.signal;
+    const snapshot = await list(...args);
+    await blocked;
+    return snapshot;
+  };
+  const opening = store.watch({ resource: configMaps, includeInitialState: true, signal: controller.signal, allowBookmarks: true });
+  const rejected = assert.rejects(opening, (error) => error === reason);
+  try {
+    await store.create(configMaps, configMap("live"));
+    assert.equal(store.watchMetrics().bufferedEvents, 1);
+    controller.abort(reason);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(received, controller.signal);
+    assert.equal(store.watchMetrics().activeWatchers, 0);
+    assert.equal(store.watchMetrics().bufferedEvents, 0);
+  } finally {
+    resume();
+    await rejected;
+  }
+});
+
+test("canceling an initial projection discards its page and stops projecting", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  for (const name of ["one", "two"]) await store.create(configMaps, configMap(name));
+  for (const stopAt of [1, 2]) {
+    const controller = new AbortController();
+    let calls = 0;
+    await assert.rejects(store.watch({
+      resource: configMaps, includeInitialState: true, signal: controller.signal,
+      projectInitialObject(object) {
+        if (++calls === stopAt) controller.abort();
+        return object;
+      },
+    }), (error) => error === controller.signal.reason);
+    assert.equal(calls, stopAt);
+    assert.equal(store.watchMetrics().activeWatchers, 0);
+  }
+});
+
+test("a pending disconnect can interrupt a large projected Pod snapshot", async (t) => {
+  const store = new MemoryObjectStore();
+  t.after(() => store.close());
+  const resource = registry.getByPlural("pods")!;
+  for (let index = 0; index < 300; index++) {
+    await store.create(resource, { apiVersion: "v1", kind: "Pod", metadata: { name: String(index), namespace: "default" },
+      spec: { nodeName: "worker" } });
+  }
+  const controller = new AbortController();
+  let projected = 0;
+  await assert.rejects(store.watch({
+    resource, includeInitialState: true, podNodeName: "worker", metadataFields: ["name"], signal: controller.signal,
+    projectInitialObject(object) {
+      if (++projected === 1) setImmediate(() => controller.abort());
+      return object;
+    },
+  }), (error) => error === controller.signal.reason);
+  assert.ok(projected > 0 && projected < 300);
+  assert.equal(store.watchMetrics().activeWatchers, 0);
+});
+
 test("memory watches replay only matching changes and reject invalid, future, and compacted revisions", async () => {
   const store = new MemoryObjectStore();
   await store.create(configMaps, configMap("other-scope", "other"));
@@ -346,6 +487,32 @@ test("memory watch bookmarks and event expiration follow their scheduled timers"
     Date.now = originalNow;
     console.error = originalConsoleError;
   }
+});
+
+test("a failed transaction preserves objects, history, watches and Event deadlines", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+  const store = new MemoryObjectStore(2, 1);
+  t.after(() => store.close());
+  const original = await store.create(configMaps, configMap("original"));
+  const event = await store.create(events, { apiVersion: "v1", kind: "Event", metadata: { name: "one", namespace: "default" } });
+  const revision = await store.currentRevision();
+  await store.watch({ resource: configMaps, includeInitialState: false, allowBookmarks: true, bookmarkCompleteRevisions: true });
+  await store.watch({ resource: events, includeInitialState: false });
+  t.mock.timers.tick(500);
+  await assert.rejects(store.transact([
+    { type: "delete", resource: configMaps, object: original, expectedResourceVersion: original.metadata.resourceVersion! },
+    { type: "update", resource: events, object: { ...event, reason: "Later" }, expectedResourceVersion: event.metadata.resourceVersion! },
+    { type: "create", resource: configMaps, object: configMap("new") },
+    { type: "create", resource: configMaps, object: { ...configMap("invalid"), data: { unsupported: () => true } } },
+  ]), { name: "DataCloneError" });
+  assert.equal(await store.currentRevision(), revision);
+  assert.deepEqual((await store.list(configMaps)).items, [original]);
+  assert.deepEqual((await store.list(events)).items, [event]);
+  assert.deepEqual((await store.listAtRevision(configMaps, undefined, "0")).items, []);
+  assert.equal(store.watchMetrics().bufferedEvents, 0);
+  t.mock.timers.tick(500);
+  assert.equal(await store.count(events), 0);
+  assert.equal(await store.currentRevision(), "3");
 });
 
 test("memory watches close pending readers and report when a consumer falls behind", async () => {
@@ -485,5 +652,7 @@ test("memory transactions detect an operation that changes between validation an
     type: "update", resource: configMaps, object: changingObject,
     expectedResourceVersion: current.metadata.resourceVersion!,
   }]), /precondition changed/);
+  assert.equal(await store.currentRevision(), current.metadata.resourceVersion);
+  assert.deepEqual((await store.list(configMaps)).items, [current]);
   await store.close();
 });

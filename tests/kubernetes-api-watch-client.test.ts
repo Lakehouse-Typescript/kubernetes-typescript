@@ -16,6 +16,64 @@ const event = (type: string, revision: string, name = "pod") => JSON.stringify({
   type, object: { metadata: { name, resourceVersion: revision } },
 });
 
+test("an interrupted initial watch keeps its starting version until the snapshot is complete", async (context) => {
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const first = event("ADDED", "9", "a"), last = event("ADDED", "2", "z");
+  for (const start of [null, "0"]) {
+    const versions: Array<string | null> = [];
+    const fetchMock = context.mock.method(globalThis, "fetch", async (url: URL) => {
+      versions.push(url.searchParams.get("resourceVersion"));
+      if (versions.length === 1) return new Response(first + "\n");
+      return new Response([first, last, event("BOOKMARK", "10")].join("\n"));
+    });
+    const path = "/api/v1/pods" + (start === null ? "" : "?resourceVersion=0");
+    const received: unknown[] = [];
+    for await (const change of client.watch(path, {}, new AbortController().signal)) {
+      if (change.type === "BOOKMARK") break;
+      received.push(change);
+    }
+    assert.deepEqual(versions, [start, start]);
+    assert.deepEqual(received, [first, first, last].map(line => JSON.parse(line)));
+    fetchMock.mock.restore();
+  }
+});
+
+test("watch keeps selectors on incremental retries and restores initial events after expiry", async (context) => {
+  const requests: URLSearchParams[] = [];
+  const bookmark = JSON.stringify({ type: "BOOKMARK", object: {
+    metadata: { resourceVersion: "10", annotations: { "k8s.io/initial-events-end": "true" } },
+  } });
+  const responses = [
+    new Response(bookmark),
+    new Response(null, { status: 410 }),
+    new Response(event("ADDED", "8")),
+    new Response(bookmark),
+  ];
+  context.mock.method(globalThis, "fetch", async (url: URL) => {
+    requests.push(url.searchParams);
+    assert.ok(responses.length);
+    return responses.shift()!;
+  });
+  const client = new KubernetesApiClient("http://localhost", "test-token");
+  const path = "/api/v1/pods?labelSelector=app%3Dweb&fieldSelector=old&resourceVersion=3&watch=false";
+  const query = { fieldSelector: "spec.nodeName=node", resourceVersion: "5", sendInitialEvents: "true",
+    resourceVersionMatch: "NotOlderThan" };
+  const watch = client.watch(path, query, new AbortController().signal);
+  try {
+    assert.equal((await watch.next()).value?.type, "BOOKMARK");
+    assert.equal((await watch.next()).value?.type, "ADDED");
+    assert.equal((await watch.next()).value?.type, "BOOKMARK");
+    assert.deepEqual(requests.map(params => params.get("resourceVersion")), ["5", "10", null, null]);
+    assert.deepEqual(requests.map(params => params.get("sendInitialEvents")), ["true", null, "true", "true"]);
+    assert.deepEqual(requests.map(params => params.get("resourceVersionMatch")), ["NotOlderThan", null, "NotOlderThan", "NotOlderThan"]);
+    for (const params of requests) {
+      assert.deepEqual(params.getAll("labelSelector"), ["app=web"]);
+      assert.deepEqual(params.getAll("fieldSelector"), [query.fieldSelector]);
+      assert.deepEqual(params.getAll("watch"), ["true"]);
+    }
+  } finally { await watch.return(undefined); }
+});
+
 test("an interrupted watch resumes at the last bookmark and never checkpoints an error", async (context) => {
   const versions: Array<string | null> = [];
   const retries: unknown[] = [];

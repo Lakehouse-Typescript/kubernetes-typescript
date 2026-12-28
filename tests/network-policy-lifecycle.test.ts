@@ -530,6 +530,33 @@ test("NetworkPolicy watch restarts immediately after an expired resource version
   }
 });
 
+test("NetworkPolicy backs off repeated expiration until the watch makes progress", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const api = new PolicyApi(), controller = new AbortController();
+  const expired = new KubernetesApiError(410, "Expired", "resource version expired");
+  api.watchFailures.set(paths.policies, [expired, expired, expired]);
+  const agent = new NetworkPolicyAgent(api as unknown as KubernetesApiClient, "worker", [], { backend: { async sync() {} } });
+  await agent.initialize(controller.signal);
+  const running = agent.run(controller.signal);
+  const advance = async (ms: number) => {
+    context.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+    return api.watchCalls.get(paths.policies);
+  };
+  try {
+    assert.equal(await advance(0), 2);
+    assert.equal(await advance(249), 2);
+    assert.equal(await advance(1), 3);
+    assert.equal(await advance(499), 3);
+    assert.equal(await advance(1), 4);
+    api.listeners.get(paths.policies)?.({ type: "BOOKMARK", object: { metadata: { resourceVersion: "5" } } });
+    await advance(0);
+    api.watchFailures.set(paths.policies, [expired]);
+    api.listeners.get(paths.policies)?.(undefined);
+    assert.equal(await advance(0), 6);
+  } finally { controller.abort(); await running; }
+});
+
 test("NetworkPolicy keeps healthy watches open until the safety relist", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const api = new PolicyApi(), controller = new AbortController();

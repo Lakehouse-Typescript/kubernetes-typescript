@@ -243,6 +243,20 @@ test("endpoint cleanup ignores lease conflicts and reports storage failures", as
   await failingDeleteStore.close();
 });
 
+test("closing as the initial endpoint refresh finishes prevents a periodic timer", async (context) => {
+  const store = new MemoryObjectStore();
+  const endpoints = new KubernetesServiceEndpoints(store, new ResourceRegistry(), "127.0.0.1", 6443);
+  const intervals = context.mock.method(globalThis, "setInterval");
+  const starting = endpoints.start();
+  const initial = (endpoints as unknown as { refreshPromise?: Promise<void> }).refreshPromise;
+  assert.ok(initial);
+  await initial;
+  await Promise.all([endpoints.close(), starting]);
+  assert.equal(intervals.mock.callCount(), 0);
+  assert.equal((await store.list(leaseResource)).items.length, 0);
+  await store.close();
+});
+
 test("closing an endpoint controller joins an active refresh and later refreshes stay stopped", async (context) => {
   const store = new MemoryObjectStore();
   const endpoints = new KubernetesServiceEndpoints(store, new ResourceRegistry(), "127.0.0.1", 6443);

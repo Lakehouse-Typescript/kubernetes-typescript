@@ -53,6 +53,7 @@ export class KubernetesServiceEndpoints {
 
   async start(): Promise<void> {
     await this.refresh();
+    if (this.stopped) return;
     this.timer = setInterval(() => {
       void this.refresh().catch((error: unknown) => {
         if (!this.stopped) console.error("API service endpoint reconciliation failed", error);

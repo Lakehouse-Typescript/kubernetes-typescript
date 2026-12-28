@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/errors.js";
 import { ResourceRegistry, type ResourceDefinition } from "../src/api/resources.js";
 import type { KubernetesObject } from "../src/api/types.js";
 import { DefaultScheduler } from "../src/scheduler/default-scheduler.js";
@@ -48,6 +49,23 @@ class FrozenStore extends MemoryObjectStore {
     freeze(subscription.initial);
     const { events } = subscription;
     return { ...subscription, events: { async *[Symbol.asyncIterator]() { for await (const event of events) yield freeze(event); } } };
+  }
+
+  // A binding can land after the list. Reapply the same sampled change to the latest Pod.
+  async changePod(current: KubernetesObject, change: Partial<Pick<KubernetesObject, "metadata" | "status">>): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      const updated = { ...current, metadata: { ...current.metadata, ...change.metadata } };
+      if (change.status) updated.status = { ...current.status, ...change.status };
+      try {
+        await this.update(pods, updated, current.metadata.resourceVersion);
+        return;
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.reason !== "Conflict" || attempt >= 3) throw error;
+        const latest = await this.get(pods, current.metadata.namespace, current.metadata.name!);
+        if (!latest || latest.metadata.uid !== current.metadata.uid) throw error;
+        current = latest;
+      }
+    }
   }
 }
 
@@ -163,20 +181,15 @@ for (const seed of [1, 2, 3]) test("the watched snapshot equals a snapshot that 
         const choice = pick(10);
         if (choice < 3) await store.create(pods, podFor(next++, pick(3) > 0));
         else if (choice < 5) await store.delete(pods, item.metadata.namespace, item.metadata.name!);
+        else if (choice === 5) await store.changePod(item, { status: { phase: pick(3) === 0 ? "Succeeded" : "Running" } });
+        else if (choice === 6) await store.changePod(item, { metadata: { labels: { app: apps[pick(3)]!, revision: String(pick(2)) } } });
+        else if (choice === 7) await store.changePod(item, { status: { conditions: [{ type: "Ready", status: "True", lastProbeTime: String(step) }] } });
+        else if (choice === 8) await store.changePod(item, { metadata: { deletionTimestamp: "2026-01-01T00:00:00Z" } });
         else {
-          const updated = structuredClone(item);
-          if (choice === 5) updated.status = { ...updated.status, phase: pick(3) === 0 ? "Succeeded" : "Running" };
-          else if (choice === 6) updated.metadata.labels = { app: apps[pick(3)]!, revision: String(pick(2)) };
-          else if (choice === 7) updated.status = { ...updated.status, conditions: [{ type: "Ready", status: "True", lastProbeTime: String(step) }] };
-          else if (choice === 8) updated.metadata.deletionTimestamp = "2026-01-01T00:00:00Z";
-          else {
-            const index = pick(44), name = "node-" + String(index).padStart(2, "0"), known = await store.get(nodes, undefined, name);
-            if (known === undefined) await store.create(nodes, nodeFor(index));
-            else if (pick(3) === 0) await store.delete(nodes, undefined, name);
-            else await store.update(nodes, { ...known, metadata: { ...known.metadata, labels: nodeFor(index).metadata.labels } }, known.metadata.resourceVersion);
-            continue;
-          }
-          await store.update(pods, updated, item.metadata.resourceVersion);
+          const index = pick(44), name = "node-" + String(index).padStart(2, "0"), known = await store.get(nodes, undefined, name);
+          if (known === undefined) await store.create(nodes, nodeFor(index));
+          else if (pick(3) === 0) await store.delete(nodes, undefined, name);
+          else await store.update(nodes, { ...known, metadata: { ...known.metadata, labels: nodeFor(index).metadata.labels } }, known.metadata.resourceVersion);
         }
       }
       // Wait until the bindings that these changes caused are over and reported.

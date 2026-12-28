@@ -43,6 +43,18 @@ stops. The [quick start](../README.md#quick-start) includes a readiness request.
 Use the default etcd backend for persistent storage and multi-replica
 coordination.
 
+### Embedded server lifecycle
+
+Call `listen()` once per `KubeApiServer` instance. After shutdown or a startup
+error, create a fresh instance for the next run. Calling `close()` during
+startup cancels the pending listen. Repeated calls wait for the same cleanup.
+
+For a standalone server, `await server.close()` releases its listeners and
+cache watches. An application that shares a store across servers can close
+the store after its last user finishes. For an embedded control plane,
+`await cluster.close()` also stops the scheduler and controllers and closes
+the cluster's store.
+
 ## Start the cluster
 
 Install dependencies and start the development API server:

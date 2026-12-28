@@ -1,8 +1,11 @@
-import { startCommandLineCluster } from "./cluster-runtime.js";
+import { readCommandLineSettings } from "./config/cluster-startup.js";
 import { installStructuredLogging } from "./observability/structured-logger.js";
 
+// Validate listener and driver settings before loading the control plane.
+const settings = readCommandLineSettings(process.env);
+const { startCommandLineCluster } = await import("./cluster-runtime.js");
 installStructuredLogging();
-const cluster = await startCommandLineCluster(process.env);
+const cluster = await startCommandLineCluster(process.env, settings);
 let stopping = false;
 const shutdown = (): void => {
   if (stopping) return;

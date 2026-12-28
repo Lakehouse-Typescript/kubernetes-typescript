@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createSocket, type RemoteInfo } from "node:dgram";
-import { once } from "node:events";
-import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
+import { on, once } from "node:events";
+import { createConnection, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import test, { type TestContext } from "node:test";
 import { ClusterDnsServer } from "../src/node/cluster-dns-server.js";
 import { KubernetesApiClient, KubernetesApiError } from "../src/node/kubernetes-api-client.js";
@@ -163,21 +163,26 @@ test("DNS over TCP bounds idle clients, pipelining and connections", { timeout: 
   }
   assert.equal(answers, 50);
 
-  const { tcpClients: tracked, tcpClientsPerAddress } = server as unknown as {
-    tcpClients: Set<Socket>; tcpClientsPerAddress: Map<string, number>;
+  const { tcpClients: tracked, tcpClientsPerAddress, tcpServers } = server as unknown as {
+    tcpClients: Set<Socket>; tcpClientsPerAddress: Map<string, number>; tcpServers: Server[];
   };
   const empty = await connect();
   empty.resume();
   empty.write(Buffer.from([0, 0]));
   await Promise.race([once(empty, "end"), once(empty, "close")]);
+  // The client can connect before the server accepts or rejects its socket.
+  const connections = on(tcpServers[0]!, "connection");
+  context.after(async () => { await connections.return?.(); });
   const idle = await Promise.all(Array.from({ length: 140 }, connect));
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  for (const _client of idle) await connections.next();
   assert.ok(tracked.size > 0 && tracked.size <= 128);
   assert.deepEqual([...tcpClientsPerAddress.values()], [tracked.size]);
   // Each client has its own deadline, starting when the server accepts it.
   const closed = Promise.all(Array.from(tracked, (socket) => once(socket, "close")));
 
-  const slow = idle[0]!;
+  const [first] = tracked;
+  const slow = idle.find(client => client.localPort === first!.remotePort);
+  assert.ok(slow);
   const started = performance.now();
   const dribble = setInterval(() => { if (!slow.destroyed) slow.write(Buffer.from([1])); }, 1_000);
   slow.resume();
@@ -189,6 +194,7 @@ test("DNS over TCP bounds idle clients, pipelining and connections", { timeout: 
   assert.equal(tcpClientsPerAddress.size, 0);
 
   const open = await connect();
+  await connections.next();
   open.resume();
   server.close();
   await Promise.race([once(open, "end"), once(open, "close")]);

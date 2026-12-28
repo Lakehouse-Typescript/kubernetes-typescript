@@ -75,6 +75,46 @@ test("DNS retains the last complete Service cache across inconsistent pages", as
   } finally { server.close(); }
 });
 
+test("DNS watches the initialized snapshot once and relists after expiration and restart", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const versions: string[] = [];
+  let lists = 0;
+  const api = {
+    async list() {
+      const version = String(++lists);
+      return { metadata: { resourceVersion: version }, items: [
+        { apiVersion: "v1", kind: "Service", metadata: { name: "service-" + version, namespace: "default" } },
+      ] };
+    },
+    async *watch(_path: string, query: Record<string, string>, signal: AbortSignal) {
+      versions.push(query.resourceVersion!);
+      if (versions.length === 1) throw new KubernetesApiError(410, "Expired", "expired");
+      yield { type: "BOOKMARK", object: { metadata: { resourceVersion: "10" } } };
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    },
+  } as unknown as KubernetesApiClient;
+  const server = new ClusterDnsServer(api, { bindAddresses: ["127.0.0.1"] });
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  const stop = new AbortController();
+  await server.initializeServiceCache();
+  const running = server.runServiceCache(stop.signal);
+  try {
+    await turn();
+    assert.deepEqual(versions, ["1"]);
+    context.mock.timers.tick(1_000);
+    await turn();
+    assert.deepEqual(versions, ["1", "2"]);
+    assert.deepEqual(server.serviceSnapshot().map(item => item.metadata.name), ["service-2"]);
+  } finally { stop.abort(); await running; }
+  const restart = new AbortController();
+  const restarted = server.runServiceCache(restart.signal);
+  try {
+    await turn();
+    assert.deepEqual(versions, ["1", "2", "3"]);
+    assert.equal(lists, 3);
+  } finally { restart.abort(); await restarted; server.close(); }
+});
+
 test("DNS replaces Pod addresses only after all pages succeed and keeps only DNS fields", async () => {
   const path = "/api/v1/pods";
   let attempts = 0;

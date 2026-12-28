@@ -826,13 +826,13 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
     signal: AbortSignal,
   ): Promise<void> {
     let relist = false;
+    let expired = false;
     let delayMs = 250;
     while (!signal.aborted) {
       if (relist) {
         try {
           this.replaceCollection(kind, await this.listCollection(path, signal));
           relist = false;
-          delayMs = 250;
           try {
             await this.sync(signal);
           } catch (error) {
@@ -870,6 +870,8 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
               objectKey(event.object) === undefined))) {
             throw new Error("NetworkPolicy watch event is missing a valid object or resource version");
           }
+          expired = false;
+          delayMs = 250;
           if (event.type === "BOOKMARK") continue;
           try {
             const change = event as KubernetesWatchEvent & {
@@ -886,11 +888,14 @@ export class NetworkPolicyAgent implements NetworkPolicyProtection {
         }
       } catch (error) {
         if (signal.aborted) return;
-        if (!(error instanceof KubernetesApiError && error.statusCode === 410)) {
-          console.error("NetworkPolicy watch failed", error);
+        // Relist immediately once. A successful list alone may still yield an expired revision.
+        const isExpired = error instanceof KubernetesApiError && error.statusCode === 410;
+        if (!isExpired) console.error("NetworkPolicy watch failed", error);
+        if (!isExpired || expired) {
           await this.waitForRetry(delayMs, signal);
           delayMs = Math.min(delayMs * 2, 30_000);
         }
+        expired = isExpired;
       } finally {
         clearTimeout(timer);
       }

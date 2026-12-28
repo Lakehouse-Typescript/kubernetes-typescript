@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { createCluster } from "../src/index.js";
+import { createCluster, MemoryObjectStore } from "../src/index.js";
 
 test("embedded clusters reconcile deployments independently and close", async () => {
   const first = await createCluster({ apiServer: { bearerToken: "first" } });
@@ -67,4 +67,30 @@ test("embedded clusters reconcile deployments independently and close", async ()
   } finally {
     await Promise.all([first.close(), second?.close()]);
   }
+});
+
+test("invalid component settings release the cluster store before bootstrap", async () => {
+  for (const [environment, message] of [
+    [{ KUBERNETES_CSI_CONTROLLER_ENDPOINTS: "{" }, /KUBERNETES_CSI_CONTROLLER_ENDPOINTS/],
+    [{ KUBERNETES_NODE_CIDR_ALLOCATION: "true" }, /requires a cluster CIDR/],
+    [{ KUBERNETES_LEADER_ELECTION: "true", KUBERNETES_LEADER_ELECTION_LEASE_DURATION_SECONDS: "1" }, /lease duration/],
+  ] as const) {
+    const store = new MemoryObjectStore();
+    let closes = 0;
+    const close = store.close.bind(store);
+    store.close = async () => { closes++; await close(); };
+    await assert.rejects(createCluster({ apiServer: { store }, environment }), message);
+    assert.equal(closes, 1);
+    assert.equal(await store.currentRevision(), "0");
+    assert.equal(store.watchMetrics().activeWatchers, 0);
+  }
+});
+
+test("a failed startup preserves the original error when storage cleanup fails", async () => {
+  const failure = new Error("storage initialization failed");
+  const store = Object.assign(new MemoryObjectStore(), {
+    async initialize() { throw failure; },
+    async close() { throw new Error("storage cleanup failed"); },
+  });
+  await assert.rejects(createCluster({ apiServer: { store } }), (error) => error === failure);
 });

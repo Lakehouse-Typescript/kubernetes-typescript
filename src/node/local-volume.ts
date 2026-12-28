@@ -55,6 +55,17 @@ function sameMount(a: MountEntry, b: MountEntry): boolean {
   return a.device === b.device && a.root === b.root;
 }
 
+function readOnlyBindFlags(mounts: MountEntry[], source: string, requested: string[]): string[] {
+  // The read-only remount must retain restrictions locked by the parent mount namespace.
+  let parent: MountEntry | undefined;
+  for (const entry of mounts) {
+    if (entry.path.length >= (parent?.path.length ?? 0) && within(entry.path, source)) parent = entry;
+  }
+  const flags = parent?.options.filter(option =>
+    ["nosuid", "nodev", "noexec", "noatime", "nodiratime", "nosymfollow"].includes(option) && !requested.includes(option));
+  return [...(flags ?? []), "ro"];
+}
+
 export class LocalVolumeMounter {
   private pending: Promise<unknown> = Promise.resolve();
 
@@ -134,7 +145,8 @@ export class LocalVolumeMounter {
       }
       await this.operations.mkdir(target);
       try {
-        const options = ["bind", ...input.options, ...(readOnly ? ["ro"] : [])];
+        const options = ["bind", ...input.options];
+        if (readOnly) options.push(...readOnlyBindFlags(mounts, globalPath, input.options));
         await this.operations.run("mount", ["-o", options.join(","), "--", globalPath, target], signal);
         if (!readOnly && !shared) await input.setOwnership?.(target);
       } catch (error) {

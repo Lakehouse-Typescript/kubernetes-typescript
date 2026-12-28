@@ -31,6 +31,11 @@ is still rewritten, so replacing Secrets with themselves completes a key
 rotation. Objects larger than the etcd request limit, 1.5 MiB by default, are
 rejected with HTTP 413.
 
+In a storage transaction, changed objects share one revision and unchanged
+objects keep their own versions. The memory store commits the whole batch
+before calling watch projections. A failed batch leaves the previous snapshot
+and its watch history intact.
+
 ## Keeping a local cache
 
 `KubernetesApiClient.listAndWatch<T>(path, signal)` returns an async iterator
@@ -57,6 +62,16 @@ the client omits `resourceVersion` and `resourceVersionMatch` because the
 token already identifies the snapshot.
 
 ## Resuming a watch
+
+`watch(path, query, signal)` keeps selectors from the path across reconnects.
+Values in `query` take precedence over matching path parameters. The client
+sets `watch=true`, `allowWatchBookmarks=true` and `timeoutSeconds=300`.
+
+During initial delivery, synthetic `ADDED` events arrive in key order. Each
+object carries its own version, so the first bookmark marks the snapshot's
+version. An interruption before that bookmark restarts initial delivery and
+can repeat objects. Use `listAndWatch()` when a cache needs a single complete
+snapshot before applying live changes.
 
 Start a watch from the `metadata.resourceVersion` of a completed list. The
 memory store reads retained changes on demand in commit order, including

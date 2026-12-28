@@ -75,7 +75,7 @@ export class ReadCachingObjectStore implements ObjectStore {
   constructor(
     private readonly backingStore: ObjectStore,
     private readonly closeBackingStore = false,
-    private readonly cacheCollections = true,
+    private cacheCollections = true,
   ) {}
 
   initialize(): Promise<void> {
@@ -346,6 +346,13 @@ export class ReadCachingObjectStore implements ObjectStore {
   }
 
   async close(): Promise<void> {
+    this.stopCaching();
+    if (this.closeBackingStore) await this.backingStore.close?.();
+  }
+
+  // The API server owns these watches even when its caller owns the backing store.
+  stopCaching(): void {
+    this.cacheCollections = false;
     this.watchAbort.abort();
     for (const subscription of this.subscriptions) subscription.close();
     this.subscriptions.clear();
@@ -355,7 +362,6 @@ export class ReadCachingObjectStore implements ObjectStore {
     this.countGenerations.clear();
     this.sizeEstimates.clear();
     this.sizeEstimateLoads.clear();
-    if (this.closeBackingStore) await this.backingStore.close?.();
   }
 
   private currentPageRevision(): Promise<string> {
@@ -412,6 +418,7 @@ export class ReadCachingObjectStore implements ObjectStore {
         this.setCachedObject(resource, collection, key, object, true);
         if (object.metadata.resourceVersion === undefined) collection.fallbackRevisions.set(key, snapshot.revision);
       }
+      if (!this.cacheCollections) return collection;
       this.collections.set(key, collection);
       // Watching from the snapshot revision replays writes that race with the initial list.
       void this.follow(resource, key, collection).catch(() => this.collections.delete(key));
