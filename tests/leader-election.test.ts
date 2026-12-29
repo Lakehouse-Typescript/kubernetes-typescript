@@ -527,7 +527,8 @@ test("lease candidate recovery reports missing APIs and conflicting lease names"
 });
 
 test("lease candidate renews after its periodic interval", async (context) => {
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  // The store skips unchanged writes. Advance the renewal timestamp along with its timer.
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.UTC(2026, 0, 1) });
   const registry = new ResourceRegistry(), store = new MemoryObjectStore(), stop = new AbortController();
   const candidates = registry.getByPlural("leasecandidates", "coordination.k8s.io", "v1beta1")!;
   let signalCreated: (() => void) | undefined;
@@ -550,7 +551,9 @@ test("lease candidate renews after its periodic interval", async (context) => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       if ((await store.get(candidates, "test", "candidate"))?.metadata.resourceVersion !== "1") break;
     }
-    assert.notEqual((await store.get(candidates, "test", "candidate"))?.metadata.resourceVersion, "1");
+    const renewed = await store.get(candidates, "test", "candidate");
+    assert.notEqual(renewed?.metadata.resourceVersion, "1");
+    assert.equal(renewed?.spec?.renewTime, "2026-01-01T00:05:00.000000Z");
   } finally {
     stop.abort();
     await run;

@@ -15,6 +15,9 @@ Options:
 
 Set ETCD_AUTH_TOKEN for an authenticated etcd endpoint.
 Restore creates a new data directory and requires etcdutl on PATH or --etcdutl.
+
+Example:
+  kubernetes-typescript-backup verify --file ./snapshot.db
 `;
 
 async function main(): Promise<void> {

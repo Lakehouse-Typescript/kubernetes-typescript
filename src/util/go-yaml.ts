@@ -91,6 +91,17 @@ function* parseTokens(text: string, lines: LineCounter): Generator<CST.Token, vo
   yield* parser.end();
 }
 
+/** Check document boundaries without materializing manifest values or resolving their tags. */
+export function hasMultipleYamlDocuments(text: string): boolean {
+  let seen = false;
+  for (const token of parseTokens(text, new LineCounter())) {
+    if (token.type !== "document") continue;
+    if (seen) return true;
+    seen = true;
+  }
+  return false;
+}
+
 /** Reads the first document of a YAML text like sigs.k8s.io/yaml, which the Go components of Kubernetes use. */
 export function parseGoYaml(text: string): GoYamlDocument {
   const lines = new LineCounter();

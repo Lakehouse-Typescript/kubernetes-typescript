@@ -50,6 +50,14 @@ test("repeated JSON fields are found where text looks like a field too", () => {
   const repeated = (text: string): string[] => duplicateFields(decodeJson(text, "Record"));
   assert.deepEqual(repeated('{"a":"x\\":y","b":{"c" : 1,"d":[{"e":1,"e":2}],"c":2}}'), ["b.d[0].e", "b.c"]);
   assert.deepEqual(repeated('{"a":"x\\":y","b":"\\"k\\": 1"}'), []);
+  for (const key of ["file\\", "file\\\\", 'part":key', 'part\\":key']) {
+    const name = JSON.stringify(key);
+    const source = '{"data":{' + name + ' : "one", ' + name + '\t: "two"}}';
+    assert.deepEqual(repeated(source), ["data." + key]);
+    const yaml = decodeYaml(source, "Record");
+    assert.equal(duplicateFields(yaml).length, 1);
+    assert.deepEqual(yaml, { data: { [key]: "two" } });
+  }
   assert.deepEqual(repeated('{"\\u0061":1,"a":2}'), ["a"]);
   assert.deepEqual(duplicateFields(decodeJson('{"a":1,"a":2}', "Ignore")), []);
   assert.deepEqual(duplicateFields(decodeYaml('{"a":1,\n"a":2}', "Record")), ['line 2: key "a" already set in map']);

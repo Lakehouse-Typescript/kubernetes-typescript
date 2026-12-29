@@ -39,6 +39,10 @@ Options
   -o, --output      json or yaml (default: yaml)
   -h, --help        Show help
   --version         Print the version
+
+Examples:
+  ${cliName} get pods --namespace default --output json
+  ${cliName} rollout status deployment web
 `;
 
 async function main(): Promise<void> {

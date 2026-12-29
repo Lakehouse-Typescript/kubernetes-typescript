@@ -210,13 +210,20 @@ export class KubernetesApiClient {
     }, signal);
   }
 
+  /** Apply one resource from an object or a rendered JSON or YAML document. */
   async apply<T = KubernetesObject>(path: string, value: unknown, fieldManager: string, signal?: AbortSignal): Promise<T> {
+    // The API accepts the first YAML document. Catch a whole chart sent to one
+    // resource URL while keeping single-line JSON on the direct path.
+    if (typeof value === "string" && /[\r\n]\uFEFF?(?:---|\.\.\.)(?=\s|$)/.test(value)) {
+      const { hasMultipleYamlDocuments } = await import("../util/go-yaml.js");
+      if (hasMultipleYamlDocuments(value)) throw new Error("Apply one Kubernetes resource per request");
+    }
     const url = this.url(path);
     url.searchParams.set("fieldManager", fieldManager);
     return this.request<T>(url.pathname + url.search, {
       method: "PATCH",
       headers: { "content-type": "application/apply-patch+yaml" },
-      body: JSON.stringify(value),
+      body: typeof value === "string" ? value : JSON.stringify(value),
     }, signal);
   }
 

@@ -4,7 +4,18 @@ import { readFileSync } from "node:fs";
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const args = process.argv.slice(2);
 if (args.length === 1 && ["-h", "--help"].includes(args[0])) {
-  process.stdout.write("Usage: kubernetes-typescript-node\nStart the Kubernetes node services. Configure the node with environment variables.\n\nOptions:\n  -h, --help  Show this help\n  --version   Print the version\n");
+  process.stdout.write(`Usage: kubernetes-typescript-node
+
+Start the Kubernetes node services.
+Set KUBERNETES_API_SERVER and KUBERNETES_NODE_API_TOKEN for the API server.
+
+Options:
+  -h, --help     Show this help
+  -v, --version  Print the version
+
+Example:
+  KUBERNETES_NODE_NAME=worker-1 kubernetes-typescript-node
+`);
 } else if (args.length === 1 && ["-v", "--version"].includes(args[0])) {
   process.stdout.write(`${packageJson.version}\n`);
 } else if (args.length > 0) {

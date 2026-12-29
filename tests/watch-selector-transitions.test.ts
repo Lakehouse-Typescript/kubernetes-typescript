@@ -1,6 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { KubernetesApiClient } from "../src/client/index.js";
 import { KubeApiServer } from "../src/server/kube-api-server.js";
+
+test("rendered manifests preserve values, repeated applies and selector changes", { timeout: 15_000 }, async () => {
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test-token",
+    shutdownGracePeriodMs: 0, shutdownWatchTerminationGracePeriodMs: 0 });
+  await server.listen();
+  const abort = new AbortController();
+  try {
+    const client = new KubernetesApiClient("http://127.0.0.1:" + server.address!.port, "test-token");
+    const path = "/api/v1/namespaces/default/configmaps";
+    const name = path + "/receipts";
+    const data = { "orders.json": '{"receipt":"9007199254740993"}' };
+    const manifest = (release: string) => JSON.stringify({
+      apiVersion: "v1", kind: "ConfigMap", metadata: { name: "receipts", namespace: "default", labels: { release } }, data,
+    });
+    const created = await client.apply(name, manifest("007"), "argocd");
+    assert.deepEqual(created.data, data);
+    const changes = client.listAndWatch(path + "?labelSelector=release%3D007&limit=1", abort.signal);
+    const snapshot = await changes.next();
+    assert.ok(!snapshot.done && snapshot.value.type === "SNAPSHOT");
+    assert.deepEqual(snapshot.value.items, [created]);
+    const yaml = [
+      "---", "apiVersion: v1", "kind: ConfigMap", "metadata:", "  name: receipts", "  namespace: default",
+      '  labels: { release: "007" }', "data:", "  orders.json: |-", "    " + data["orders.json"], "",
+    ].join("\r\n");
+    assert.deepEqual(await client.apply(name, yaml, "argocd"), created);
+    const moved = await client.apply(name, manifest("008"), "argocd");
+    const left = await changes.next();
+    assert.ok(!left.done && left.value.type === "DELETED");
+    assert.equal(left.value.resourceVersion, moved.metadata.resourceVersion);
+    assert.deepEqual(left.value.object.data, data);
+    assert.equal(left.value.object.metadata.labels?.release, "007");
+    const restored = await client.apply(name, manifest("007"), "argocd");
+    const joined = await changes.next();
+    assert.ok(!joined.done && joined.value.type === "ADDED");
+    assert.deepEqual(joined.value.object, restored);
+    await changes.return(undefined);
+  } finally {
+    abort.abort();
+    await server.close();
+  }
+});
 
 test("watch emits additions and deletions as objects enter and leave a selector", { timeout: 15_000 }, async () => {
   const server = new KubeApiServer({ host: "127.0.0.1", port: 0, bearerToken: "test-token",

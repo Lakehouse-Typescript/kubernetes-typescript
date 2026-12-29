@@ -45,11 +45,25 @@ function countFields(value: unknown, depth = 0): number {
   return count + keys.length;
 }
 
-/** Every field has a quote and a colon, which can also occur in text. An equal number proves that no field was repeated. */
+/** An equal count proves that no field was repeated. Check escapes only when the fast count finds extra separators. */
 function hasRepeatedFields(source: string, fields: number): boolean {
   const separator = /"\s*:/g;
   let count = 0;
-  while (separator.test(source)) if (++count > fields) return true;
+  while (separator.test(source)) if (++count > fields) return hasExtraSeparators(source, fields);
+  return false;
+}
+
+/** Ignore escaped quotes in embedded JSON, such as ConfigMap data. */
+function hasExtraSeparators(source: string, fields: number): boolean {
+  const separator = /"(?=\s*:)/g;
+  let count = 0;
+  while (separator.test(source)) {
+    const quote = separator.lastIndex - 1;
+    let start = quote;
+    while (source.charCodeAt(start - 1) === 92) start--;
+    // A field name ending in a literal backslash still has a closing quote.
+    if ((quote - start) % 2 === 0 && ++count > fields) return true;
+  }
   return false;
 }
 

@@ -9,7 +9,18 @@ const cliName = invokedName === "kubernetes-ts" || invokedName === "kubernetes-t
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const args = process.argv.slice(2);
 if (args.length === 1 && ["-h", "--help"].includes(args[0])) {
-  process.stdout.write(`Usage: ${cliName}\nStart the Kubernetes API server and control plane. Configure the server with environment variables.\n\nOptions:\n  -h, --help  Show this help\n  --version   Print the version\n`);
+  process.stdout.write(`Usage: ${cliName}
+
+Start the Kubernetes API server and control plane.
+Set KUBERNETES_API_TOKEN and choose ETCD_ENDPOINTS or temporary memory storage.
+
+Options:
+  -h, --help     Show this help
+  -v, --version  Print the version
+
+Example:
+  KUBERNETES_STORAGE_BACKEND=memory ${cliName}
+`);
 } else if (args.length === 1 && ["-v", "--version"].includes(args[0])) {
   process.stdout.write(`${packageJson.version}\n`);
 } else if (args.length > 0) {

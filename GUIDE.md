@@ -89,6 +89,31 @@ Pass an `apiServer.store` to use another object store. The optional
 settings as the CLI. Set `componentServers: true` to expose component health
 endpoints.
 
+### Apply a rendered manifest
+
+Pass one rendered JSON or YAML document to `apply()` for each resource URL.
+The client sends the original text and leaves field validation and ownership
+to the API server. You can also pass a JavaScript object. Use the same field
+manager on each sync to keep ownership stable.
+
+```ts
+import { KubernetesApiClient } from "kubernetes-typescript/client";
+
+const client = new KubernetesApiClient("http://127.0.0.1:6443", process.env.KUBERNETES_API_TOKEN!);
+const manifest = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: receipts
+  namespace: default
+  labels: { release: "007" }
+data:
+  receipt: "9007199254740993"
+`;
+const path = "/api/v1/namespaces/default/configmaps/receipts";
+const saved = await client.apply(path, manifest, "receipts-sync");
+console.log(saved.metadata.resourceVersion);
+```
+
 ### List large collections
 
 Use `listPages()` to read a snapshot one page at a time. This example counts

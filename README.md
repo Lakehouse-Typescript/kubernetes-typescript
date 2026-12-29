@@ -1,12 +1,12 @@
-# Kubernetes TypeScript — Control plane and worker nodes for Node.js
+# Kubernetes TypeScript
 
-Run a Kubernetes-compatible cluster in Node.js. Manage namespaces, Pods and other workloads through the API server, CLI or an embedded TypeScript application.
+Run a Kubernetes-compatible control plane and worker nodes in Node.js. Create namespaces and manage Pods through the API server, the CLI or a TypeScript application.
 
 Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Install the package and start an in-memory control plane on macOS or Linux. The generated token grants local administrator access. Keep it private.
+Try an in-memory control plane on macOS or Linux. The generated token grants local administrator access, so keep it private.
 
 ```sh
 mkdir kube-demo
@@ -16,7 +16,7 @@ export KUBERNETES_API_TOKEN="$(node -p "require('node:crypto').randomBytes(32).t
 KUBERNETES_STORAGE_BACKEND=memory npx kubernetes &
 ```
 
-Once the server is listening, run both checks in the same shell.
+Once the server starts, use the same shell to check readiness and list namespaces.
 
 ```sh
 curl --fail --show-error http://127.0.0.1:6443/readyz
@@ -24,7 +24,9 @@ curl --fail -H "Authorization: Bearer $KUBERNETES_API_TOKEN" \
   http://127.0.0.1:6443/api/v1/namespaces
 ```
 
-The readiness endpoint returns `ok`, and the second request returns a `NamespaceList`. In a job-control shell, run `fg` and press Ctrl+C to close the temporary cluster.
+The first request returns `ok` when the server is ready. The second uses your token and returns a `NamespaceList`.
+
+The control plane keeps its state in memory until you stop it. In a shell with job control, run `fg` and press Ctrl+C.
 
 ## Guides
 
