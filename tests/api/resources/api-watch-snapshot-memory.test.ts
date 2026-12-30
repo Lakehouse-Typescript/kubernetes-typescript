@@ -131,3 +131,46 @@ test("HTTP watch filters a large replay and continues live with memory watch met
     await store.close();
   }
 });
+
+test("unrelated writes cannot fill a named HTTP watch queue", { timeout: 15_000 }, async () => {
+  const registry = new ResourceRegistry();
+  const resource = registry.getByPlural("configmaps")!;
+  const store = new MemoryObjectStore(100, undefined, undefined, { maxBufferedEvents: 1 });
+  const server = new KubeApiServer({ host: "127.0.0.1", port: 0, registry, store, bearerToken: "test",
+    shutdownGracePeriodMs: 0, shutdownWatchTerminationGracePeriodMs: 0 });
+  const controller = new AbortController();
+  const map = (name: string, app = "web"): KubernetesObject => ({
+    apiVersion: "v1", kind: "ConfigMap", metadata: { name, namespace: "default", labels: { app } },
+  });
+  try {
+    await store.create(resource, map("before"));
+    const selected = await store.create(resource, map("target"));
+    await server.listen();
+    const query = new URLSearchParams({ watch: "true", allowWatchBookmarks: "true",
+      fieldSelector: "metadata.name=target", labelSelector: "app=web" });
+    const response = await fetch(`http://127.0.0.1:${server.address!.port}/api/v1/namespaces/default/configmaps?${query}`, {
+      headers: { authorization: "Bearer test" }, signal: controller.signal,
+    });
+    assert.equal(response.status, 200);
+    const next = watchReader(response);
+    assert.equal((await next()).object.metadata.name, "target");
+    assert.equal((await next()).type, "BOOKMARK");
+
+    // All four writes are published before a reader can consume a single event.
+    const [changed] = await store.transact([
+      { type: "update", resource, object: map("target", "other"), expectedResourceVersion: selected.metadata.resourceVersion! },
+      ...["a", "b", "c"].map(name => ({ type: "create" as const, resource, object: map(name) })),
+    ]);
+    const left = await next();
+    assert.equal(left.type, "DELETED");
+    assert.equal(left.object.metadata.labels?.app, "web");
+    assert.equal(left.object.metadata.resourceVersion, changed!.metadata.resourceVersion);
+    assert.equal(store.watchMetrics().overflows, 0);
+    await store.update(resource, map("target"));
+    assert.equal((await next()).type, "ADDED");
+  } finally {
+    controller.abort();
+    await server.close();
+    await store.close();
+  }
+});

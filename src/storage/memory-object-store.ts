@@ -9,11 +9,12 @@ import { withAbortSignal } from "./abortable.js";
 import { storageResourceKey } from "./resource-key.js";
 import { averageSerializedObjectSize, clonePageObject, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
 import { mapInSlices } from "./map-in-slices.js";
+import { matchesWatchScope, WatchIndex } from "./watch-index.js";
 import { copyWatchEvent, createWatchQueue, type WatchQueueLimits } from "./watch-queue.js";
 import type { AsyncQueue } from "./async-queue.js";
 import { defaultEventTtlSeconds, eventTtlSeconds as validateEventTtlSeconds, isExpiringEvent } from "./event-ttl.js";
 import { EventExpirationQueue } from "./event-expiration-queue.js";
-import { compareListKeys, encodedListKey, listPageStart, isCorePodResource, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, PodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMatchesPodNode, watchMetadataChanged } from "./object-store.js";
+import { compareListKeys, encodedListKey, listPageStart, orderedIndexWriteLimit, orderedListKeyIndex, parseStorageRevision, podNodeNameFor, projectObjectMetadata, projectStoreObject, projectWatchChange, storedObjectsEqual, PodNodeIndex, validateListPage, validatePodNodeSelector, validateWatchProjection, watchMetadataChanged } from "./object-store.js";
 import type {
   ObjectStore,
   StoreChange,
@@ -170,6 +171,7 @@ interface MemoryWrite {
 interface StoreWatcher {
   resourceKey: string;
   liveAfter?: bigint;
+  exactName?: string;
   namespace?: string;
   metadataFields?: readonly string[];
   metadataChangesOnly?: boolean;
@@ -213,8 +215,7 @@ export class MemoryObjectStore implements ObjectStore {
   private readonly watchers = new Set<StoreWatcher>();
   private readonly publications: MemoryWrite[][] = [];
   private readonly completionWatchers = new Set<StoreWatcher>();
-  private readonly watchersByResource = new Map<string, Set<StoreWatcher>>();
-  private readonly podWatchersByNode = new Map<string, Set<StoreWatcher>>();
+  private readonly watchersByResource = new Map<string, WatchIndex<StoreWatcher>>();
   private readonly history: ChangeHistory;
   private readonly watchQueueLimits: WatchQueueLimits;
   private readonly rewinds = new Map<string, Rewind>();
@@ -550,6 +551,7 @@ export class MemoryObjectStore implements ObjectStore {
       // A watch opened by a projection already covers committed writes via its snapshot or replay.
       liveAfter: this.publications.length === 0 ? undefined : this.revision,
       namespace: options.namespace,
+      exactName: options.exactName,
       metadataFields: fields,
       metadataChangesOnly: options.metadataChangesOnly,
       projectLiveChange: options.projectLiveChange,
@@ -560,11 +562,12 @@ export class MemoryObjectStore implements ObjectStore {
     };
     this.watchers.add(watcher);
     if (watcher.allowBookmarks && options.bookmarkCompleteRevisions) this.completionWatchers.add(watcher);
-    const watchers = watcher.podNodeName === undefined ? this.watchersByResource : this.podWatchersByNode;
-    const key = watcher.podNodeName ?? watcher.resourceKey;
-    let matchingWatchers = watchers.get(key);
-    if (matchingWatchers === undefined) { matchingWatchers = new Set(); watchers.set(key, matchingWatchers); }
-    matchingWatchers.add(watcher);
+    let index = this.watchersByResource.get(watcher.resourceKey);
+    if (index === undefined) {
+      index = new WatchIndex();
+      this.watchersByResource.set(watcher.resourceKey, index);
+    }
+    index.add(watcher);
     if (watcher.allowBookmarks) {
       this.bookmarkWatchers++;
       if (this.bookmarkTimer === undefined) {
@@ -580,17 +583,18 @@ export class MemoryObjectStore implements ObjectStore {
     let watchResourceVersion = this.revision.toString();
 
     if (options.includeInitialState) {
-      const { resource, namespace, podNodeName, signal, projectInitialObject } = options;
+      const { resource, namespace, podNodeName, exactName, signal, projectInitialObject } = options;
       try {
-        if (projectInitialObject !== undefined) {
+        if (projectInitialObject !== undefined || exactName !== undefined) {
           const limit = 256;
-          const snapshot = await this.openListSnapshot(resource, namespace, { limit, podNodeName, signal });
+          const snapshot = await this.openListSnapshot(resource, namespace, { limit, podNodeName, exactName, signal });
           watchResourceVersion = snapshot.revision;
           for await (const page of snapshot.pages) {
             for (const object of page) {
               signal?.throwIfAborted();
+              const projected = fields === undefined ? object : projectObjectMetadata(object, fields);
               initial.push({ type: "ADDED", revision: snapshot.revision,
-                object: projectInitialObject(fields === undefined ? object : projectObjectMetadata(object, fields)) });
+                object: projectInitialObject === undefined ? projected : projectInitialObject(projected) });
             }
             // The in-memory pages resolve immediately. Give pending disconnects a turn between them.
             if (signal !== undefined && page.length === limit) await nextTurn();
@@ -652,7 +656,7 @@ export class MemoryObjectStore implements ObjectStore {
           this.watchTotals.expired++;
           throw resourceExpired("the watch fell behind the retained history; relist the resource");
         }
-        const event = entry.collection === watcher.resourceKey && sameScope(entry.change.object, watcher.namespace)
+        const event = entry.collection === watcher.resourceKey && matchesWatchScope(watcher, entry.change)
           ? this.watchChange(watcher, entry.change) : undefined;
         if (cursor.next === cursor.end) {
           watcher.replay = undefined;
@@ -733,15 +737,11 @@ export class MemoryObjectStore implements ObjectStore {
 
   private publish(resource: ResourceDefinition, change: StoreChange, complete: boolean): void {
     const key = resourceKey(resource);
-    this.publishToWatchers(this.watchersByResource.get(key), change);
-    if (this.podWatchersByNode.size > 0 && isCorePodResource(resource)) {
-      const node = podNodeNameFor(change.object);
-      this.publishToWatchers(this.podWatchersByNode.get(node), change);
-      if (change.previous !== undefined) {
-        const previousNode = podNodeNameFor(change.previous);
-        if (previousNode !== node) this.publishToWatchers(this.podWatchersByNode.get(previousNode), change);
+    this.watchersByResource.get(key)?.forEachMatching(change, (watcher) => {
+      if (watcher.liveAfter === undefined || BigInt(change.revision) > watcher.liveAfter) {
+        this.enqueueChange(watcher, change);
       }
-    }
+    });
     if (complete) this.publishCompleted(key, change.revision);
   }
 
@@ -750,14 +750,6 @@ export class MemoryObjectStore implements ObjectStore {
       if (watcher.resourceKey === key && (watcher.liveAfter === undefined || BigInt(revision) > watcher.liveAfter)) {
         this.enqueueEvent(watcher, { type: "BOOKMARK", revision });
       }
-    }
-  }
-
-  private publishToWatchers(watchers: Set<StoreWatcher> | undefined, change: StoreChange): void {
-    if (watchers === undefined) return;
-    for (const watcher of watchers) {
-      if (watcher.liveAfter !== undefined && BigInt(change.revision) <= watcher.liveAfter) continue;
-      if (sameScope(change.object, watcher.namespace)) this.enqueueChange(watcher, change);
     }
   }
 
@@ -771,7 +763,6 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   private watchChange(watcher: StoreWatcher, change: StoreChange): StoreChange | undefined {
-    if (!watchMatchesPodNode(change, watcher.podNodeName)) return;
     if (watcher.projectLiveChange !== undefined) {
       return projectWatchChange(change, watcher.projectLiveChange, watcher.projectedObjectsOwned === true, watcher.podNodeName);
     }
@@ -1102,11 +1093,11 @@ export class MemoryObjectStore implements ObjectStore {
   private closeWatcher(watcher: StoreWatcher, error?: unknown): void {
     if (!this.watchers.delete(watcher)) return;
     this.completionWatchers.delete(watcher);
-    const watchers = watcher.podNodeName === undefined ? this.watchersByResource : this.podWatchersByNode;
-    const key = watcher.podNodeName ?? watcher.resourceKey;
-    const matchingWatchers = watchers.get(key);
-    matchingWatchers?.delete(watcher);
-    if (matchingWatchers?.size === 0) watchers.delete(key);
+    const index = this.watchersByResource.get(watcher.resourceKey)!;
+    index.delete(watcher);
+    if (index.empty) {
+      this.watchersByResource.delete(watcher.resourceKey);
+    }
     if (error === undefined) watcher.queue.close();
     else {
       watcher.failure = error;

@@ -736,6 +736,15 @@ function selected(
   return matchesLabels(object, labels) && matchesFields(object, fields);
 }
 
+function usesDirectStorage(resource: ResourceDefinition): boolean {
+  return resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
+    builtinStorageVersion(resource) === undefined;
+}
+
+function exactNameSelector(fields: ReturnType<typeof parseFieldSelector>): string | undefined {
+  return fields.find((field) => field.key === "metadata.name" && field.operator === "equals")?.values[0];
+}
+
 function watchEventFor(
   change: StoreChange,
   labels: ReturnType<typeof parseLabelSelector>,
@@ -4862,9 +4871,8 @@ export class KubeApiServer {
       ? fields.find((field) => field.key === "spec.nodeName" && field.operator === "equals")?.values[0]
       : undefined;
     const storeOptions = { podNodeName, signal };
-    const directStorage = resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
-      builtinStorageVersion(resource) === undefined;
-    const exactName = directStorage ? fields.find((field) => field.key === "metadata.name" && field.operator === "equals")?.values[0] : undefined;
+    const directStorage = usesDirectStorage(resource);
+    const exactName = directStorage ? exactNameSelector(fields) : undefined;
     const hints = {
       ...(exactName === undefined ? {} : { exactName }),
       ...(directStorage && labels.length > 0 ? { labelSelector: url.searchParams.get("labelSelector")! } : {}),
@@ -5092,6 +5100,7 @@ export class KubeApiServer {
       subscription = await openWatch(this.store, {
         resource,
         namespace: route.namespace,
+        exactName: usesDirectStorage(resource) ? exactNameSelector(fields) : undefined,
         resourceVersion: requestedRevision === 0n ? undefined : resourceVersion,
         includeInitialState,
         allowBookmarks,

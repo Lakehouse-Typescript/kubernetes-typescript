@@ -887,10 +887,23 @@ export class EtcdV3ObjectStore implements ObjectStore {
       options.signal?.throwIfAborted();
       return options.projectInitialObject?.(object) ?? object;
     };
-    if (node === undefined) {
+    const { exactName, resource, namespace, signal } = options;
+    const projectSnapshot = (object: KubernetesObject) =>
+      project(options.metadataFields === undefined ? object : projectObjectMetadata(object, options.metadataFields));
+    if (exactName !== undefined && (!resource.namespaced || namespace !== undefined)) {
+      return this.listPage(resource, namespace, { limit: 1, exactName, podNodeName: node, signal })
+        .then(({ revision, items }) => ({ revision, items: items.map(projectSnapshot) }));
+    }
+    if (node === undefined || exactName !== undefined) {
       const items: KubernetesObject[] = [];
-      return this.scanSnapshot(options.resource, options.namespace, (object) => {
-        items.push(project(options.metadataFields === undefined ? object : projectObjectMetadata(object, options.metadataFields)));
+      return this.scanSnapshot(resource, namespace, (object) => {
+        if (exactName !== undefined && object.metadata.name !== exactName) {
+          return;
+        }
+        if (node !== undefined && podNodeNameFor(object) !== node) {
+          return;
+        }
+        items.push(projectSnapshot(object));
       }, () => { items.length = 0; }, undefined, undefined, options.signal).then((snapshotRevision) => ({ revision: snapshotRevision, items }));
     }
     return this.podSnapshot(options.resource, options.namespace, node, {
@@ -1191,6 +1204,9 @@ export class EtcdV3ObjectStore implements ObjectStore {
       }
       const original = decodeCache?.get(previousKv) ?? await this.decodeWatchedObject(previousKv);
       decodeCache?.delete(previousKv.key);
+      if (options.exactName !== undefined && original.metadata.name !== options.exactName) {
+        return;
+      }
       if (options.podNodeName !== undefined && podNodeNameFor(original) !== options.podNodeName) return;
       const previous = project(original);
       // A live projector reads its input and returns owned output or receives
@@ -1221,6 +1237,9 @@ export class EtcdV3ObjectStore implements ObjectStore {
     const change: StoreChange = {
       type: created ? "ADDED" : "MODIFIED", revision: eventRevision.toString(), object, ...(previous === undefined ? {} : { previous }),
     };
+    if (options.exactName !== undefined && object.metadata.name !== options.exactName) {
+      return;
+    }
     if (!watchMatchesPodNode(change, options.podNodeName) ||
       options.metadataChangesOnly && !watchMetadataChanged(change, options.metadataFields)) return;
     let projected: StoreChange | undefined = change;

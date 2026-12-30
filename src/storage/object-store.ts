@@ -223,6 +223,8 @@ export interface WatchOptions {
   // Deliver live changes without copying them. Watches of one resource then receive the same
   // object for a change, so its encoding can be reused. The consumer must not modify them.
   sharedEvents?: boolean;
+  // Optional storage hint for metadata.name equality. Callers still check their full selectors.
+  exactName?: string;
   // Limit Pod snapshots and changes to this node. Changes include both versions
   // when a Pod moves into or out of the selected node.
   podNodeName?: string;

@@ -4,6 +4,18 @@ The [design choices](decisions.md) include ranked approaches and local measureme
 
 Run each scenario in its own process with Node.js 22.13 or newer and the project dependencies installed.
 
+Measure batches of Pod updates with one storage watch per namespace. Use
+`--http` to watch individual Nodes by `metadata.name`, as the service proxy does.
+Each batch updates one object per watcher and waits for every event. The
+benchmark checks each object's name, namespace and revision, skips two warmup
+batches and reports elapsed time and process CPU time. Use `--build /path/to/project`
+to test a compiled revision.
+
+```sh
+node --expose-gc --import tsx benchmarks/watch-routing.mjs --watchers 5000
+node --expose-gc --import tsx benchmarks/watch-routing.mjs --http --watchers 100
+```
+
 Measure repeated Pod lists with a different value of the same label on each request.
 The benchmark warms up with ten lists, then checks every returned name, its order
 and whether another page is available. Use `--http` for the local API server or
