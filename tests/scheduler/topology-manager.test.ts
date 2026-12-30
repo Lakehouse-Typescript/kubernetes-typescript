@@ -29,6 +29,15 @@ test("closest NUMA policy uses distance to break equally sized hints", () => {
   assert.deepEqual(masks, [[0], [1], [0, 1]]);
 });
 
+test("topology merge keeps later preferred choices across many disjoint hints", () => {
+  const hints = Array.from({ length: 12 }, () => [2, 1, 0].map(node => ({ nodes: [node], preferred: true })));
+  hints[0]![2]!.preferred = false;
+  for (const policy of ["best-effort", "restricted", "single-numa-node"] as const) {
+    assert.deepEqual(manager(policy).merge(hints), [1]);
+  }
+  assert.deepEqual(manager("best-effort").merge([...hints, [{ nodes: [0], preferred: true }]]), [0]);
+});
+
 test("best-effort topology merge prefers the narrowest conflicting unpreferred hint", () => {
   const policy = manager("best-effort");
   assert.deepEqual(policy.merge([

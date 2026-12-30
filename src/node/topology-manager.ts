@@ -98,7 +98,9 @@ export class TopologyManager {
     const nodes = await numaNodeIds();
     if (nodes.length > maxNodes) throw new Error("Topology Manager supports at most " + maxNodes + " NUMA nodes");
     const distances = new Map<number, Map<number, number>>();
-    if (preferClosest) {
+    // With one possible node there is no distance tie to break. The fallback
+    // node on systems without NUMA sysfs has no distance file either.
+    if (preferClosest && nodes.length > 1) {
       for (const node of nodes) {
         const values = (await readFile(join(root, "node" + node, "distance"), "utf8")).trim().split(/\s+/).map(Number);
         if (values.length !== nodes.length || values.some((value) => !Number.isFinite(value) || value <= 0)) {
@@ -133,9 +135,7 @@ export class TopologyManager {
       hints.map((resource) => resource.filter((hint) => hint.preferred && (hint.nodes === undefined || hint.nodes.length === 1))) : hints;
     let best: { nodes: number[]; preferred: boolean } | undefined;
     const consider = (nodes: number[], preferred: boolean): void => {
-      if (nodes.length === 0) return;
       if (best === undefined || (preferred && !best.preferred)) { best = { nodes, preferred }; return; }
-      if (best.preferred && !preferred) return;
       if (preferred && best.preferred) {
         if (this.fitter(nodes, best.nodes)) best = { nodes, preferred };
         return;
@@ -150,6 +150,9 @@ export class TopologyManager {
       }
     };
     const merge = (index: number, nodes: number[], preferred: boolean, previous?: readonly number[]): void => {
+      // Further intersections cannot restore nodes or turn a nonpreferred
+      // combination into a preferred one.
+      if (nodes.length === 0 || (!preferred && best?.preferred)) return;
       if (index === filtered.length) { consider(nodes, preferred); return; }
       for (const hint of filtered[index] ?? []) {
         const next = hint.nodes === undefined ? nodes : nodes.filter((node) => hint.nodes?.includes(node));

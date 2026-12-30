@@ -375,6 +375,58 @@ test("etcd watch message processing reports overflow for delete and complete-rev
   });
 });
 
+test("Event bursts reuse a grant in the same millisecond and respect its time window", async (context) => {
+  let now = Date.now();
+  context.mock.method(Date, "now", () => now);
+  const event = (index: number): KubernetesObject => ({
+    apiVersion: "v1", kind: "Event", metadata: { name: "event-" + index, namespace: "default" },
+  });
+  await withFixture(async (gateway, store) => {
+    await store.transact(Array.from({ length: 12 }, (_, i) => ({ type: "create", resource: events, object: event(i) })));
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 1);
+    now += 5_999;
+    await store.create(events, event(12));
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 1);
+    now++;
+    await store.create(events, event(13));
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 2);
+    now--;
+    await store.create(events, event(14));
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 3);
+  }, { eventTtlSeconds: 120 });
+  await withFixture(async (gateway, store) => {
+    await store.transact([0, 1].map(i => ({ type: "create", resource: events, object: event(i) })));
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 2);
+  }, { eventTtlSeconds: 10 });
+});
+
+test("a late missing-lease response leaves a concurrent writer's replacement intact", async (context) => {
+  await withFixture(async (gateway, store) => {
+    const create = (name: string) => store.create(events, {
+      apiVersion: "v1", kind: "Event", metadata: { name, namespace: "default" },
+    });
+    await create("initial");
+    gateway.failMissingEventLeaseOnce(2);
+    const client = store as unknown as { request(path: string, ...args: unknown[]): Promise<unknown> };
+    const request = client.request.bind(store);
+    let delayed = false;
+    context.mock.method(client, "request", async (path: string, ...args: unknown[]) => {
+      try { return await request(path, ...args); }
+      catch (error) {
+        // Both requests used the expired lease. Let the other writer recover first.
+        if (!delayed && path === "/v3/kv/txn") {
+          delayed = true;
+          await create("other");
+        }
+        throw error;
+      }
+    });
+    await create("delayed");
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 2);
+    assert.equal((await store.list(events, "default")).items.length, 3);
+  });
+});
+
 test("event transactions obtain a new lease after etcd rejects an expired lease", async () => {
   await withFixture(async (gateway, store) => {
     gateway.failMissingEventLeaseOnce();
@@ -394,6 +446,10 @@ test("event transactions obtain a new lease after etcd rejects an expired lease"
       apiVersion: "v1", kind: "Event", metadata: { name: "retries-exhausted", namespace: "default" },
     }), /requested lease not found/);
     assert.equal(gateway.countRequests("/v3/lease/grant"), 3);
+    await store.create(events, {
+      apiVersion: "v1", kind: "Event", metadata: { name: "recovered", namespace: "default" },
+    });
+    assert.equal(gateway.countRequests("/v3/lease/grant"), 4);
   }, { eventTtlSeconds: 120 });
 
   await withFixture(async (gateway, store) => {

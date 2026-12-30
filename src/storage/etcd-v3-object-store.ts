@@ -704,13 +704,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     for (let attempt = 1; ; attempt++) {
       let failure: unknown;
       try {
-        const response = await this.eventTransaction<EtcdTransactionResponse>(async () => ({
-          compare: writes.map(precondition),
-          success: await Promise.all(writes.filter((write) => write.unchanged === undefined).map((write) => write.encoded === undefined
-            ? { request_delete_range: { key: encodeBytes(write.key), prev_kv: true } }
-            : this.putRequest(write.resource, write.key, write.encoded))),
-          failure: [],
-        }));
+        const response = await this.eventTransaction(writes);
         if (response.succeeded === true) return revision(response.header?.revision);
         if (attempt === 1) return undefined;
       } catch (error) {
@@ -1290,7 +1284,7 @@ export class EtcdV3ObjectStore implements ObjectStore {
     }
   }
 
-  private async putRequest(resource: ResourceDefinition, key: string, encoded: string): Promise<Record<string, unknown>> {
+  private async putRequest(resource: ResourceDefinition, key: string, encoded: string) {
     const lease = isExpiringEvent(resource) && this.eventTtlSeconds > 0 ? await this.getEventLease() : undefined;
     return { request_put: { key: encodeBytes(key), value: encoded, ...(lease === undefined ? {} : { lease }) } };
   }
@@ -1301,8 +1295,9 @@ export class EtcdV3ObjectStore implements ObjectStore {
       const ttl = this.eventTtlSeconds;
       const reuse = Math.min(60, Math.floor(ttl * 0.05), 9_223_372_036 - ttl);
       const current = this.eventLease;
+      // Include the grant millisecond, but reject a clock rollback or a lease with no spare lifetime.
       if (current !== undefined && current.uses < 1000 && now + ttl * 1000 < current.expiresAt &&
-        now + (ttl + reuse) * 1000 > current.expiresAt) {
+        now + (ttl + reuse) * 1000 >= current.expiresAt) {
         current.uses += 1;
         return current.id;
       }
@@ -1319,14 +1314,23 @@ export class EtcdV3ObjectStore implements ObjectStore {
     return operation;
   }
 
-  private async eventTransaction<T>(build: () => Promise<Record<string, unknown>>): Promise<T> {
+  private async eventTransaction(writes: StorageWrite[]): Promise<EtcdTransactionResponse> {
+    const compare = writes.map(precondition);
+    const changed = writes.filter((write) => write.unchanged === undefined);
     for (let attempt = 0; ; attempt += 1) {
-      const body = await build();
+      const success = await Promise.all(changed.map((write) => write.encoded === undefined
+        ? { request_delete_range: { key: encodeBytes(write.key), prev_kv: true } }
+        : this.putRequest(write.resource, write.key, write.encoded)));
       try {
-        return await this.request<T>("/v3/kv/txn", body, undefined, true);
+        return await this.request<EtcdTransactionResponse>("/v3/kv/txn", { compare, success, failure: [] }, undefined, true);
       } catch (error) {
-        if (!(error instanceof MissingEtcdLeaseError) || attempt >= 2) throw error;
-        this.eventLease = undefined;
+        if (!(error instanceof MissingEtcdLeaseError)) throw error;
+        // Another writer may already have replaced the rejected lease while this request was in flight.
+        const current = this.eventLease;
+        if (current && success.some(op => "request_put" in op && op.request_put.lease === current.id)) {
+          this.eventLease = undefined;
+        }
+        if (attempt >= 2) throw error;
       }
     }
   }

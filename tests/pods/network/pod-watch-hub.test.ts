@@ -5,6 +5,7 @@ import { ApiError } from "../../../src/api/errors.js";
 import { ResourceRegistry } from "../../../src/api/resources.js";
 import type { KubernetesObject } from "../../../src/api/types.js";
 import { EtcdV3ObjectStore } from "../../../src/storage/etcd-v3-object-store.js";
+import { rememberObjectByteSize } from "../../../src/storage/object-size.js";
 import type { StoreChange, StoreWatchEvent, WatchOptions } from "../../../src/storage/object-store.js";
 import { PodWatchHub } from "../../../src/storage/pod-watch-hub.js";
 import { FakeEtcdGateway } from "../../helpers/fake-etcd-gateway.js";
@@ -93,6 +94,55 @@ test("shared Pod watches replay recent events and reject snapshots older than th
     assert.equal((await change(same.events[Symbol.asyncIterator]())).revision, "13");
     assert.equal((await change(future.events[Symbol.asyncIterator]())).revision, "15");
   } finally { first.close(); same.close(); future.close(); recent.close(); otherNode.close(); }
+});
+
+test("watch history releases evicted objects immediately and resumes after an oversized change", async () => {
+  const hub = new PodWatchHub(0n, () => {});
+  const push = (revision: number, bytes: number) => {
+    const object = pod("a");
+    rememberObjectByteSize(object, bytes);
+    hub.push({ type: "ADDED", revision: String(revision), object });
+  };
+  // Use the decoder's size hint so the test needs only a few small objects.
+  for (let i = 1; i <= 10; i++) push(i, 1024 * 1024);
+  const retained = () => (hub as unknown as { history: unknown[] }).history.filter(Boolean).length;
+  assert.equal(retained(), 3);
+  assert.equal(hub.subscribe(options("a"), 6n), undefined);
+  const live = hub.subscribe(options("a"), 10n)!;
+  push(11, 5 * 1024 * 1024);
+  assert.equal((await change(live.events[Symbol.asyncIterator]())).revision, "11");
+  assert.equal(retained(), 0);
+  assert.equal(hub.subscribe(options("a"), 10n), undefined);
+  push(12, 1024);
+  const replay = hub.subscribe(options("a"), 11n)!;
+  assert.equal((await change(replay.events[Symbol.asyncIterator]())).revision, "12");
+  hub.close();
+});
+
+test("watch replay starts after the entire requested revision as repeated revisions rotate out", async () => {
+  const base = 9_007_199_254_740_993n;
+  const hub = new PodWatchHub(base, () => {});
+  const revision = (i: number) => String(base + BigInt(i));
+  for (let i = 1; i <= 800; i++) {
+    for (const label of ["first", "second", "third"]) {
+      hub.push({ type: "ADDED", revision: revision(i), object: pod("a", label) });
+    }
+  }
+  // 1,024 slots hold 341 complete revisions and only the last event from 459.
+  assert.equal(hub.subscribe(options("a"), base + 458n), undefined);
+  const oldest = hub.subscribe(options("a"), base + 459n)!;
+  const latest = hub.subscribe(options("a", { allowBookmarks: true, bookmarkCompleteRevisions: true }), base + 799n)!;
+  hub.completeRevision(revision(800));
+  const replayed = oldest.events[Symbol.asyncIterator]();
+  assert.equal((await change(replayed)).revision, revision(460));
+  const tail = latest.events[Symbol.asyncIterator]();
+  for (const label of ["first", "second", "third"]) {
+    const event = await change(tail);
+    assert.equal(event.revision, revision(800));
+    assert.equal(event.object.metadata.labels?.label, label);
+  }
+  assert.deepEqual((await tail.next()).value, { type: "BOOKMARK", revision: revision(800) });
+  hub.close();
 });
 
 test("Pod watch hubs skip older bookmarks and ignore pushes after closing", async () => {

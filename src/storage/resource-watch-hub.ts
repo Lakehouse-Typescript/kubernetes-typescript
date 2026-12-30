@@ -32,7 +32,7 @@ export class ResourceWatchHub {
   private readonly subscribers = new Set<Subscriber>();
   private readonly bookmarks = new Set<Subscriber>();
   private closed = false;
-  private history: Array<{ change: StoreChange; bytes: number }> = [];
+  private history: Array<{ change: StoreChange; revision: bigint; bytes: number } | undefined> = [];
   private historyStart = 0;
   private historyBytes = 0;
   // Every event after this revision is in the history.
@@ -65,11 +65,11 @@ export class ResourceWatchHub {
       if (bookmark) subscriber.queue.push({ type: "BOOKMARK", revision: this.completedRevision.toString() });
       bookmark = false;
     };
-    for (let index = this.historyStart; index < this.history.length && this.subscribers.has(subscriber); index++) {
-      const { change } = this.history[index]!, changeRevision = BigInt(change.revision);
+    for (let index = this.firstAfter(revision); index < this.history.length && this.subscribers.has(subscriber); index++) {
+      const { change, revision: changeRevision } = this.history[index]!;
       // More events of the newest revision may still arrive, so the bookmark goes before it.
       if (changeRevision > this.completedRevision) complete();
-      if (changeRevision > revision && matchesWatchScope(subscriber, change)) {
+      if (matchesWatchScope(subscriber, change)) {
         this.deliver(subscriber, change, changeRevision);
       }
     }
@@ -88,7 +88,7 @@ export class ResourceWatchHub {
       return true;
     }
 
-    this.remember(event);
+    this.remember(event, revision);
     this.index.forEachMatching(event, subscriber => this.deliver(subscriber, event, revision));
     return true;
   }
@@ -134,16 +134,36 @@ export class ResourceWatchHub {
     }
   }
 
-  private remember(change: StoreChange): void {
+  // A list usually ends at or near the latest revision. Skip every event
+  // already in that snapshot, including all writes in the same transaction.
+  private firstAfter(revision: bigint): number {
+    let start = this.historyStart, end = this.history.length;
+    if (start === end || this.history[end - 1]!.revision <= revision) return end;
+    while (start < end) {
+      const middle = (start + end) >>> 1;
+      if (this.history[middle]!.revision <= revision) start = middle + 1;
+      else end = middle;
+    }
+    return start;
+  }
+
+  private remember(change: StoreChange, revision: bigint): void {
     const bytes = storedChangeByteSize(change);
-    this.history.push({ change, bytes });
+    if (bytes > maxHistoryBytes) {
+      // Live subscribers still see this change. Earlier snapshots need a separate replay.
+      this.history.length = this.historyStart = this.historyBytes = 0;
+      this.historyFloor = revision;
+      return;
+    }
+    this.history.push({ change, revision, bytes });
     this.historyBytes += bytes;
     while (this.history.length - this.historyStart > maxHistoryEvents || this.historyBytes > maxHistoryBytes) {
-      const oldest = this.history[this.historyStart++]!;
+      const oldest = this.history[this.historyStart]!;
+      this.history[this.historyStart++] = undefined;
       this.historyBytes -= oldest.bytes;
-      this.historyFloor = BigInt(oldest.change.revision);
+      this.historyFloor = oldest.revision;
     }
-    // Release evicted events in batches so eviction stays constant time.
+    // Compact empty slots in batches, after releasing the objects themselves.
     if (this.historyStart >= 256) {
       this.history = this.history.slice(this.historyStart);
       this.historyStart = 0;
