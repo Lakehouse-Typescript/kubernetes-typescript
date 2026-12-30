@@ -2,7 +2,7 @@
 
 Run a Kubernetes-compatible control plane and worker nodes in Node.js. Create namespaces and manage Pods through the API server, the CLI or a TypeScript application.
 
-Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -27,6 +27,10 @@ curl --fail -H "Authorization: Bearer $KUBERNETES_API_TOKEN" \
 The first request returns `ok` when the server is ready. The second uses your token and returns a `NamespaceList`.
 
 The control plane keeps its state in memory until you stop it. In a shell with job control, run `fg` and press Ctrl+C.
+
+## Command line
+
+Use `npx kubectl-ts --help` for client operations and `npx kubernetes-ts --help` for the server. Both accept `--version`. The explicit aliases keep the local client and server easy to distinguish from other installations.
 
 ## Guides
 
