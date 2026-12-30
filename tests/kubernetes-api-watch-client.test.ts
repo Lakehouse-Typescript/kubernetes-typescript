@@ -215,3 +215,43 @@ test("node API watches can delegate expired revisions to the caller", async (con
   const aborted = client.watch("/api/v1/pods", {}, AbortSignal.abort());
   assert.equal((await aborted.next()).done, true);
 });
+
+test("a client uses its own transport for list pages, a fragmented watch and reconnects", async () => {
+  const calls: string[] = [];
+  const large = event("MODIFIED", "9007199254740993", "Zürich⇄東京🚅".repeat(4096));
+  const tail = event("DELETED", "9007199254740994");
+  const source = encoded(large + "\r\n\n" + tail);
+  const chunks: Uint8Array[] = [];
+  for (let start = 0; start < source.length; start += 67) chunks.push(source.subarray(start, start + 67));
+  const client = new KubernetesApiClient("https://example.test", "local", {
+    requestTimeoutMs: 1234,
+    async fetch(url, init) {
+      calls.push(url.pathname);
+      assert.ok(init.signal);
+      assert.equal(url.searchParams.get("labelSelector"), "app=fare");
+      if (!url.searchParams.has("watch")) {
+        return Response.json({ items: [], metadata: { resourceVersion: "9007199254740992" } });
+      }
+      assert.equal(url.searchParams.get("resourceVersion"), "9007199254740992");
+      if (calls.length === 2) return stream(encoded('{"type":"ADDED","object":{"name":"'), Uint8Array.of(0xf0, 0x9f));
+      return stream(...chunks);
+    },
+  });
+  const changes = client.listAndWatch("/api/v1/configmaps?labelSelector=app%3Dfare", AbortSignal.timeout(10_000));
+  try {
+    assert.deepEqual((await changes.next()).value, { type: "SNAPSHOT", resourceVersion: "9007199254740992", items: [] });
+    assert.deepEqual((await changes.next()).value, { ...JSON.parse(large), resourceVersion: "9007199254740993" });
+    assert.deepEqual((await changes.next()).value, { ...JSON.parse(tail), resourceVersion: "9007199254740994" });
+    assert.deepEqual(calls, Array(3).fill("/api/v1/configmaps"));
+  } finally {
+    await changes.return(undefined);
+  }
+});
+
+test("a damaged UTF-8 field never becomes a watch update with replacement text", async () => {
+  const client = new KubernetesApiClient("https://example.test", "local", {
+    fetch: async () => stream(encoded('{"type":"ADDED","object":{"name":"'), Uint8Array.of(0xff), encoded('"}}\n')),
+  });
+  const watch = client.watch("/api/v1/configmaps", {}, AbortSignal.timeout(5000));
+  await assert.rejects(watch.next(), /invalid UTF-8/);
+});

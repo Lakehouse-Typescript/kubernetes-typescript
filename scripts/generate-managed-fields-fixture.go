@@ -1,7 +1,7 @@
 // Copyright 2026 The Kubernetes TypeScript Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Records what Kubernetes makes of sequences of applies and updates, for tests/managed-fields-upstream.test.ts.
+// Records what Kubernetes makes of sequences of applies and updates, for tests/api/schema/managed-fields-upstream.test.ts.
 // Usage: generate-managed-fields-fixture <OpenAPI v3 documents>... < sequences.jsonl
 // Every input line is {"group", "version", "kind", "steps": [{"op", "manager", "force", "object"}]}.
 package main

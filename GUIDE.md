@@ -275,5 +275,5 @@ updates. The fixtures check page order, membership and counts alongside watch
 bookmarks at transaction boundaries.
 
 ```sh
-node --import tsx --test tests/cached-pod-pages.test.ts
+node --import tsx --test tests/api/access/cached-pod-pages.test.ts
 ```

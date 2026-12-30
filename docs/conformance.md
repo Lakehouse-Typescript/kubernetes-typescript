@@ -102,7 +102,7 @@ Run the read-only live check in a dedicated Linux mount namespace with mount pri
 ```sh
 KUBERNETES_TEST_NFS_SERVER=nfs.example.test \
 KUBERNETES_TEST_NFS_EXPORT=/exports/test \
-npx tsx --test tests/nfs-volume-live.test.ts
+npx tsx --test tests/storage/drivers/nfs-volume-live.test.ts
 ```
 
 Set `KUBERNETES_SMOKE_CNI_BIN_DIR` to a directory containing the CNI `bridge` and `host-local` binaries to exercise Pod networking as well. The isolated check creates a bridge, assigns a Pod IP, and requests an HTTP endpoint from the surrounding network namespace. The local image includes the BusyBox HTTP server for this check. The upstream [CNI plugins](https://github.com/containernetworking/plugins) provide both binaries.
@@ -314,7 +314,7 @@ Regenerate the schema and reference vectors with Go 1.26 or newer.
 
 ~~~sh
 node scripts/generate-workload-hash-schema.mjs --vectors
-npx tsx --test tests/workload-hash.test.ts tests/workload-controller-hashes.test.ts tests/workload-revision-wire.test.ts
+npx tsx --test tests/controllers/workloads/workload-hash.test.ts tests/controllers/workloads/workload-controller-hashes.test.ts tests/controllers/workloads/workload-revision-wire.test.ts
 ~~~
 
 Two further upstream v1.37 checks passed on the isolated two-node cluster

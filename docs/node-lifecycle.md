@@ -127,7 +127,7 @@ Linux VM as root.
 
 ```sh
 KUBERNETES_TEST_SYSTEMD_CGROUPS=disposable-vm \
-  node --import tsx --test tests/systemd-pod-cgroups.test.ts
+  node --import tsx --test tests/nodes/resources/systemd-pod-cgroups.test.ts
 ```
 
 ## Node reservations
@@ -413,7 +413,7 @@ The node uses `mount`, `umount`, `wipefs`, `blkid`, and `mkfs` for local device 
 
 Use `fsGroupChangePolicy: OnRootMismatch` to skip ownership traversal when the volume root already has the requested group and permissions. Local PVs use node affinity to select the node containing the source path.
 
-On Linux with user namespaces enabled, run the directory-mount check in an isolated mount namespace with `unshare --user --map-root-user --mount --propagation private env KUBERNETES_LOCAL_VOLUME_LIVE=true npx tsx --test tests/local-volume-live.test.ts`.
+On Linux with user namespaces enabled, run the directory-mount check in an isolated mount namespace with `unshare --user --map-root-user --mount --propagation private env KUBERNETES_LOCAL_VOLUME_LIVE=true npx tsx --test tests/storage/local-volume-live.test.ts`.
 
 ## Projected volumes
 

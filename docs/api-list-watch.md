@@ -36,6 +36,38 @@ objects keep their own versions. The memory store commits the whole batch
 before calling watch projections. A failed batch leaves the previous snapshot
 and its watch history intact.
 
+## Embedded storage and client transport
+
+Use the public storage entry point to keep API objects and their watch history
+in an etcd v3 store. An API-only process can reuse the same prefix across restarts.
+
+```ts
+import { startApiServer } from "kubernetes-typescript/server";
+import { EtcdV3ObjectStore } from "kubernetes-typescript/storage";
+
+const store = new EtcdV3ObjectStore({
+  endpoints: ["http://127.0.0.1:2379"],
+  prefix: "/example",
+  compactionIntervalMs: 0,
+});
+const api = await startApiServer({ host: "127.0.0.1", port: 0, store });
+try {
+  console.log(api.address);
+} finally {
+  await api.close();
+  await store.close();
+}
+```
+
+The third argument to `KubernetesApiClient` accepts a timeout in milliseconds or
+an options object with `requestTimeoutMs` and `fetch`. A client-specific fetch
+function handles ordinary requests, all list pages and watch reconnects.
+Use it to share the connection pool configured for a particular cluster.
+
+The watch reader assembles each UTF-8 event across network chunks. A truncated
+final character restarts the stream from its saved position. A malformed byte
+inside an event reports a decoding error so a consumer can keep its current state.
+
 ## Keeping a local cache
 
 `KubernetesApiClient.listAndWatch<T>(path, signal)` returns an async iterator

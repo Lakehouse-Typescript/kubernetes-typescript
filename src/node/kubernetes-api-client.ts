@@ -99,14 +99,26 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+export interface KubernetesApiClientOptions {
+  requestTimeoutMs?: number;
+  /** Transport for requests, watches and reconnects made by this client. */
+  fetch?: (url: URL, init: RequestInit) => Promise<Response>;
+}
+
 export class KubernetesApiClient {
+  private readonly requestTimeoutMs: number;
+  private readonly transport: KubernetesApiClientOptions["fetch"];
   private readonly baseUrl: URL;
 
   constructor(
     endpoint: string,
     private readonly bearerToken: string,
-    private readonly requestTimeoutMs = 15_000,
+    options: number | KubernetesApiClientOptions = 15_000,
   ) {
+    const requestTimeoutMs = typeof options === "number" ? options : options.requestTimeoutMs ?? 15_000;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.transport = typeof options === "number" ? undefined : options.fetch;
+    if (this.transport !== undefined && typeof this.transport !== "function") throw new Error("Kubernetes API fetch must be a function");
     const baseUrl = new URL(endpoint);
     if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") {
       throw new Error("Kubernetes API endpoint must use HTTP or HTTPS");
@@ -287,7 +299,7 @@ export class KubernetesApiClient {
       else parameters.delete("resourceVersion");
 
       try {
-        const response = await fetch(url, {
+        const response = await (this.transport ?? fetch)(url, {
           headers: this.headers({ accept: "application/json;stream=watch" }),
           signal,
           cache: "no-store",
@@ -301,25 +313,39 @@ export class KubernetesApiClient {
         }
         if (response.body === null) throw new Error("Kubernetes watch response has no body");
 
-        const decoder = new TextDecoder();
-        let buffer = "";
+        // Only scan newly arrived text. A ConfigMap can span thousands of chunks.
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const fragments: string[] = [];
         for await (const chunk of response.body) {
           if (signal.aborted) return;
-          buffer += decoder.decode(chunk, { stream: true });
-          let newline = buffer.indexOf("\n");
-          while (newline >= 0) {
-            const line = buffer.slice(0, newline).trim();
-            buffer = buffer.slice(newline + 1);
+          let text: string;
+          try {
+            text = decoder.decode(chunk, { stream: true });
+          } catch (cause) {
+            throw new Error("Kubernetes watch returned invalid UTF-8", { cause });
+          }
+          let start = 0;
+          for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", start)) {
+            let line = text.slice(start, end);
+            start = end + 1;
+            if (fragments.length > 0) {
+              fragments.push(line);
+              line = fragments.join("");
+              fragments.length = 0;
+            }
+            line = line.trim();
             if (line !== "") {
               const event = parseWatchEvent(line);
               observe(event);
               yield event;
               if (signal.aborted) return;
             }
-            newline = buffer.indexOf("\n");
           }
+          if (start < text.length) fragments.push(text.slice(start));
         }
-        const tail = (buffer + decoder.decode()).trim();
+        // An incomplete code point at EOF is a truncated stream. Retry like partial JSON.
+        fragments.push(decoder.decode());
+        const tail = fragments.join("").trim();
         if (!signal.aborted && tail !== "") {
           const event = parseWatchEvent(tail, true);
           observe(event);
@@ -347,7 +373,7 @@ export class KubernetesApiClient {
   private async request<T>(path: string, init: RequestInit, signal?: AbortSignal): Promise<T> {
     const timeout = AbortSignal.timeout(this.requestTimeoutMs);
     const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-    const response = await fetch(this.url(path), {
+    const response = await (this.transport ?? fetch)(this.url(path), {
       ...init,
       headers: this.headers(init.headers),
       signal: requestSignal,
