@@ -17,6 +17,8 @@ node --expose-gc --import tsx benchmarks/watch-routing.mjs --http --watchers 100
 ```
 
 Measure repeated Pod lists with a different value of the same label on each request.
+Use `--width 2` to select two values with `in`. Add `--compound` to put a label
+that matches every Pod first in the selector.
 The benchmark warms up with ten lists, then checks every returned name, its order
 and whether another page is available. Use `--http` for the local API server or
 `--build /path/to/project` to compare compiled revisions.
@@ -24,6 +26,7 @@ and whether another page is available. Use `--http` for the local API server or
 ```sh
 node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 1000 --iterations 100
 node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 1000 --iterations 100 --http
+node --expose-gc --import tsx benchmarks/label-lists.mjs --width 2 --compound --http
 node --expose-gc --import tsx benchmarks/label-lists.mjs --pods 30000 --buckets 2 --limit 10 --iterations 1000
 ```
 

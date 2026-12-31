@@ -9,6 +9,7 @@ import { withAbortSignal } from "./abortable.js";
 import { storageResourceKey } from "./resource-key.js";
 import { averageSerializedObjectSize, clonePageObject, objectSizeSampleLimit, storedChangeByteSize } from "./object-size.js";
 import { mapInSlices } from "./map-in-slices.js";
+import { maxLabelValues, visitListKeys, type LabelIndexedCollection } from "./memory-label-index.js";
 import { matchesWatchScope, WatchIndex } from "./watch-index.js";
 import { copyWatchEvent, createWatchQueue, type WatchQueueLimits } from "./watch-queue.js";
 import type { AsyncQueue } from "./async-queue.js";
@@ -108,40 +109,11 @@ class ChangeHistory {
 
 }
 
-interface MemoryCollection {
-  objects: Map<string, KubernetesObject>;
+interface MemoryCollection extends LabelIndexedCollection {
   orderedKeys?: string[];
   namespaceKeys?: Map<string, string[]>;
   podIndex?: PodNodeIndex;
-  labelIndexes?: LabelIndex[];
   indexWrites?: number;
-}
-
-interface LabelIndex {
-  namespace?: string;
-  label: string;
-  // Undefined until a second query. Null means too many distinct values to index.
-  values?: Map<string, string[]> | null;
-  writes: number;
-}
-
-const maxLabelIndexes = 4;
-const maxLabelValues = 4096;
-const minLabelIndexKeys = 128;
-
-function groupLabelKeys(
-  objects: ReadonlyMap<string, KubernetesObject>, keys: readonly string[], label: string,
-): Map<string, string[]> | null {
-  const groups = new Map<string, string[]>();
-  for (const key of keys) {
-    const value = getLabel(objects.get(key)!.metadata.labels, label);
-    if (value === undefined) continue;
-    const group = groups.get(value);
-    if (group !== undefined) group.push(key);
-    else if (groups.size === maxLabelValues) return null;
-    else groups.set(value, [key]);
-  }
-  return groups;
 }
 
 interface RewoundKey {
@@ -394,33 +366,10 @@ export class MemoryObjectStore implements ObjectStore {
       const object = changed === undefined ? collection?.objects.get(key) : changed.previous;
       if (object !== undefined && sameScope(object, namespace)) select(object);
     } else if (requested !== this.revision) {
-      this.visitAtRevision(resource, namespace, requested, after, podNodeName, select);
+      this.visitAtRevision(resource, namespace, requested, after, podNodeName, select, labels);
     } else if (collection !== undefined) {
-      let keys = this.orderedKeys(collection, namespace, podNodeName);
-      const term = podNodeName === undefined && keys.length >= minLabelIndexKeys
-        ? labels?.find(({ operator, values }) => operator === "equals" || operator === "in" && values.length === 1)
-        : undefined;
-      const cached = term && collection.labelIndexes?.find(entry => entry.namespace === namespace && entry.label === term.key);
-      if (cached !== undefined && term !== undefined) {
-        if (cached.values === undefined && after === undefined) {
-          cached.values = groupLabelKeys(collection.objects, keys, cached.label);
-        }
-        if (cached.values) {
-          cached.writes = 0;
-          keys = cached.values.get(term.values[0]!) ?? [];
-        }
-      }
-      let position = listPageStart(keys, collection.objects, after);
-      while (position < keys.length) {
-        const object = collection.objects.get(keys[position++]!);
-        if (object !== undefined && !select(object)) break;
-      }
-      // Only consider an index after a query scanned at least half of this scope.
-      if (term !== undefined && after === undefined && cached === undefined && position * 2 >= keys.length) {
-        const indexes = collection.labelIndexes ??= [];
-        if (indexes.length === maxLabelIndexes) indexes.shift();
-        indexes.push({ namespace, label: term.key, writes: 0 });
-      }
+      const keys = this.orderedKeys(collection, namespace, podNodeName);
+      visitListKeys(collection, keys, namespace, podNodeName === undefined ? labels : undefined, after, select);
     }
   }
 
@@ -1007,14 +956,13 @@ export class MemoryObjectStore implements ObjectStore {
   }
 
   // Merge the changed keys into the current index instead of sorting the whole collection.
-  // Returns the number of objects after the cursor.
+  // Only unfiltered pages need a count of the objects after the cursor.
   private visitAtRevision(
     resource: ResourceDefinition, namespace: string | undefined, requested: bigint, after: StoreListPageOptions["after"],
-    podNodeName: string | undefined, visit: (object: KubernetesObject) => boolean,
+    podNodeName: string | undefined, visit: (object: KubernetesObject) => boolean, labels?: ReturnType<typeof parseLabelSelector>,
   ): number {
     const collection = this.collection(resource);
     const keys = collection === undefined ? [] : this.orderedKeys(collection, namespace, podNodeName);
-    let index = collection === undefined ? 0 : listPageStart(keys, collection.objects, after);
     const rewind = this.rewind(resource, namespace, requested);
     let changed = 0;
     if (after !== undefined) {
@@ -1029,26 +977,37 @@ export class MemoryObjectStore implements ObjectStore {
     // A move can cross the requested node boundary in either direction.
     const matches = (object: KubernetesObject | undefined): boolean =>
       object !== undefined && (podNodeName === undefined || podNodeNameFor(object) === podNodeName);
-    let count = keys.length - index;
-    for (let position = changed; position < rewind.ordered.length; position++) {
-      const entry = rewind.ordered[position]!;
-      if (matches(collection?.objects.get(entry.key))) count--;
-      if (matches(entry.previous)) count++;
+    let count = 0;
+    if (labels === undefined) {
+      count = collection === undefined ? 0 : keys.length - listPageStart(keys, collection.objects, after);
+      for (let position = changed; position < rewind.ordered.length; position++) {
+        const entry = rewind.ordered[position]!;
+        if (matches(collection?.objects.get(entry.key))) { count--; }
+        if (matches(entry.previous)) { count++; }
+      }
     }
-    while (true) {
-      while (index < keys.length && rewind.keys.has(keys[index]!)) index++;
-      while (changed < rewind.ordered.length && !matches(rewind.ordered[changed]!.previous)) changed++;
-      const current = index < keys.length ? collection?.objects.get(keys[index]!) : undefined;
-      const old = rewind.ordered[changed];
-      if (old?.previous !== undefined && (current === undefined ||
-        old.order < encodedListKey(current.metadata.namespace ?? "", current.metadata.name ?? ""))) {
-        if (!visit(old.previous)) return count;
+    // The label index only describes current versions. Recheck all changed
+    // keys independently, including deletions and moves out of a selected group.
+    const visitPrevious = (before?: string): boolean => {
+      while (changed < rewind.ordered.length) {
+        const entry = rewind.ordered[changed]!;
+        if (before !== undefined && entry.order >= before) { break; }
         changed++;
-      } else if (current !== undefined) {
-        if (!visit(current)) return count;
-        index++;
-      } else return count;
-    }
+        if (entry.previous !== undefined && matches(entry.previous) && !visit(entry.previous)) { return false; }
+      }
+      return true;
+    };
+    const complete = collection === undefined || visitListKeys(collection, keys, namespace,
+      podNodeName === undefined ? labels : undefined, after, (object, key) => {
+        if (rewind.keys.has(key)) { return true; }
+        if (changed < rewind.ordered.length) {
+          const { namespace, name } = object.metadata;
+          if (!visitPrevious(encodedListKey(namespace ?? "", name ?? ""))) { return false; }
+        }
+        return visit(object);
+      });
+    if (complete) { visitPrevious(); }
+    return count;
   }
 
   private rewind(resource: ResourceDefinition, namespace: string | undefined, requested: bigint): Rewind {

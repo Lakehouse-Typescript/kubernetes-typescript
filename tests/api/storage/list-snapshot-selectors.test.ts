@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceRegistry } from "../../../src/api/resources.js";
+import { parseLabelSelector } from "../../../src/api/selectors.js";
 import type { KubernetesObject } from "../../../src/api/types.js";
 import { KubeApiServer } from "../../../src/server/kube-api-server.js";
+import { visitListKeys } from "../../../src/storage/memory-label-index.js";
 import { MemoryObjectStore } from "../../../src/storage/memory-object-store.js";
 
 const registry = new ResourceRegistry();
@@ -59,6 +61,83 @@ test("repeated label lists keep current keys ordered and snapshots isolated acro
     assert.deepEqual(original, [first, second, third]);
     const historical = await store.listPage(pods, "default", { ...options, revision: snapshot.revision });
     assert.deepEqual(historical.items, original);
+  } finally { await store.close(); }
+});
+
+test("compound selectors visit only the narrowest indexed groups in page order", () => {
+  const objects = new Map<string, KubernetesObject>();
+  const collection = { objects };
+  for (let i = 0; i < 300; i++) {
+    const item = pod(i);
+    item.metadata.labels = { env: i % 100 < 45 ? "prod" : "dev", app: String(i % 100) };
+    objects.set(item.metadata.name!, item);
+  }
+  const keys = [...objects.keys()];
+  const read = (selector: string, name?: string, limit = 300) => {
+    const seen: string[] = [];
+    const after = name === undefined ? undefined : { namespace: "default", name };
+    visitListKeys(collection, keys, "default", parseLabelSelector(selector), after, (_, key) => {
+      seen.push(key);
+      return seen.length < limit;
+    });
+    return seen;
+  };
+  const query = "env=prod,app in (9,3,7,3,missing,1)";
+  // Learn the labels by repeating the same query, with the broad term first.
+  read(query);
+  read(query);
+  assert.deepEqual(read(query, undefined, 5), ["pod-001", "pod-003", "pod-007", "pod-009", "pod-101"]);
+  assert.deepEqual(read(query, "pod-101"), ["pod-103", "pod-107", "pod-109", "pod-201", "pod-203", "pod-207", "pod-209"]);
+  assert.deepEqual(read("app=3,env=prod"), ["pod-003", "pod-103", "pod-203"]);
+  assert.deepEqual(read("env=prod,app in (absent,missing)"), []);
+});
+
+test("multi-value label pages preserve encoded namespace order and old membership across writes", async () => {
+  const store = new MemoryObjectStore();
+  const make = (namespace: string, index: number, app: string) => {
+    const item = pod(index);
+    item.metadata.namespace = namespace;
+    item.metadata.labels = { app, tier: index === 44 ? "skip" : "web" };
+    return item;
+  };
+  try {
+    for (const namespace of ["a", "a-b"]) {
+      for (let i = 149; i >= 0; i--) {
+        await store.create(pods, make(namespace, i, ["", "api", "worker"][i % 40] ?? "other"));
+      }
+    }
+    const labelSelector = "app in (worker,,api,api),tier!=skip";
+    const options = { labelSelector, limit: 500 };
+    const original = await store.listPage(pods, undefined, options);
+    assert.equal(original.items[0]?.metadata.namespace, "a-b");
+    const snapshot = await store.openListSnapshot(pods, undefined, { labelSelector, limit: 3 });
+    const first = await store.listPage(pods, undefined, { labelSelector, limit: 2 });
+    assert.deepEqual(first.items, original.items.slice(0, 2));
+    assert.equal(first.more, true);
+    await store.delete(pods, "a-b", "pod-002");
+    await store.update(pods, make("a-b", 40, "other"));
+    await store.update(pods, make("a-b", 41, "worker"));
+    await store.update(pods, make("a", 39, "api"));
+    await store.update(pods, make("a", 44, "worker"));
+    await store.delete(pods, "a", "pod-122");
+    const collected: KubernetesObject[] = [];
+    for await (const batch of snapshot.pages) { collected.push(...batch); }
+    assert.deepEqual(collected, original.items);
+    const latest = (await store.listPage(pods, undefined, options)).items;
+    const current = (await store.list(pods)).items.filter(({ metadata }) =>
+      ["", "api", "worker"].includes(metadata.labels!.app!) && metadata.labels!.tier !== "skip");
+    assert.deepEqual(latest, current);
+    const paged = [...first.items];
+    while (paged.length < original.items.length) {
+      const { name, namespace } = paged.at(-1)!.metadata;
+      const page = await store.listPage(pods, undefined, {
+        labelSelector, limit: 3, revision: first.revision, after: { name: name!, namespace: namespace! },
+      });
+      assert.deepEqual(page.items, original.items.slice(paged.length, paged.length + 3));
+      paged.push(...page.items);
+      assert.equal(page.more, paged.length < original.items.length);
+    }
+    assert.deepEqual(paged, original.items);
   } finally { await store.close(); }
 });
 
