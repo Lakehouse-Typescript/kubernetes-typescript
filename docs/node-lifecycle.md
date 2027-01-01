@@ -82,9 +82,9 @@ The node exposes `/stats/summary` and the Prometheus `/metrics/resource` endpoin
 
 The control plane serves `metrics.k8s.io/v1` and `v1beta1` from these node samples. Discovery prefers `v1` at emulation version 1.37 and retains the beta version for existing clients.
 
-The Metrics API calculates CPU rates and windows from successive cumulative samples. A runtime rate is used while a second sample is unavailable. Container restarts and Node replacements start a new sample history.
+The Metrics API calculates CPU rates and windows from successive cumulative samples. The runtime rate applies until the second sample arrives. Container restarts and Node replacements start a new sample history.
 
-Node memory pressure and the stats summary use the same working set estimate. The node advertises each Linux huge page pool in capacity and allocatable resources, and reserves that memory from allocatable regular memory. The `HugepageAwareEviction` feature gate defaults to enabled in v1.37 and subtracts huge page capacity from available memory for eviction. The node falls back to OS memory measurements when procfs is unavailable.
+Node memory pressure and the stats summary use the same working set estimate. The node advertises each Linux huge page pool in capacity and allocatable resources, and reserves that memory from allocatable regular memory. The `HugepageAwareEviction` feature gate defaults to enabled in v1.37 and subtracts huge page capacity from available memory for eviction. The node falls back to OS memory measurements when access to procfs fails.
 
 ## Swap
 
@@ -176,7 +176,7 @@ cpuManagerPolicyOptions:
 
 `reservedSystemCPUs` replaces the CPU quantities in `systemReserved` and `kubeReserved`. Choose CPU IDs present on the node. The static policy requires a nonzero CPU reservation. To change the policy or online CPU set, drain the node and archive the checkpoint before restarting.
 
-The policy supports `full-pcpus-only`, `strict-cpu-reservation`, `prefer-align-cpus-by-uncorecache`, and `distribute-cpus-across-numa`. The last option is controlled by `CPUManagerPolicyBetaOptions`. The `align-by-socket` and `distribute-cpus-across-cores` options use `CPUManagerPolicyAlphaOptions`. Exclusive containers use their assigned CPU set without CFS quota by default. The node reconciles shared CPU sets at the configured interval.
+The policy supports `full-pcpus-only`, `strict-cpu-reservation`, `prefer-align-cpus-by-uncorecache`, and `distribute-cpus-across-numa`. The last option is controlled by `CPUManagerPolicyBetaOptions`. The `align-by-socket` and `distribute-cpus-across-cores` options use `CPUManagerPolicyAlphaOptions`. Exclusive containers use their assigned CPU set with CFS quota disabled by default. The node reconciles shared CPU sets at the configured interval.
 
 With `PodLevelResourceManagers` enabled, a Topology Manager policy other than `none`, and `topologyManagerScope: pod`, the node allocates a CPU pool for the Pod and partitions it among its containers. The static CPU policy reports in-place resize requests for Guaranteed Pods as infeasible.
 
@@ -275,7 +275,7 @@ When a Node stops reporting, the controller marks Ready and pressure conditions 
 
 The controller applies readiness NoExecute taints using zone health and a rate of 0.1 Nodes per second. A partially disrupted zone with at most 50 Nodes pauses these evictions. Larger partially disrupted zones use 0.01 Nodes per second. When every zone is fully disrupted, the controller removes its readiness NoExecute taints and pauses their eviction. A Node that changes between not-ready and unreachable gets the matching taint at once, outside the rate limit.
 
-Pod admission adds 300-second tolerations for the not-ready and unreachable taints when the Pod has no matching toleration. An explicit toleration can set a different duration or tolerate the taint indefinitely. The taint eviction controller tracks deadlines, cancels pending eviction when taints are removed, and records a DisruptionTarget condition before requesting graceful deletion.
+Pod admission adds 300-second tolerations for the not-ready and unreachable taints when the Pod omits a matching toleration. An explicit toleration can set a different duration or tolerate the taint indefinitely. The taint eviction controller tracks deadlines, cancels pending eviction when taints are removed, and records a DisruptionTarget condition before requesting graceful deletion.
 
 The label `node.kubernetes.io/exclude-disruption` excludes a Node from zone disruption calculations. Controllers run under the controller manager's leader Lease.
 
@@ -292,7 +292,7 @@ Pod updates can change container images, reduce active deadlines, add toleration
 
 Use `PATCH` or `PUT` on `pods/<name>/resize` to update CPU and memory requests and limits. Pod-level resizing is enabled by default in v1.36 and v1.37. Set `InPlacePodLevelResourcesVerticalScaling=false` in `KUBERNETES_FEATURE_GATES` to disable it on the control plane.
 
-The node advertises `InPlacePodLevelResourcesVerticalScaling` in `status.declaredFeatures`. Bound Pod updates to Pod-level resources require that declaration. Set `KUBERNETES_NODE_POD_LEVEL_RESIZE=false` to disable Pod-level resizing on a node. The scheduler accounts for requested, allocated, and reported resources while a resize is in progress. The node reports `PodResizePending` when capacity is unavailable and `PodResizeInProgress` while applying the change.
+The node advertises `InPlacePodLevelResourcesVerticalScaling` in `status.declaredFeatures`. Bound Pod updates to Pod-level resources require that declaration. Set `KUBERNETES_NODE_POD_LEVEL_RESIZE=false` to disable Pod-level resizing on a node. The scheduler accounts for requested, allocated, and reported resources while a resize is in progress. The node reports `PodResizePending` while waiting for capacity and `PodResizeInProgress` while applying the change.
 
 ## Container logs
 
@@ -347,7 +347,7 @@ With `RuntimeClassInImageCriApi` enabled, image operations include the RuntimeCl
 
 Set `readOnly: true` and `recursiveReadOnly: Enabled` to make a mount and its submounts read only. The selected runtime handler must advertise support through CRI. `IfPossible` uses recursive read only when the handler supports it and otherwise uses an ordinary read only mount. The container status reports the effective mode. Recursive read only requires private mount propagation.
 
-`subPathExpr` expands `$(VARIABLE)` references using the container environment. `$$` produces a literal dollar sign. The node reports a container configuration error when a referenced variable has no value.
+`subPathExpr` expands `$(VARIABLE)` references using the container environment. `$$` produces a literal dollar sign. The node reports a container configuration error when a referenced variable is unset or empty.
 
 The node creates missing subPath directories inside the volume using the volume root's permissions. Existing files and directories retain their permissions. The node resolves and pins each mount source within the volume.
 

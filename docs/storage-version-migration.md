@@ -29,7 +29,7 @@ the CRD generation still matches the one observed at the start. If the CRD
 changes during migration, create a new migration to record the latest version.
 
 The controller runs by default. Set `KUBERNETES_STORAGE_VERSION_MIGRATOR=false`
-to configure a cluster without it. Storage migrations also rewrite objects
+to disable the controller. Storage migrations also rewrite objects
 through the current encryption configuration.
 
 See [Kubernetes storage version migration](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/storage-version-migration/)

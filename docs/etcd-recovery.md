@@ -22,7 +22,7 @@ npm run backup -- verify --file /secure-backups/cluster-2026-12-15.db
 
 For token authentication, provide `ETCD_AUTH_TOKEN` through the environment. The token is sent as gRPC metadata. HTTPS uses the system trust store when `--ca` is omitted. The client certificate and key must be supplied together. Use `--timeout-ms` to adjust the default five-minute download deadline.
 
-The command streams the database to a private temporary file, verifies its SHA-256 checksum, and publishes it without replacing an existing backup. The destination filesystem must support hard links. The checksum detects accidental corruption. Protect backups and their storage with access controls and encryption. Keep the encryption-provider configuration, local encryption keys, KMS access, and required certificates available through a separate secure recovery process.
+The command streams the database to a private temporary file, verifies its SHA-256 checksum, and publishes it only at a new destination. Existing backups stay intact. The destination filesystem must support hard links. The checksum detects accidental corruption. Protect backups and their storage with access controls and encryption. Keep the encryption-provider configuration, local encryption keys, KMS access, and required certificates available through a separate secure recovery process.
 
 ## Restore into a new directory
 
@@ -43,9 +43,9 @@ For recovery details and version guidance, see the [etcd recovery guide](https:/
 
 ## Endpoint failures
 
-List every etcd member in `ETCD_ENDPOINTS`. The API server prefers members that answer and checks unavailable ones in the background. Every 30 seconds without other traffic, it also checks each member that serves a watch with a linearizable read. A member that is stopped, partitioned or without quorum fails that check within ten seconds, and its watches move to another member.
+List every etcd member in `ETCD_ENDPOINTS`. The API server prefers members that answer and checks unresponsive members in the background. During idle periods, it checks each member serving a watch with a linearizable read every 30 seconds. If the member stops, becomes partitioned or loses quorum, the check fails within ten seconds and its watches move to another member.
 
-Etcd watch streams stay open while resources are idle and close when the caller cancels. After an interruption, a watch resumes after the last event it delivered, without missing or repeating events. When compaction has removed those events, clients receive HTTP 410 and relist. Start etcd with `--watch-progress-notify-interval=60s` to keep quiet watches ahead of compaction and to send clients regular bookmarks. The etcd default is ten minutes, which is longer than the default compaction interval.
+Etcd watch streams stay open while resources are idle and close when the caller cancels. After an interruption, a watch resumes at the next event and delivers each event exactly once. When compaction has removed those events, clients receive HTTP 410 and relist. Start etcd with `--watch-progress-notify-interval=60s` to keep quiet watches ahead of compaction and to send clients regular bookmarks. The etcd default is ten minutes, which is longer than the default compaction interval.
 
 After a disconnect during a write, the API server reads the object back to check whether etcd applied the change. It retries only when it can guarantee a single application of the write. HTTP 504 indicates an uncertain outcome. Read the object before trying again.
 

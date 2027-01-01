@@ -55,14 +55,14 @@ default. Set `spec.allocateLoadBalancerNodePorts` to `false` to manage those
 ports explicitly. A LoadBalancer with `externalTrafficPolicy: Local` also
 receives a health check NodePort.
 
-Headless Services use `clusterIP: None`. When they have no selector, their
+Headless Services use `clusterIP: None`. For selectorless Services, the
 default IP family policy includes both families so they can represent
 externally managed endpoints. Selector-based headless Services follow the
 cluster's configured families.
 
 The API validates port names and protocols, selectors, address ranges, and
 type-specific fields after mutating admission. Changing a Service type clears
-unchanged fields that no longer apply, while explicit changes remain subject to
+unchanged fields specific to the previous type, while explicit changes remain subject to
 validation. LoadBalancer status accepts IPs and DNS hostnames through the
 `status` subresource.
 

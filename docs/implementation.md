@@ -92,7 +92,7 @@ alongside resource-fit weight 1. Explicit topology spread constraints filter
 `DoNotSchedule` skew and score `ScheduleAnyway` rules, honoring `minDomains`,
 `matchLabelKeys`, and node affinity and taint inclusion policies.
 
-Pods without explicit spread constraints use the default scheduler's hostname (`maxSkew:
+Pods that omit spread constraints use the default scheduler's hostname (`maxSkew:
 3`) and zone (`maxSkew: 5`) rules with selectors derived from matching Services and
 supported controller owners. Inter-pod affinity filters required co-location and
 anti-affinity across topology domains, enforces symmetric hard anti-affinity, allows the
@@ -153,8 +153,8 @@ internal and external traffic policies, and uses local serving endpoints during
 external-policy termination. EndpointSlice topology hints and `PreferSameZone` traffic
 distribution select same-zone endpoints when node and endpoint topology is available,
 with a cluster-wide fallback for partial topology hints. LoadBalancer source ranges
-filter LoadBalancer VIP traffic; NodePort traffic can be limited to configured
-destination CIDRs.
+filter LoadBalancer VIP traffic. Configure destination CIDRs to restrict
+NodePort traffic.
 
 For LoadBalancer Services using `externalTrafficPolicy: Local`, the proxy serves each
 `healthCheckNodePort` over HTTP at `/healthz`, returning success when local ready
@@ -195,8 +195,8 @@ removing its previous rules.
 ## Workload controllers
 
 The shared replica controller manages `apps/v1` ReplicaSets and `core/v1`
-ReplicationControllers. It claims matching orphan Pods, releases Pods that no longer
-match a selector, scales owned Pods to the desired replica count, honors Pod finalizers
+ReplicationControllers. It claims matching orphan Pods, releases Pods that fall outside
+the selector, scales owned Pods to the desired replica count, honors Pod finalizers
 during cleanup, and reports observed, fully labeled, ready, available, and terminating
 replica status.
 Scale-down groups sibling controllers and uses a bounded Pod label index to
@@ -240,7 +240,7 @@ when `PodLevelResources` is enabled, supported Pod level requests.
 
 Object and External `Value` targets use the count of running, ready Pods. The controller
 can scale using available metrics when another source fails, and holds a scale down
-while a source is unavailable. `HPAScaleToZero` is enabled by default at feature gate
+during a source outage. `HPAScaleToZero` is enabled by default at feature gate
 version 1.37. With the gate enabled, the `ScaledToZero` condition allows the controller
 to resume a workload it scaled to zero.
 
@@ -296,8 +296,8 @@ scheduling.
 
 `KUBERNETES_FEATURE_GATE_VERSION` selects the gate lifecycle table for `1.35`, `1.36`,
 or `1.37` and defaults to `1.37`. This setting applies to gate evaluation. The served
-API baseline remains v1.37. Gates unavailable at the selected version and missing
-dependencies are reported at startup.
+API baseline remains v1.37. Startup checks identify gates outside the selected version
+and list any required dependencies that are missing.
 
 Set `KUBERNETES_GENERIC_WORKLOAD=true` on each control-plane instance to enable group
 scheduling. Serve the Workload and PodGroup APIs with
@@ -369,8 +369,8 @@ Pod CPU, memory, ephemeral storage and hugepages, PVC storage requests globally 
 StorageClass, Service NodePort and LoadBalancer use, and DRA device requests by
 DeviceClass and extended-resource name. DRA `ExactCount`, `All`, and `FirstAvailable`
 requests contribute their conservative requested-device totals, while generated Pod
-claims are deduplicated against the Pod's extended-resource requests. Claims without an
-explicit StorageClass are accounted against the active default class. Pod quota scopes
+claims are deduplicated against the Pod's extended-resource requests. Claims that omit
+the StorageClass count toward the active default class. Pod quota scopes
 and priority-class selectors are evaluated during usage accounting.
 Each namespace reads the resource types its quotas track. Usage watches follow active
 quota specifications and request a fresh reconciliation when they open.

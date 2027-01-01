@@ -70,7 +70,7 @@ publish an empty inventory, or `-1` to report every image.
 `PodTopologySpread` accepts `defaultingType: System` or
 `defaultingType: List` with `defaultConstraints`. The scheduler derives
 selectors for these constraints from matching Services and controller owners.
-An empty list selects no default constraints.
+An empty list disables the default constraints.
 
  `InterPodAffinity` accepts `hardPodAffinityWeight` and
 `ignorePreferredTermsOfExistingPods`. `VolumeBinding` accepts
@@ -103,16 +103,17 @@ filters can use that change. A change to the Pod itself also wakes it.
 Retry delays grow exponentially from `podInitialBackoffSeconds` to
 `podMaxBackoffSeconds`. The queue periodically flushes waiting Pods after five
 minutes, and a watch reconnect wakes all waiting Pods. Extender failures and
-failures without a recorded filter use a conservative retry path.
+failures with an unspecified filter use a conservative retry path.
 
 The scheduler publishes `Scheduled` and `FailedScheduling` Events for each
 Pod, and a `Preempted` Event for each victim. Failed placement messages summarize the rejecting filters and resource
 requests. Repeated occurrences are grouped into an Event series, available
 through the core/v1 and events.k8s.io/v1 APIs.
 
-Pods without unbound volumes or device claims are bound in the background, up
-to 16 at a time, while the next Pods are scheduled. If a binding fails, the Pod
-gives its room back and retries. A Pod with a higher priority that arrives
+The scheduler binds up to 16 Pods in the background while scheduling the next
+Pods. This applies when both the pending volume and device claim lists are
+empty. If a binding fails, the scheduler releases the reserved capacity and
+retries. A Pod with a higher priority that arrives
 during a pass goes before the remaining Pods.
 
 Group placement evaluates members together and records their combined filter
@@ -151,7 +152,7 @@ refreshed after five minutes.
 The optional `leaderElection` section sets `leaderElect`, `resourceLock`,
 `resourceName`, `resourceNamespace`, `leaseDuration`, `renewDeadline`, and
 `retryPeriod` for the scheduler. Lease locks use `resourceLock: leases`.
-A scheduler that loses its lease or stops starts no further API writes.
+The scheduler stops initiating API writes as soon as it loses its lease or stops.
 The section's settings take precedence over the corresponding
 `KUBERNETES_LEADER_ELECTION` environment settings. Other components continue
 to use the environment settings.
@@ -185,10 +186,10 @@ extenders:
 
 An extender with `managedResources` receives Pods requesting at least one of
 those resources. `ignoredByScheduler` delegates the corresponding resource fit
-check to the extender. Without managed resources, the extender receives every
-Pod. Set `ignorable` to allow scheduling to continue when its filter or
-preemption endpoint is unavailable. Prioritization continues with the other
-scores when an endpoint is unavailable.
+check to the extender. An empty managed resource list sends every Pod to
+the extender. Set `ignorable` to allow scheduling to continue during a filter or
+preemption endpoint outage. Prioritization uses the remaining scores during
+an endpoint outage.
 
 With `nodeCacheCapable` enabled, the protocol sends node names and Pod UIDs
 for preemption. Otherwise, it sends Node and Pod objects. Set `bindVerb` when

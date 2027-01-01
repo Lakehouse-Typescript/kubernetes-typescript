@@ -63,9 +63,9 @@ The selected path reads and selects the snapshot, then releases the items.
 
 | Approach | Cold CPU | Warm CPU | Memory | Compatibility | Maintenance | Overall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read and select without rendering | 98 | 98 | 95 | 99 | 90 | 96.9 |
+| Read and select only | 98 | 98 | 95 | 99 | 90 | 96.9 |
 | Return after opening the snapshot | 100 | 100 | 100 | 65 | 85 | 92.3 |
-| Read and render without serialization | 82 | 83 | 83 | 99 | 94 | 86.5 |
+| Read and render only | 82 | 83 | 83 | 99 | 94 | 86.5 |
 | Read and serialize the response | 50 | 55 | 55 | 100 | 100 | 65.0 |
 
 For three concurrent lists of 12,000 ConfigMaps, full JSON HEAD CPU fell from
@@ -664,7 +664,7 @@ The one-second check cadence remains unchanged.
 | Schedule every check in a deadline heap | 94 | 99 | 94 | 95 | 65 | 93.8 |
 | Build status lists for every Pod | 95 | 60 | 65 | 100 | 98 | 80.2 |
 
-Across 10,000 Pods with four containers and no probes, median CPU for 30 scans
+Across 10,000 Pods with four containers and probes disabled, median CPU for 30 scans
 fell from 1,179 ms to 132 ms and peak RSS fell from 170 MiB to 133 MiB.
 With one probe per Pod, median CPU fell from 579 ms to 248 ms. Three runs
 were interleaved for each revision and workload.
@@ -1123,8 +1123,8 @@ simulated latency, elapsed time fell from 171 ms to 65 ms.
 ## Scheduler local-cache bursts
 
 The scheduler reads up to 128 changed Pod versions from the local collection
-cache. A missing version or a larger burst uses a full list. Stores without a
-local version cache retain the 16-read limit.
+cache. A missing version or a larger burst uses a full list. Stores with local version
+caching disabled retain the 16-read limit.
 
 The estimates weight CPU at 40%, memory at 20%, compatibility at 25% and
 maintenance at 15%.
@@ -1139,7 +1139,7 @@ Three interleaved compiled pairs with 24 changes per cycle reduced median CPU
 from 1,242 ms to 197 ms for 10,000 Pods over ten cycles. Median snapshot time
 fell from 85.16 ms to 9.13 ms, and peak RSS moved from 435 MiB to 376 MiB.
 For 5,000 Pods, median CPU moved from 641 ms to 102 ms. The collection cache
-served both paths without backing reads. Host load varied across the runs.
+served both paths entirely from memory. Host load varied across the runs.
 
 ## Scheduler unchanged collections
 
@@ -1163,9 +1163,9 @@ events may share a storage revision, so the local token changes for each event.
 
 ## Scheduler candidate checks
 
-Dynamic allocation skips extended-resource discovery when no matching classes
-exist. Volume limits validate claims directly when a node has no CSI limits or
-missing-driver checks. Node capacity and zone order are reused within a
+Dynamic allocation skips extended-resource discovery when the set of matching classes
+is empty. Volume limits validate claims directly when both CSI limits and
+missing-driver checks are absent on the node. Node capacity and zone order are reused within a
 scheduling snapshot.
 
 The estimates weight CPU at 55%, compatibility at 25%, memory at 10% and
@@ -1290,7 +1290,7 @@ load varied across the runs.
 ## Pod binding copies
 
 Binding copies the Pod once and updates its copied spec and status. Dry runs
-validate the request and return the binding without copying the Pod.
+validate the request and return the binding, leaving the original Pod in place.
 
 The estimates weight CPU at 50%, correctness at 30%, memory at 10% and
 maintenance at 10%.
@@ -1327,7 +1327,7 @@ binding time from 2.15 ms to 1.49 ms. All five pairs used less CPU with the
 snapshot index. Host load varied across runs.
 
 Five interleaved candidate pairs across 200 nodes and 10,000 assigned Pods
-reduced median CPU from 370 ms to 323 ms without nominations and from 393 ms
+reduced median CPU from 370 ms to 323 ms with zero nominations and from 393 ms
 to 370 ms with 20 lower-priority nominations. Candidate signatures matched.
 
 ## Scheduler topology counts
@@ -1485,7 +1485,7 @@ from 374 ms to 328 ms for ReadWriteOncePod. Assignment signatures matched.
 
 Status updates skip ownership traversal of fields reset by the subresource.
 Normalization also avoids copying objects that it already clones, and schema
-references without escapes use a direct name lookup.
+references with plain names use a direct lookup.
 
 The estimates weight CPU at 50%, correctness at 30%, memory at 10% and
 maintenance at 10%.
@@ -1529,7 +1529,7 @@ maintenance at 10%.
 Five interleaved compiled HTTP runs used 300 updates, 64 Pods, eight clients
 and 64 environment variables per container. Median CPU moved from 2,841 ms
 to 2,444 ms with existing managed fields and from 1,375 ms to 1,108 ms
-without them. Median elapsed time moved from 2,486 ms to 2,112 ms and from
+for unmanaged fields. Median elapsed time moved from 2,486 ms to 2,112 ms and from
 1,087 ms to 835 ms, respectively. Response signatures matched.
 
 The comparison also covered 500 mixed patch requests and 12 stored metadata
@@ -1547,13 +1547,13 @@ maintenance at 10%.
 | Approach | CPU | Correctness | Memory | Maintenance | Overall |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Preserve the canonical reset subtree | 97 | 100 | 95 | 88 | 96.8 |
-| Preserve historical fields without canonicalization | 99 | 75 | 98 | 90 | 90.8 |
+| Preserve historical fields as stored | 99 | 75 | 98 | 90 | 90.8 |
 | Flatten and rebuild every ownership path | 80 | 100 | 90 | 100 | 89.0 |
 | Cache ownership across requests | 99 | 85 | 75 | 65 | 89.0 |
 
 Five interleaved compiled HTTP pairs used 300 updates, 64 Pods and eight
 clients. With existing managed fields, median CPU moved from 2,077 ms to
-1,652 ms and p95 latency from 53 ms to 41 ms. Without existing managed fields,
+1,652 ms and p95 latency from 53 ms to 41 ms. For unmanaged fields,
 median CPU moved from 1,029 ms to 1,042 ms. Response signatures matched.
 15,000 seeded ownership comparisons also matched, including malformed entries.
 
@@ -1578,7 +1578,7 @@ For 500 copies of a Pod with managed fields and 64 environment variables per
 container, median CPU was 410 ms with the native clone and 226 ms with the
 shared copy. Five interleaved HTTP pairs used 300 updates and eight clients.
 Median CPU moved from 10,901 ms to 7,841 ms with managed fields and from
-1,519 ms to 1,264 ms without them. Response signatures matched. Managed-field
+1,519 ms to 1,264 ms for unmanaged fields. Response signatures matched. Managed-field
 timings varied substantially with host load.
 
 Bulk property descriptors took 80 ms for 500 unmanaged copies and 219 ms for
@@ -1642,7 +1642,7 @@ maintenance at 10%.
 
 Five interleaved rounds of 500 patches used three containers and 64 environment
 variables per container. Median CPU moved from 365 ms to 242 ms with managed
-fields and from 108 ms to 9 ms without them. Result signatures matched.
+fields and from 108 ms to 9 ms for unmanaged fields. Result signatures matched.
 The general tree rewrite improved nested patches and increased CPU for empty
 and label patches. The HTTP comparison covered 512 requests.
 

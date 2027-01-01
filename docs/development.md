@@ -1,6 +1,6 @@
 # Local development
 
-Use Node.js 22.13.0 or newer and npm. The standard checks run without a cluster
+Use Node.js 22.13.0 or newer and npm. The standard checks run locally, independently of a cluster
 or an etcd service.
 
 ## Standard checks

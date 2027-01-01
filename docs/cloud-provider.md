@@ -14,7 +14,7 @@ To allocate Node Pod CIDRs, set `KUBERNETES_NODE_CIDR_ALLOCATION=true` and `KUBE
 
 ## Adapter protocol
 
-The socket serves HTTP POST requests with JSON bodies. Restrict socket access to the controller process. Successful responses use `{"result": ...}`. Operations without a return value use `{"result": null}`. Errors use `{"error":{"code":"...","message":"..."}}`. Requests time out after 30 seconds.
+The socket serves HTTP POST requests with JSON bodies. Restrict socket access to the controller process. Successful responses use `{"result": ...}`. Operations that return void use `{"result": null}`. Errors use `{"error":{"code":"...","message":"..."}}`. Requests time out after 30 seconds.
 
 | Path | Request fields | Result |
 | --- | --- | --- |

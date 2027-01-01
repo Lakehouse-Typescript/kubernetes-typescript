@@ -40,13 +40,13 @@ On this page
 - [Service endpoint latency](#service-endpoint-latency)
 - [Upstream conformance suite](#upstream-conformance-suite)
 
-The API server's `/version` response accepts `KUBERNETES_GIT_COMMIT`, `KUBERNETES_GIT_TREE_STATE`, and `KUBERNETES_BUILD_DATE` for build provenance. The commit defaults to an all-zero object ID and the tree state to `unknown` for source trees without supplied build metadata.
+The API server's `/version` response accepts `KUBERNETES_GIT_COMMIT`, `KUBERNETES_GIT_TREE_STATE`, and `KUBERNETES_BUILD_DATE` for build provenance. The commit defaults to an all-zero object ID and the tree state to `unknown` when the source tree omits build metadata.
 
 ## Isolated control-plane checks
 
 Run `npm run test:conformance` to exercise the API server, scheduler, Deployment, ReplicaSet, Job, Service endpoint, and garbage collection controllers together. The test uses a temporary in-memory cluster and simulates node readiness and Pod status. It also runs with `npm test`.
 
-The regular suite also exercises Pod reconciliation over CRI gRPC and the Kubernetes API, including startup, in-place resource updates, and cleanup. This check uses a simulated runtime and requires no container privileges.
+The regular suite also exercises Pod reconciliation over CRI gRPC and the Kubernetes API, including startup, in-place resource updates, and cleanup. This check uses a simulated runtime and runs with ordinary user privileges.
 
 ## Real CRI smoke check
 

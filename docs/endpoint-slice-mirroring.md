@@ -2,7 +2,7 @@
 
 The controller manager mirrors manually maintained core `Endpoints` into
 `discovery.k8s.io/v1` EndpointSlices when a Service with the same name and
-namespace has no selector. Consumers can use the resulting slices for Service
+namespace omits its selector. Consumers can use the resulting slices for Service
 discovery and traffic routing.
 
 Each slice groups addresses by IP family and port set. The controller carries

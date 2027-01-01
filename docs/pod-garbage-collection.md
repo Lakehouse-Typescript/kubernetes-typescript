@@ -7,7 +7,7 @@ The controller manager checks Pods every 20 seconds. It collects:
 - Terminating Pods on Nodes in a non-ready state that carry the
   `node.kubernetes.io/out-of-service` taint.
 - Pods assigned to a Node that remains absent for 40 seconds.
-- Terminating Pods that have not been assigned to a Node.
+- Terminating Pods awaiting Node assignment.
 
 The collector marks active Pods as failed before requesting deletion.
 Orphaned Pods also receive a `DisruptionTarget` condition. Pod finalizers
@@ -15,7 +15,7 @@ continue to govern deletion.
 
 The terminal Pod threshold defaults to 12,500. Set
 `KUBERNETES_TERMINATED_POD_GC_THRESHOLD` to another nonnegative integer.
-Set it to zero to collect the other categories without a terminal Pod limit.
+Set it to zero to collect the other categories and disable the terminal Pod limit.
 
 The controller manager's `/metrics` endpoint exposes
 `pod_gc_collector_force_delete_pods_total` and

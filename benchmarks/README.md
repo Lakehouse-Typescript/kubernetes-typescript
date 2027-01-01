@@ -52,7 +52,7 @@ and cumulative memory watch metrics. Increase `--cycles` for a local soak.
 The store retains up to 100,000 changes within its default history byte
 budget.
 
-Measure HTTP Pod status updates with or without existing field ownership.
+Measure HTTP Pod status updates for both managed and unmanaged fields.
 
 ```sh
 node --expose-gc --import tsx benchmarks/api-status-updates.mjs --updates 200 --pods 64 --env 32 --clients 8
@@ -193,7 +193,7 @@ The aggregation benchmark merges versioned OpenAPI documents. Add `--conflict`
 to measure component renaming. Peak RSS includes document construction.
 
 The normalization benchmark measures ConfigMap writes with configurable managed
-fields. Add `--skip-schema` to measure normalization without schema validation.
+fields. Add `--skip-schema` to measure normalization alone.
 
 The JSON timestamp benchmark measures cold initialization and per-item processing.
 Use `--kind Pod|ConfigMap|Event` and `--build /path/to/project` to select the workload

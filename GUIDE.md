@@ -117,7 +117,7 @@ console.log(saved.metadata.resourceVersion);
 ### List large collections
 
 Use `listPages()` to read a snapshot one page at a time. This example counts
-running Pods without keeping the entire list in memory.
+running Pods while keeping a single page in memory.
 
 ```ts
 import { KubernetesApiClient } from "kubernetes-typescript/client";
@@ -178,7 +178,7 @@ Keep the name, namespace, operation ID and intended fields together across retri
 2. If the operation ID and intended fields match, record the returned UID and
    resource version. Treat a different operation or payload as a conflict.
 3. For a 404, retry the same named create with bounded backoff when recreation
-   is safe. For an unavailable API, keep the operation pending and read again.
+   is safe. During an API outage, keep the operation pending and read again.
 4. For an update, read the latest object and compare the desired state before
    submitting a change with its current `metadata.resourceVersion`.
 
@@ -211,12 +211,12 @@ each service with environment variables described in the guides.
 
 Start with the [guide index](docs/index.md) or open a topic directly:
 
-- [Cluster operations](docs/operations.md) — start and configure services.
-- [Cluster configuration](docs/cluster-configuration.md) — set API behavior,
+- [Cluster operations](docs/operations.md) · start and configure services.
+- [Cluster configuration](docs/cluster-configuration.md) · set API behavior,
   storage, and node options.
-- [Architecture](docs/architecture.md) — understand the main components.
-- [Current implementation](docs/implementation.md) — see implemented behavior.
-- [Roadmap](ROADMAP.md) — review planned work.
+- [Architecture](docs/architecture.md) · understand the main components.
+- [Current implementation](docs/implementation.md) · see implemented behavior.
+- [Roadmap](ROADMAP.md) · review planned work.
 
 ## Recover a slow watch
 

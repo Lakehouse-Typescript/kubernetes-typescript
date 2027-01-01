@@ -171,7 +171,7 @@ data:
 Set `KUBERNETES_NODE_DNS_POD_MODE` to `verified` to resolve Pod records against their
 current addresses, or `insecure` to resolve address-encoded names in existing
 namespaces. The default is `disabled`. Set `KUBERNETES_NODE_DNS_ENDPOINT_POD_NAMES=true`
-to use Pod names for headless Service endpoints without explicit hostnames. Forwarding
+to use Pod names when headless Service endpoints omit hostnames. Forwarding
 retries alternate resolvers and uses TCP when a UDP response is truncated.
 
 DNS forwarding accepts requests from current Pod IPs and optional trusted client CIDRs.
@@ -194,7 +194,7 @@ healthy resolvers while it recovers.
 `KUBERNETES_NODE_SECCOMP_PROFILE_DIRECTORY` selects where the node resolves
 `seccompProfile.type: Localhost` profiles; the default is a `seccomp` directory beside
 the Pod data directory. Set `KUBERNETES_NODE_SECCOMP_DEFAULT=true` to apply
-`RuntimeDefault` to containers without an explicit Pod or container profile.
+`RuntimeDefault` when both the Pod and container omit a profile.
 
 Runtime options include `KUBERNETES_RUNTIME_ENDPOINT`, `KUBERNETES_IMAGE_ENDPOINT`,
 `KUBERNETES_CLUSTER_DOMAIN`, `KUBERNETES_NODE_RESOLV_CONF`,
@@ -255,7 +255,7 @@ PersistentVolumes, calls `ControllerPublishVolume` and `ControllerUnpublishVolum
 configured drivers, and protects attached volumes until their attachments are removed.
 Set `KUBERNETES_CSI_CONTROLLER_ENDPOINTS` to a JSON object mapping CSI driver names to
 Unix socket paths, for example `{"csi.example.com":"/run/csi/controller.sock"}`. Drivers
-without a mapped endpoint publish their `VolumeAttachment` objects for a standard
+outside that mapping publish their `VolumeAttachment` objects for a standard
 external-attacher to reconcile.
 
 For StorageClasses whose `provisioner` matches a mapped CSI endpoint, the cluster
@@ -264,7 +264,7 @@ modes, filesystem or block mode, StorageClass parameters and secrets, and CSI to
 constraints. `WaitForFirstConsumer` provisioning uses the scheduler's selected node.
 Created CSI PersistentVolumes record topology affinity and operation-specific Secret
 references. The configured manager owns provisioning for mapped drivers; standard
-external provisioners continue to handle drivers without a mapped endpoint. A `Delete`
+external provisioners continue to handle drivers outside that mapping. A `Delete`
 reclaim policy calls `DeleteVolume` after the claim is released and attachments are
 removed, while `Retain` preserves the backend volume for recovery.
 
@@ -412,7 +412,7 @@ in `kube-system`, with leader election enabled by default. Each API server remai
 available while its scheduler and controllers run only on the current leader. The
 defaults match Kubernetes v1.37: a 15-second lease duration, a 10-second renewal
 deadline, and a 2-second retry interval. Set `KUBERNETES_LEADER_ELECTION=false` to run
-as a single reconciler without Lease coordination.
+as a single reconciler with Lease coordination disabled.
 `KUBERNETES_LEADER_ELECTION_NAMESPACE`,
 `KUBERNETES_LEADER_ELECTION_LEASE_DURATION_SECONDS`,
 `KUBERNETES_LEADER_ELECTION_RENEW_DEADLINE_SECONDS`, and
@@ -427,7 +427,7 @@ The [Pod garbage collection guide](pod-garbage-collection.md) describes cleanup 
 and the terminal Pod threshold.
 
 The [EndpointSlice mirroring guide](endpoint-slice-mirroring.md) describes discovery for
-Services without selectors.
+selectorless Services.
 
 The scheduler and controller manager serve HTTPS health and metrics endpoints on
 `127.0.0.1:10259` and `127.0.0.1:10257`. The `/healthz` and `/readyz` checks include
@@ -438,7 +438,7 @@ authentication and RBAC rules. Set `KUBERNETES_COMPONENT_BIND`,
 change the listeners; port `0` disables a listener. Set
 `KUBERNETES_COMPONENT_TLS_CERT_FILE` and `KUBERNETES_COMPONENT_TLS_KEY_FILE` together to
 supply a certificate. The listeners otherwise use the API server's TLS pair or generate
-an in-memory certificate when no pair is configured.
+an in-memory certificate when the TLS pair is unset.
 
 Lease acquisition and release of leadership produce `LeaderElection` Events on the
 Lease. If renewal reaches its deadline, the component stops its work and waits for it to
@@ -463,7 +463,7 @@ The API server's `/healthz`, `/livez`, and `/readyz` endpoints list their checks
 `?verbose`, skip a check with `?exclude=<name>`, and serve each check under its own path,
 such as `/readyz/etcd`.
 
-Graceful API shutdown marks `/readyz` unavailable immediately and waits
+On graceful shutdown, the API server sets `/readyz` to an unhealthy status immediately and waits
 `KUBERNETES_SHUTDOWN_DELAY_MS` (default `0`) for traffic managers to observe readiness.
 Set `KUBERNETES_SHUTDOWN_SEND_RETRY_AFTER=true` to keep the listener available while
 ordinary requests drain; new requests receive `429` with `Retry-After: 1` and
@@ -472,7 +472,7 @@ ordinary requests drain; new requests receive `429` with `Retry-After: 1` and
 `60000`), bounded by `KUBERNETES_SHUTDOWN_GRACE_PERIOD_MS` (default `30000`). The server
 closes remaining connections when the grace deadline expires.
 If cleanup remains pending five seconds after the delay and grace period, storage is
-closed. The process exits with status 1 if cleanup still has not finished after another
+closed. The process exits with status 1 if cleanup remains pending after a further
 five seconds.
 
 ## API security and auditing
@@ -632,8 +632,8 @@ secrets when the Pod has none. Configure `KUBERNETES_ROOT_CA_FILE` with the PEM 
 bundle used to verify the API server. The root CA publisher maintains the
 `kube-root-ca.crt` ConfigMap in each active namespace. Configure the signing key and
 issuer below to issue the projected tokens.
-When the CA file is configured, it must contain a PEM certificate bundle. With
-no CA file configured, existing root CA ConfigMaps remain under their current management.
+When the CA file is configured, it must contain a PEM certificate bundle. When
+the CA file is unset, existing root CA ConfigMaps stay under their current management.
 The service account controller creates and restores the `default` account in active
 namespaces. The cluster entrypoint runs this controller with the controller manager.
 Embedded API servers run it locally by default. Set `embeddedServiceAccountController`

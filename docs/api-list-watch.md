@@ -8,8 +8,8 @@ long a snapshot remains available.
 
 Use `resourceVersionMatch=Exact` with a nonzero resource version to read a
 historical snapshot. `NotOlderThan` returns a snapshot at least as recent as
-the requested version. A paginated list with a nonzero resource version and no
-match option uses the exact version. A compacted snapshot returns HTTP 410
+the requested version. For a paginated list with a nonzero resource version,
+the match option defaults to the exact version. A compacted snapshot returns HTTP 410
 with a replacement continuation token for resuming at the latest version.
 Start a new list when a single consistent snapshot is required.
 
@@ -22,11 +22,11 @@ Watches accept `sendInitialEvents=true` with
 `ADDED` events. With `allowWatchBookmarks=true`, the initial completion
 bookmark carries the `k8s.io/initial-events-end` annotation. Later bookmarks
 carry storage progress in stream order. Their timing depends on the storage
-backend. Set `sendInitialEvents=false` to start watching without an initial
-list, including when the resource version is empty or zero.
+backend. Set `sendInitialEvents=false` to skip the initial list and start
+watching directly, including when the resource version is empty or zero.
 
-An update that changes nothing returns the stored object with its current
-resource version. It sends no watch event. An object encrypted with an old key
+An update that preserves all field values returns the stored object and
+its current version. The watch stream stays unchanged. An object encrypted with an old key
 is still rewritten, so replacing Secrets with themselves completes a key
 rotation. Objects larger than the etcd request limit, 1.5 MiB by default, are
 rejected with HTTP 413.
@@ -80,7 +80,7 @@ pages. The client manages continuation tokens and resource versions.
   Replace the whole cache, even when the array is empty.
 - `ADDED`, `MODIFIED` and `DELETED` carry an `object`. Update or remove it by
   key. Include the namespace in the key for a cross-namespace cache.
-- `BOOKMARK` reports progress without changing the cache.
+- `BOOKMARK` reports progress and preserves the cache.
 
 Each event includes a `resourceVersion`. Several changes can share one
 version. Reconnects can replay those changes, so applying one twice must
@@ -118,9 +118,9 @@ For the lower-level `watch()` method, set `replayLastRevision: true` and pass
 a starting resource version to opt in.
 
 The client retries watch interruptions, HTTP 429 and server errors with
-backoff. It accepts a complete final event without a newline. If the stream
-ends partway through a JSON object, it reconnects without advancing the
-version for that object. A malformed newline-terminated event raises an error.
+backoff. The newline after a complete final event is optional. If the stream
+ends partway through a JSON object, the client reconnects at the last
+complete event’s version. A malformed newline-terminated event raises an error.
 Aborting the signal discards unread events, including those already buffered.
 
 A watch can return HTTP 410 when its starting version has expired. During
