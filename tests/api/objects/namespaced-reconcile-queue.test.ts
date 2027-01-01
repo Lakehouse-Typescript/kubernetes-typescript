@@ -110,3 +110,18 @@ test("targeted changes coalesce and full requests take precedence in either orde
   assert.deepEqual(passes, [["one", ["a", "b"]], ["two", undefined], ["three", undefined]]);
   stop.abort();
 });
+
+test("a full pass preserves changes received while a namespace is backing off", async () => {
+  const versions: number[] = [];
+  let version = 1;
+  const queue = new NamespacedReconcileQueue(new AbortController().signal, async (namespace) => {
+    versions.push(version);
+    if (versions.length === 1) throw new Error("retry");
+    if (namespace === undefined) {
+      version++;
+      void queue.request("a");
+    }
+  }, () => { void queue.request(); });
+  await queue.request("a");
+  assert.deepEqual(versions, [1, 1, 2]);
+});

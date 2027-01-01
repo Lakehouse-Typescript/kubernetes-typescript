@@ -1,5 +1,7 @@
 # NetworkPolicy API
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 NetworkPolicy resources select Pods in their namespace and define allowed
 ingress and egress traffic. An empty Pod selector selects all Pods in the
 namespace. When `policyTypes` is omitted, the API defaults it to `Ingress`

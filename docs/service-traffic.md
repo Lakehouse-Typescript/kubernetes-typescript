@@ -1,5 +1,7 @@
 # Service traffic distribution
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Set a Service's `spec.trafficDistribution` to `PreferSameZone` or
 `PreferSameNode` to publish topology hints on ready EndpointSlice entries.
 `PreferClose` uses the same zone hints. The proxy chooses node hints when

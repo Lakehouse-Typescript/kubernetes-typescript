@@ -1,5 +1,7 @@
 # Ingress admission
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API server assigns the default IngressClass to new Ingress resources when
 `spec.ingressClassName` and the legacy class annotation are both absent. An
 IngressClass becomes the default by setting

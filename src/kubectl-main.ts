@@ -37,8 +37,8 @@ Options
   -n, --namespace  Namespace (default: default)
   -f, --filename    YAML or JSON file, or - for stdin
   -o, --output      json or yaml (default: yaml)
-  -h, --help        Show help
-  --version         Print the version
+  -h, --help        Show this help
+  --version         Print the installed version
 
 Examples:
   ${cliName} get pods --namespace default --output json
@@ -137,16 +137,25 @@ async function main(): Promise<void> {
     if (!resource && !(command === "delete" && values.filename)) throw new Error("A resource is required");
     if (resource) {
       if (args.length > 2 || (command !== "get" && !name)) throw new Error("Specify one resource and name");
-      const path = pathFor(await resolveResource(resource), name);
+      const resolved = await resolveResource(resource);
+      const path = pathFor(resolved, name);
       if (command === "get") { print(await client.get(path)); return; }
       if (command === "delete") { print(await client.delete(path)); return; }
       const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
         const object = await client.get<{ metadata?: { generation?: number }; spec?: { replicas?: number };
-          status?: { observedGeneration?: number; updatedReplicas?: number; availableReplicas?: number } }>(path);
+          status?: { observedGeneration?: number; replicas?: number; updatedReplicas?: number; availableReplicas?: number;
+            conditions?: { type: string; reason?: string }[] } }>(path);
         const desired = object.spec?.replicas ?? 1;
-        if ((object.status?.observedGeneration ?? 0) >= (object.metadata?.generation ?? 1) &&
-          (object.status?.updatedReplicas ?? 0) >= desired && (object.status?.availableReplicas ?? 0) >= desired) {
+        const observed = (object.status?.observedGeneration ?? 0) >= (object.metadata?.generation ?? 1);
+        const updated = object.status?.updatedReplicas ?? 0;
+        const deployment = resolved.resource.kind === "Deployment";
+        if (deployment && observed && object.status?.conditions?.some((condition) =>
+          condition.type === "Progressing" && condition.reason === "ProgressDeadlineExceeded")) {
+          throw new Error("Deployment exceeded its progress deadline");
+        }
+        if (observed && updated >= desired && (!deployment || (object.status?.replicas ?? 0) <= updated) &&
+          (object.status?.availableReplicas ?? 0) >= (deployment ? updated : desired)) {
           process.stdout.write("Rollout completed\n"); return;
         }
         await delay(500);

@@ -1,5 +1,7 @@
 # Cluster configuration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 On this page
 
 - [API behavior](#api-behavior)

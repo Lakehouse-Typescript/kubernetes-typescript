@@ -1,5 +1,7 @@
 # Coordinated leader election
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Coordinated leader election lets scheduler and controller manager replicas
 select a leader by emulation version. The API server runs the election
 controller and the replicas maintain their own LeaseCandidates.

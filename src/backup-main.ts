@@ -11,7 +11,7 @@ const usage = `Usage:
 
 Options:
   -h, --help  Show this help
-  --version   Print the version
+  --version   Print the installed version
 
 Set ETCD_AUTH_TOKEN for an authenticated etcd endpoint.
 Restore creates a new data directory and requires etcdutl on PATH or --etcdutl.

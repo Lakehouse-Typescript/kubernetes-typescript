@@ -1,5 +1,9 @@
 # Etcd backup and recovery
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[History compaction](#history-compaction) · [Save and verify](#save-and-verify) · [Restore into a new directory](#restore-into-a-new-directory) · [Endpoint failures](#endpoint-failures) · [Reconciling an uncertain write](#reconciling-an-uncertain-write)
+
 ## History compaction
 
 The API server coordinates history compaction through etcd’s `compact_rev_key` and retains approximately five minutes of revisions by default. Set `ETCD_COMPACTION_INTERVAL_MS` to change the interval or to `0` to let the etcd operator manage compaction. Compaction applies to the entire etcd database. Use a dedicated etcd cluster or coordinate the policy with its operator.

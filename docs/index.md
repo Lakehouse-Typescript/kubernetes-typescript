@@ -1,5 +1,7 @@
 # Guides
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use these guides to start the cluster, configure its services, and understand its
 Kubernetes API behavior.
 

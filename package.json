@@ -74,6 +74,11 @@
     "LICENSE"
   ],
   "scripts": {
+    "cli": "node bin/kubernetes-typescript.js",
+    "cli:kubectl": "node bin/kubectl-typescript.js",
+    "cli:kubernetes-typescript-node": "node bin/kubernetes-typescript-node.js",
+    "cli:kubernetes-typescript-proxy": "node bin/kubernetes-typescript-proxy.js",
+    "cli:kubernetes-typescript-backup": "node bin/kubernetes-typescript-backup.js",
     "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
     "prepack": "npm run build -- --sourceMap false",
     "start": "node dist/cli.js",

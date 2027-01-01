@@ -1,5 +1,7 @@
 # Service address allocation
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API server creates the default `kubernetes` ServiceCIDR from the configured
 Service ranges. Additional `networking.k8s.io/v1` ServiceCIDRs can supply
 addresses for the cluster's configured IP families. The ServiceCIDR controller

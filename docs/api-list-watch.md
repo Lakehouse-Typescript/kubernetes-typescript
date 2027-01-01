@@ -1,5 +1,9 @@
 # API lists and watches
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Embedded storage and client transport](#embedded-storage-and-client-transport) · [Keeping a local cache](#keeping-a-local-cache) · [Resuming a watch](#resuming-a-watch) · [Memory watch metrics](#memory-watch-metrics)
+
 Lists return a resource version for their snapshot. Set `limit` to page
 through that snapshot and pass the returned `metadata.continue` value to the
 next request with the same resource, namespace, and selectors. Cursors work

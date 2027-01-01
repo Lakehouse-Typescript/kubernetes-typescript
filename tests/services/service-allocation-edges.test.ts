@@ -443,3 +443,22 @@ test("stored Service repair detects each legacy allocation shape", async () => {
     await store.close();
   }
 });
+
+test("a new first port leaves later explicit and restored NodePorts available", async () => {
+  for (const explicit of [true, false]) {
+    const store = new MemoryObjectStore();
+    try {
+      const allocator = new ServiceAllocator(store, new ResourceRegistry(), { clusterIPRanges: ["10.96.0.0/24"] });
+      await allocator.initialize();
+      const http = { name: "http", port: 80, protocol: "TCP" };
+      const old = await allocator.create(service("web", { type: "NodePort", ports: [http] }));
+      const [original] = old.spec?.ports as Array<{ nodePort: number }>;
+      const updated = await allocator.update({ ...old, spec: { ...old.spec, ports: [
+        { name: "metrics", port: 8080, protocol: "TCP" }, { ...http, ...(explicit ? { nodePort: original!.nodePort } : {}) },
+      ] } }, old);
+      const ports = updated.spec?.ports as Array<{ nodePort: number }>;
+      assert.equal(ports[1]?.nodePort, original!.nodePort);
+      assert.notEqual(ports[0]?.nodePort, original!.nodePort);
+    } finally { await store.close(); }
+  }
+});

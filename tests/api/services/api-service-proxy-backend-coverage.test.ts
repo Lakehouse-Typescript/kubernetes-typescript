@@ -51,3 +51,23 @@ test("APIService target lookup handles malformed port collections and legacy end
   assert.equal(numericTarget.hostname, "10.0.0.8");
   assert.equal(numericTarget.port, 9443);
 });
+
+test("APIService uses the Service port name for both endpoint APIs", async () => {
+  for (const slices of [true, false]) {
+    const ports = [{ name: "backend", port: 9000 }, { name: "https", port: 8443 }];
+    const store = {
+      async get(resource: { plural: string }) {
+        if (resource.plural === "services") return { spec: { ports: [{ name: "https", port: 443, targetPort: "backend" }] } };
+        return { subsets: [{ ports, addresses: [{ ip: "10.0.0.1" }] }] };
+      },
+      async list() { return { items: slices ? [{ metadata: { labels: { "kubernetes.io/service-name": "svc" } },
+        ports, endpoints: [{ addresses: ["10.0.0.2"] }] }] : [] }; },
+    } as unknown as ObjectStore;
+    const target = await new ApiServiceProxy(store, new ResourceRegistry()).backendTarget({
+      apiVersion: "apiregistration.k8s.io/v1", kind: "APIService", metadata: { name: "v1.example.com" },
+      spec: { service: { name: "svc", namespace: "ns" } },
+    });
+    assert.equal(target.hostname, slices ? "10.0.0.2" : "10.0.0.1");
+    assert.equal(target.port, 8443);
+  }
+});

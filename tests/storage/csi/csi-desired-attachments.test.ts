@@ -36,11 +36,17 @@ test("CSI reconciles shared Pod attachments and detaches only after the last con
     nodeName: node, volumes: [{ name: "disk", persistentVolumeClaim: { claimName: "claim", readOnly } }],
   }, "ns");
   try {
-    await store.create(volumes, object("v1", "PersistentVolume", "pv", { accessModes: ["ReadWriteOnce"],
+    await store.create(volumes, object("v1", "PersistentVolume", "pv", { accessModes: ["ReadOnlyMany", "ReadWriteOnce"],
       csi: { driver, volumeHandle: handle, volumeAttributes: { zone: "east" } } }));
     await store.create(claims, object("v1", "PersistentVolumeClaim", "claim", { volumeName: "pv" }, "ns"));
     await store.create(nodes, object("storage.k8s.io/v1", "CSINode", node, { drivers: [{ name: driver, nodeID: "node-id" }] }));
     await store.create(drivers, object("storage.k8s.io/v1", "CSIDriver", driver, { attachRequired: true }));
+    for (const phase of ["Succeeded", "Failed"]) {
+      await store.create(pods, { ...pod(phase.toLowerCase(), false), status: { phase } });
+    }
+    await sync();
+    assert.deepEqual((await store.list(attachments)).items, []);
+    assert.equal(published.length, 0);
     await store.create(pods, pod("a-read", true));
     await store.create(pods, pod("b-write", false));
     await store.create(pods, object("v1", "Pod", "unscheduled", { volumes: [{ name: "disk", persistentVolumeClaim: { claimName: "claim" } }] }, "ns"));
@@ -55,6 +61,7 @@ test("CSI reconciles shared Pod attachments and detaches only after the last con
     assert.deepEqual(attachment.status?.attachmentMetadata, { device: "disk" });
     assert.equal(published.length, 1);
     assert.equal(published[0]?.readonly, false);
+    assert.deepEqual((published[0]?.volume_capability as Message).access_mode, { mode: 1 });
     assert.equal(published[0]?.node_id, "node-id");
     await store.delete(pods, "ns", "b-write");
     await sync();

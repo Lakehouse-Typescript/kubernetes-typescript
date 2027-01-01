@@ -1,5 +1,7 @@
 # APIService OpenAPI discovery
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Registered APIService backends contribute their group and version paths to the
 cluster OpenAPI documents. The API server combines the paths and their schemas,
 renaming conflicting definitions and updating references as needed.

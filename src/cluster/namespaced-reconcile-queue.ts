@@ -13,6 +13,7 @@ export class NamespacedReconcileQueue {
   private readonly failures = new Map<string, number>();
   private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly delayed = new Map<string, { due: number; timer: ReturnType<typeof setTimeout> }>();
+  private readonly deferred = new Set<string>();
   private running: Promise<void> | undefined;
   private wake: (() => void) | undefined;
 
@@ -31,7 +32,9 @@ export class NamespacedReconcileQueue {
   request(namespace: string = everyNamespace, target?: string): Promise<void> {
     if (this.signal.aborted) return Promise.resolve();
     // A failing namespace waits for its retry, so its own partial writes cannot turn it into a hot loop.
-    if (!this.retries.has(namespace)) {
+    if (this.retries.has(namespace)) {
+      this.deferred.add(namespace);
+    } else {
       if (namespace === everyNamespace) {
         this.all = true;
         this.namespaces.clear();
@@ -98,6 +101,8 @@ export class NamespacedReconcileQueue {
       const namespace = this.all ? everyNamespace : this.namespaces.keys().next().value as string;
       const targets = this.namespaces.get(namespace);
       if (this.all) {
+        // Only changes received after this full pass starts still need a retry.
+        this.deferred.clear();
         this.all = false;
         this.namespaces.clear();
       } else {
@@ -128,6 +133,8 @@ export class NamespacedReconcileQueue {
     this.failures.clear();
     for (const timer of this.retries.values()) clearTimeout(timer);
     this.retries.clear();
+    for (const key of this.deferred) this.namespaces.set(key, undefined);
+    this.deferred.clear();
   }
 
   // Each namespace backs off alone, so one that keeps failing does not hold up the others.
@@ -139,6 +146,7 @@ export class NamespacedReconcileQueue {
     const delay = Math.min(initialRetryDelayMs * 2 ** Math.min(failures, 5), maximumRetryDelayMs);
     this.retries.set(namespace, setTimeout(() => {
       this.retries.delete(namespace);
+      this.deferred.delete(namespace);
       void this.request(namespace);
     }, delay));
   }
@@ -148,6 +156,7 @@ export class NamespacedReconcileQueue {
     for (const { timer } of this.delayed.values()) clearTimeout(timer);
     this.retries.clear();
     this.delayed.clear();
+    this.deferred.clear();
     this.failures.clear();
     this.wake?.();
   }

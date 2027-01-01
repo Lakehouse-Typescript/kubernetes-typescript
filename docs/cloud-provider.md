@@ -1,5 +1,7 @@
 # Cloud provider integration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Set `KUBERNETES_CLOUD_PROVIDER_SOCKET` to an absolute Unix socket path to enable the cloud controller. The controller uses its own leader Lease. Set `KUBERNETES_CLOUD_CLUSTER_NAME` to identify the cluster in provider requests. The default is `kubernetes`.
 
 Enable `KUBERNETES_NODE_EXTERNAL_CLOUD_PROVIDER=true` on each node to register with the cloud initialization taint. The cloud controller sets the provider ID, topology labels and addresses, then removes the taint. It checks unready nodes for provider existence and shutdown.

@@ -631,3 +631,24 @@ test("cloud provider adapter validates optional capabilities and malformed respo
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("foreign load balancers keep their provider, status and finalizer", async () => {
+  const store = new MemoryObjectStore(), registry = new ResourceRegistry();
+  const services = registry.getByPlural("services")!;
+  const calls: string[] = [];
+  const controller = new CloudController(store, registry, { name: "default", loadBalancer: {
+    get: async () => { calls.push("get"); return true; },
+    ensure: async () => { calls.push("ensure"); return {}; },
+    delete: async () => { calls.push("delete"); },
+  } }, { clusterName: "cluster", finalize: async () => { calls.push("finalize"); },
+    deleteNode: async () => {}, onError: (error) => { throw error; } });
+  try {
+    const service = await store.create(services, { apiVersion: "v1", kind: "Service",
+      metadata: { name: "web", namespace: "default", finalizers: ["service.kubernetes.io/load-balancer-cleanup"] },
+      spec: { type: "LoadBalancer", loadBalancerClass: "other.example/lb" },
+      status: { loadBalancer: { ingress: [{ ip: "192.0.2.1" }] } } });
+    await controller.reconcile(new AbortController().signal);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await store.get(services, "default", "web"), service);
+  } finally { await store.close(); }
+});

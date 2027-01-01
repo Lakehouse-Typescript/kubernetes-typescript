@@ -1,6 +1,6 @@
 # Kubernetes cluster configuration and API examples
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Start in PowerShell](#start-in-powershell)
 - [Namespaces and storage](#namespaces-and-storage)

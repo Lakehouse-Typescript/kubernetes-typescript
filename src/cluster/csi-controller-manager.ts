@@ -19,6 +19,7 @@ import {
 import type { ObjectStore, StoreChange } from "../storage/object-store.js";
 import { allowsClaimReference } from "../storage/reference-grant.js";
 import { ephemeralClaimIsForPod, podVolumeClaimName } from "../storage/ephemeral-volume.js";
+import { csiAccessModes } from "../storage/csi-access-modes.js";
 import { csiAttachmentName } from "../storage/csi-identifiers.js";
 import {
   csiDriverForProvisioner, inlineMigrationVolume, translatedPersistentVolume, translatedStorageClass,
@@ -64,6 +65,7 @@ interface DesiredAttachment {
   inlineVolumeSpec?: RecordValue;
   volumeHandle: string;
   readOnly: boolean;
+  accessModes?: string[];
   exclusive: boolean;
   pod: KubernetesObject;
 }
@@ -194,9 +196,8 @@ function namespacedName(namespace: string, name: string): string {
   return namespace + "/" + name;
 }
 
-function multiAttachAllowed(volume: KubernetesObject): boolean {
-  const modes = strings(record(volume.spec)?.accessModes);
-  return modes.length === 0 || modes.includes("ReadWriteMany") || modes.includes("ReadOnlyMany");
+function multiAttachAllowed(modes: string[]): boolean {
+  return modes.length === 0 || modes[0] === "ReadWriteMany" || modes[0] === "ReadOnlyMany";
 }
 
 function podChangeMatters({ type, object, previous }: StoreChange): boolean {
@@ -274,21 +275,20 @@ function controllerCall<Response extends RecordValue>(
   });
 }
 
-function csiAccessMode(pv: KubernetesObject): number {
-  const modes = strings(record(pv.spec)?.accessModes);
+function csiAccessMode(modes: string[]): number {
   if (modes.includes("ReadWriteOncePod")) return 6;
   if (modes.includes("ReadWriteMany")) return 5;
-  if (modes.includes("ReadOnlyMany")) return 3;
+  if (modes[0] === "ReadOnlyMany") return 3;
   return 1;
 }
 
-function csiVolumeCapability(pv: KubernetesObject): RecordValue {
+function csiVolumeCapability(pv: KubernetesObject, modes = csiAccessModes(pv.spec?.accessModes)): RecordValue {
   const spec = record(pv.spec) ?? {};
   const csi = record(spec.csi) ?? {};
   const accessType = stringValue(spec.volumeMode) === "Block"
     ? { block: {} }
     : { mount: { fs_type: stringValue(csi.fsType) ?? "", mount_flags: strings(spec.mountOptions) } };
-  return { ...accessType, access_mode: { mode: csiAccessMode(pv) } };
+  return { ...accessType, access_mode: { mode: csiAccessMode(modes) } };
 }
 
 function asStringMap(value: unknown): Record<string, string> {
@@ -594,12 +594,14 @@ export class CsiControllerManager {
 
     for (const pod of podSnapshot.items) {
       if (signal.aborted) return;
+      if (pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed") continue;
       const podSpec = record(pod.spec) ?? {};
       const namespace = stringValue(pod.metadata.namespace);
       const nodeName = stringValue(podSpec.nodeName);
       if (namespace === undefined || nodeName === undefined || nodeName === "") continue;
       for (const podVolume of records(podSpec.volumes)) {
         const claimName = podVolumeClaimName(pod, podVolume);
+        let claimModes: unknown;
         let persistentVolumeName: string | undefined;
         let volume: KubernetesObject | undefined;
         try {
@@ -611,6 +613,7 @@ export class CsiControllerManager {
             const claim = claims.get(namespacedName(namespace, claimName));
             if (claim === undefined) continue;
             if (record(podVolume.ephemeral) !== undefined && !ephemeralClaimIsForPod(claim, pod)) continue;
+            claimModes = claim.spec?.accessModes;
             persistentVolumeName = persistentVolumeClaimVolumeName(claim);
             if (persistentVolumeName === undefined) continue;
             const original = volumes.get(persistentVolumeName);
@@ -628,8 +631,9 @@ export class CsiControllerManager {
         if (record(drivers.get(driver)?.spec)?.attachRequired === false) continue;
         const nodeID = this.nodeIdForDriver(csiNodes.get(nodeName), driver);
         const key = csiAttachmentName(volumeHandle, driver, nodeName);
+        const accessModes = csiAccessModes(volume.spec?.accessModes, claimModes);
         const readOnly = csi?.readOnly === true || record(podVolume.persistentVolumeClaim)?.readOnly === true ||
-          strings(record(volume.spec)?.accessModes).includes("ReadOnlyMany");
+          accessModes[0] === "ReadOnlyMany";
         const existing = desired.get(key);
         if (existing === undefined) {
           desired.set(key, {
@@ -641,7 +645,8 @@ export class CsiControllerManager {
               ? { inlineVolumeSpec: record(volume.spec) ?? {} } : { persistentVolumeName }),
             volumeHandle,
             readOnly,
-            exclusive: persistentVolumeName !== undefined && !multiAttachAllowed(volume),
+            accessModes,
+            exclusive: persistentVolumeName !== undefined && !multiAttachAllowed(accessModes),
             pod,
           });
         } else if (!readOnly) {
@@ -3067,7 +3072,7 @@ export class CsiControllerManager {
     const publish = await controllerCall<RecordValue>(client, "controllerPublishVolume", {
         volume_id: desired.volumeHandle,
         node_id: nodeID,
-        volume_capability: csiVolumeCapability(volume),
+        volume_capability: csiVolumeCapability(volume, desired.accessModes),
         readonly: desired.readOnly ? await this.supportsPublishReadonly(client, signal) : false,
         volume_context: asStringMap(record(record(volume.spec)?.csi)?.volumeAttributes),
         secrets: await this.controllerPublishSecrets(volume),

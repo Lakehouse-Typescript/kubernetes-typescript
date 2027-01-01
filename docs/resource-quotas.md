@@ -1,5 +1,7 @@
 # Resource quota accounting
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 ResourceQuota tracks object counts, active Pods, compute requests and limits,
 Service ports and load balancers, PVC storage, and device claims. Storage class
 and VolumeAttributesClass scopes follow the corresponding PVC fields.

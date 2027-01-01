@@ -1,5 +1,7 @@
 # EndpointSlice mirroring
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The controller manager mirrors manually maintained core `Endpoints` into
 `discovery.k8s.io/v1` EndpointSlices when a Service with the same name and
 namespace omits its selector. Consumers can use the resulting slices for Service

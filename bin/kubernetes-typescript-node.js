@@ -11,7 +11,7 @@ Set KUBERNETES_API_SERVER and KUBERNETES_NODE_API_TOKEN for the API server.
 
 Options:
   -h, --help     Show this help
-  -v, --version  Print the version
+  -v, --version  Print the installed version
 
 Example:
   KUBERNETES_NODE_NAME=worker-1 kubernetes-typescript-node

@@ -1,5 +1,7 @@
 # Pod garbage collection
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The controller manager checks Pods every 20 seconds. It collects:
 
 - Terminal Pods above the configured cluster threshold, preferring evicted

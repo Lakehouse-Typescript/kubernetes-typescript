@@ -27,6 +27,7 @@ import { FibreChannelVolumeMounter } from "./fibre-channel-volume.js";
 import { FlexVolumeMounter } from "./flex-volume.js";
 import { flexDriverDirectory, type FlexVolumeSpec } from "../storage/flex-volume.js";
 import { FilesystemVolumeStats } from "./filesystem-volume-stats.js";
+import { csiAccessModes } from "../storage/csi-access-modes.js";
 import { csiAttachmentName } from "../storage/csi-identifiers.js";
 import { inlineMigrationVolume, translatedPersistentVolume } from "../storage/csi-migration.js";
 import { ensureHugePageVolume, hugePageVolumeSize } from "./hugepage-volume.js";
@@ -1933,6 +1934,7 @@ export class PodVolumeManager {
       if (volume === undefined || csi === undefined || driver === undefined || volumeId === undefined) {
         throw new Error("Migrated volume " + name + " has an incomplete CSI source");
       }
+      const accessModes = csiAccessModes(volume.spec?.accessModes);
       const stageSecretRef = record(csi.nodeStageSecretRef);
       const publishSecretRef = record(csi.nodePublishSecretRef);
       const nodeExpandSecretRef = record(csi.nodeExpandSecretRef);
@@ -1940,10 +1942,9 @@ export class PodVolumeManager {
         driver, volumeId,
         volumeContext: stringMap(csi.volumeAttributes),
         fsType: stringValue(csi.fsType) ?? "",
-        readOnly: csi.readOnly === true || Array.isArray(volume.spec?.accessModes) && volume.spec.accessModes.includes("ReadOnlyMany"),
+        readOnly: csi.readOnly === true || accessModes[0] === "ReadOnlyMany",
         block: false,
-        accessModes: Array.isArray(volume.spec?.accessModes)
-          ? volume.spec.accessModes.filter((entry): entry is string => typeof entry === "string") : ["ReadWriteOnce"],
+        accessModes,
         mountOptions: [],
         ...(stageSecretRef === undefined ? {} : { stageSecretRef }),
         ...(publishSecretRef === undefined ? {} : { publishSecretRef }),
@@ -1967,6 +1968,7 @@ export class PodVolumeManager {
     if (volumeMode !== "Filesystem" && volumeMode !== "Block") {
       throw new Error(`PersistentVolumeClaim ${namespace}/${claimName} uses unsupported volumeMode ${volumeMode}`);
     }
+    const accessModes = csiAccessModes(persistentVolumeSpec.accessModes, claimSpec.accessModes);
     const stageSecretRef = record(csiSource.nodeStageSecretRef);
     const publishSecretRef = record(csiSource.nodePublishSecretRef);
     const nodeExpandSecretRef = record(csiSource.nodeExpandSecretRef);
@@ -1979,11 +1981,9 @@ export class PodVolumeManager {
       volumeContext: stringMap(csiSource.volumeAttributes),
       fsType: stringValue(csiSource.fsType) ?? "",
       readOnly: source.readOnly === true || csiSource.readOnly === true ||
-        (Array.isArray(persistentVolumeSpec.accessModes) && persistentVolumeSpec.accessModes.includes("ReadOnlyMany")),
+        accessModes[0] === "ReadOnlyMany",
       block: volumeMode === "Block",
-      accessModes: Array.isArray(persistentVolumeSpec.accessModes)
-        ? persistentVolumeSpec.accessModes.filter((entry): entry is string => typeof entry === "string")
-        : ["ReadWriteOnce"],
+      accessModes,
       mountOptions: Array.isArray(persistentVolumeSpec.mountOptions)
         ? persistentVolumeSpec.mountOptions.filter((entry): entry is string => typeof entry === "string")
         : [],

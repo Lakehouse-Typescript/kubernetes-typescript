@@ -157,7 +157,13 @@ export class ApiServiceProxy implements NamespaceResourceClient, ScaleResourceCl
     if (servicePort === undefined) throw new Error("APIService backing Service port was not found");
     const targetPort = servicePort.targetPort ?? servicePort.port;
     const servicePortName = typeof servicePort.name === "string" ? servicePort.name : undefined;
-    const endpointPortName = typeof targetPort === "string" ? targetPort : servicePortName;
+    const resolvePort = (ports: Record<string, unknown>[]) => {
+      // Endpoint port names follow ServicePort.name, even for named container ports.
+      const match = ports.find((entry) => (entry.name ?? "") === (servicePortName ?? ""));
+      const legacy = typeof targetPort === "string" ? ports.find((entry) => entry.name === targetPort) : undefined;
+      const port = (match ?? legacy)?.port;
+      return typeof port === "number" ? port : endpointPortNumber;
+    };
     const endpointPortNumber = typeof targetPort === "number" ? targetPort : servicePortNumber;
     const servername = serviceReference.name + "." + serviceReference.namespace + ".svc";
     const caBundle = typeof spec.caBundle === "string" && spec.caBundle !== ""
@@ -177,10 +183,7 @@ export class ApiServiceProxy implements NamespaceResourceClient, ScaleResourceCl
         const labels = isRecord(slice.metadata.labels) ? slice.metadata.labels : {};
         if (labels["kubernetes.io/service-name"] !== serviceReference.name) continue;
         const ports = Array.isArray(slice.ports) ? slice.ports.filter(isRecord) : [];
-        const endpointPort = ports.find((entry) => endpointPortName !== undefined
-          ? entry.name === endpointPortName
-          : entry.port === endpointPortNumber);
-        const port = typeof endpointPort?.port === "number" ? endpointPort.port : endpointPortNumber;
+        const port = resolvePort(ports);
         const endpoints = Array.isArray(slice.endpoints) ? slice.endpoints.filter(isRecord) : [];
         for (const endpoint of endpoints) {
           const conditions = isRecord(endpoint.conditions) ? endpoint.conditions : {};
@@ -198,10 +201,7 @@ export class ApiServiceProxy implements NamespaceResourceClient, ScaleResourceCl
       const subsets = Array.isArray(endpointObject?.subsets) ? endpointObject.subsets.filter(isRecord) : [];
       for (const subset of subsets) {
         const ports = Array.isArray(subset.ports) ? subset.ports.filter(isRecord) : [];
-        const endpointPort = ports.find((entry) => endpointPortName !== undefined
-          ? entry.name === endpointPortName
-          : entry.port === endpointPortNumber);
-        const port = typeof endpointPort?.port === "number" ? endpointPort.port : endpointPortNumber;
+        const port = resolvePort(ports);
         const addresses = Array.isArray(subset.addresses) ? subset.addresses.filter(isRecord) : [];
         const address = addresses.find((entry) => typeof entry.ip === "string");
         if (typeof address?.ip === "string") return { ...targetBase, hostname: address.ip, port };

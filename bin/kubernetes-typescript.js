@@ -16,7 +16,7 @@ Set KUBERNETES_API_TOKEN and choose ETCD_ENDPOINTS or temporary memory storage.
 
 Options:
   -h, --help     Show this help
-  -v, --version  Print the version
+  -v, --version  Print the installed version
 
 Example:
   KUBERNETES_STORAGE_BACKEND=memory ${cliName}

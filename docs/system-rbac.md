@@ -1,5 +1,7 @@
 # System RBAC
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API server creates the Kubernetes bootstrap ClusterRoles, ClusterRoleBindings, Roles, and RoleBindings at startup. The catalog follows Kubernetes v1.37 and supports the 1.36 and 1.37 emulation versions. Generic workload and composite PodGroup settings select the corresponding policy rules and controller identities.
 
 Controller roles are bound to their individual ServiceAccounts in `kube-system`. The catalog also includes the standard component identities, namespace-scoped leader-election and authentication-reader bindings, and the sources for the `admin`, `edit`, and `view` aggregation roles.

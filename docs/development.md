@@ -1,5 +1,7 @@
 # Local development
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use Node.js 22.13.0 or newer and npm. The standard checks run locally, independently of a cluster
 or an etcd service.
 

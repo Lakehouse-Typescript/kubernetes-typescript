@@ -1,5 +1,7 @@
 # Storage version migration
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Changing a CRD's storage version affects subsequent writes. Existing objects
 remain readable through served versions, with defaults from their stored
 schema applied before conversion. Reads prune fields using the stored and

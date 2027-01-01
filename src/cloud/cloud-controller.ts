@@ -303,7 +303,8 @@ export class CloudController {
     if (resource === undefined || balancer === undefined) return service;
     const spec = service.spec ?? {};
     const owns = spec.loadBalancerClass === this.options.loadBalancerClass;
-    const wants = spec.type === "LoadBalancer" && owns && service.metadata.deletionTimestamp === undefined;
+    if (spec.type === "LoadBalancer" && !owns) return service;
+    const wants = spec.type === "LoadBalancer" && service.metadata.deletionTimestamp === undefined;
     const hasFinalizer = service.metadata.finalizers?.includes(lbFinalizer) === true;
     if (!wants) {
       if (!hasFinalizer) return service;

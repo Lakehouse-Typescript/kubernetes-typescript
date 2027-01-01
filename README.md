@@ -6,7 +6,7 @@ Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package
 
 ## Quick start
 
-Try an in-memory control plane on macOS or Linux. The generated token grants local administrator access, so keep it private.
+Start an in-memory control plane on macOS or Linux, check readiness and list its namespaces. The generated token grants local administrator access, so keep it private.
 
 ```sh
 mkdir kube-demo
@@ -34,7 +34,20 @@ Use `npx kubectl-ts --help` for client operations and `npx kubernetes-ts --help`
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `kubernetes` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `kubernetes`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+Run `npm run` to list the other tools. For example, `npm run --silent cli:kubectl -- --help` shows the options for `kubectl`.
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `kubernetes` from that project.
 
 ```sh
 npm install

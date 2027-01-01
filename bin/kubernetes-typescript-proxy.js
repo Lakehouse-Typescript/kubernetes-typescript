@@ -11,7 +11,7 @@ Set KUBERNETES_API_SERVER and KUBERNETES_SERVICE_PROXY_API_TOKEN for the API ser
 
 Options:
   -h, --help     Show this help
-  -v, --version  Print the version
+  -v, --version  Print the installed version
 
 Example:
   KUBERNETES_NODE_NAME=worker-1 kubernetes-typescript-proxy

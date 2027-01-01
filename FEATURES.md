@@ -1,6 +1,6 @@
 # Kubernetes TypeScript features
 
-[Quick start](README.md#quick-start) · [kubernetes-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
 
 ## Run a cluster
 

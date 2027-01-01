@@ -287,7 +287,6 @@ export class CronJobController {
     const cacheKey = namespace + "/" + context.uid;
     let children = (jobs?.owned(namespace, context.uid) ?? allJobs)
       .filter((job) => objectNamespace(job) === namespace && ownedByCronJob(job, context));
-    children = await this.pruneHistory(context, children, jobResource);
     const active = activeJobs(children);
     const lastSuccessfulTime = children
       .filter((job) => terminalJobCondition(job) === "Complete")
@@ -296,6 +295,8 @@ export class CronJobController {
       .sort((left, right) => right - left)[0];
     await this.updateStatus(current, active, lastSuccessfulTime, undefined, cronJobResource);
 
+    // Persist the completion time before pruning the last successful Job.
+    children = await this.pruneHistory(context, children, jobResource);
     if (context.suspend) return;
     const now = Date.now();
     const due = this.scheduledTime(context, now);

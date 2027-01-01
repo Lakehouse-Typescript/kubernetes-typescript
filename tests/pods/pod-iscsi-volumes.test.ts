@@ -191,10 +191,18 @@ test("CSI-backed volumes reject incomplete migrated and persistent volume source
     bound.claim.spec.volumeMode = "Unsupported";
     await assert.rejects(internal.resolveCsiVolume(context, "data", "persistentVolumeClaim", {}, bound), /unsupported volumeMode Unsupported/);
     bound.claim.spec.volumeMode = "Block";
+    bound.volume.spec.accessModes = ["ReadOnlyMany", "ReadWriteOnce"];
+    bound.claim.spec.accessModes = ["ReadWriteOnce"];
     const result = await internal.resolveCsiVolume(context, "data", "persistentVolumeClaim", {}, bound) as Record<string, unknown>;
     assert.equal(result.driver, "example.csi");
     assert.equal(result.volumeId, "volume");
     assert.equal(result.block, true);
+    assert.equal(result.readOnly, false);
+    assert.deepEqual(result.accessModes, ["ReadWriteOnce"]);
+    bound.claim.spec.accessModes = ["ReadOnlyMany"];
+    const reader = await internal.resolveCsiVolume(context, "data", "persistentVolumeClaim", {}, bound) as Record<string, unknown>;
+    assert.equal(reader.readOnly, true);
+    assert.deepEqual(reader.accessModes, ["ReadOnlyMany"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

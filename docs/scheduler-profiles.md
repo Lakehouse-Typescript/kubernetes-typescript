@@ -1,5 +1,7 @@
 # Scheduler profiles
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Set `KUBERNETES_SCHEDULER_CONFIG_FILE` to a YAML or JSON file containing a
 `kubescheduler.config.k8s.io/v1` `KubeSchedulerConfiguration`. Profiles share
 the scheduler's priority queue. Pods select a profile with

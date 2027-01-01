@@ -325,3 +325,18 @@ test("CronJob ownership indexes preserve namespace, kind and name checks", async
     for (const name of ["a", "b", "c", "d"]) assert.equal((await get(name)).status?.lastSuccessfulTime, "2025-01-01T00:00:00.000Z");
   } finally { await store.close(); }
 });
+
+test("zero successful history still records the latest completion", async () => {
+  const { store, jobs, create, get, children, reconcile, errors } = fixture();
+  await create("archive", { suspend: true, successfulJobsHistoryLimit: 0 });
+  const completionTime = "2025-03-30T01:00:00.000Z";
+  await store.create(jobs, { apiVersion: "batch/v1", kind: "Job",
+    metadata: { name: "done", namespace: "default", ownerReferences: [
+      { apiVersion: "batch/v1", kind: "CronJob", name: "archive", uid: "archive-uid", controller: true },
+    ] }, status: { completionTime, conditions: [{ type: "Complete", status: "True", lastTransitionTime: completionTime }] } });
+  await reconcile();
+  await reconcile();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await children(), []);
+  assert.equal((await get("archive")).status?.lastSuccessfulTime, completionTime);
+});

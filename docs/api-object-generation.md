@@ -1,5 +1,7 @@
 # API object generation
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API server and controllers maintain `metadata.generation` using the
 Kubernetes resource strategy for each kind. Workload controllers can use the
 generation to associate reported status with the desired state they observed.

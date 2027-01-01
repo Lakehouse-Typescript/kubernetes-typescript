@@ -1,5 +1,7 @@
 # IPVS Service proxy
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Set `KUBERNETES_SERVICE_PROXY_MODE=ipvs` on a Linux node to use the IPVS
 backend. It reconciles ClusterIP, ExternalIP, LoadBalancer, and NodePort
 virtual services for IPv4 and IPv6. TCP, UDP, and SCTP use the same endpoint

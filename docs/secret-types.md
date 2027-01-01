@@ -1,5 +1,7 @@
 # Secret types
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API supports the Kubernetes v1.37 Secret types. An omitted type defaults
 to `Opaque`. Custom types can use a qualified name for their own consumers.
 

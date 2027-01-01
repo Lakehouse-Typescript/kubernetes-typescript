@@ -1237,15 +1237,21 @@ export class ServiceAllocator {
         delete port.nodePort;
       }
     } else {
+      // Keep this Service's reservations separate from ports owned by other Services.
+      const reserved = new Set(explicitValues);
       if (needsAutomaticPorts && oldService !== undefined && serviceSupportsNodePorts(oldService)) {
         for (const entry of ports) {
           const port = asRecord(entry);
           if (port === undefined || typeof port.nodePort === "number" && port.nodePort > 0) continue;
           const prior = oldByName.get(asString(port.name) ?? "");
-          if (prior !== undefined && !explicitValues.has(prior)) port.nodePort = prior;
+          if (prior !== undefined && !explicitValues.has(prior)) {
+            port.nodePort = prior;
+            reserved.add(prior);
+          }
         }
       }
 
+      if (needsHealthCheck && typeof spec.healthCheckNodePort === "number") reserved.add(spec.healthCheckNodePort);
       const used = new Set(next.allocatedNodePorts);
       const oldHealthCheckNodePort = oldService !== undefined && serviceNeedsHealthCheckNodePort(oldService)
         ? serviceSpec(oldService).healthCheckNodePort
@@ -1273,7 +1279,7 @@ export class ServiceAllocator {
         if (allocated === 0 && existingForServicePort !== undefined) {
           allocated = existingForServicePort;
         } else if (allocated === 0) {
-          allocated = this.allocateNodePort(used);
+          allocated = this.allocateNodePort(used, reserved);
           if (allocated === 0) {
             throw new ApiError("InternalError", `failed to allocate a NodePort for Service ${objectName(service) ?? ""}`, {
               name: objectName(service),
@@ -1354,16 +1360,16 @@ export class ServiceAllocator {
     }
   }
 
-  private allocateNodePort(used: Set<number>): number {
+  private allocateNodePort(used: Set<number>, reserved?: ReadonlySet<number>): number {
     const staticBandSize = this.nodePortRange.size <= 16
       ? 0
       : Math.min(Math.max(16, Math.floor(this.nodePortRange.size / 32)), 128);
     const dynamicStart = this.nodePortRange.base + staticBandSize;
     for (let port = dynamicStart; port <= this.nodePortRange.end; port += 1) {
-      if (!used.has(port)) return port;
+      if (!used.has(port) && !reserved?.has(port)) return port;
     }
     for (let port = this.nodePortRange.base; port < dynamicStart; port += 1) {
-      if (!used.has(port)) return port;
+      if (!used.has(port) && !reserved?.has(port)) return port;
     }
     return 0;
   }

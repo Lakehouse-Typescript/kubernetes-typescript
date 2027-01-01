@@ -1,5 +1,7 @@
 # Object metadata
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The API validates labels, annotations, owner references, finalizers, and
 managed fields on Kubernetes resources. Namespaced resources use the
 namespace from the request path. Annotation keys are case-insensitive for
