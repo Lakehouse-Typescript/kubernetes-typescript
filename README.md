@@ -2,7 +2,7 @@
 
 Run a Kubernetes-compatible control plane and worker nodes in Node.js. Create namespaces and manage Pods through the API server, the CLI or a TypeScript application.
 
-Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.13+ · [`kubernetes-typescript` on npm](https://www.npmjs.com/package/kubernetes-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kubernetes-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -31,6 +31,18 @@ The control plane keeps its state in memory until you stop it. In a shell with j
 ## Command line
 
 Use `npx kubectl-ts --help` for client operations and `npx kubernetes-ts --help` for the server. Both accept `--version`. The explicit aliases keep the local client and server easy to distinguish from other installations.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `kubernetes` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/kubernetes" --version
+```
 
 ## Guides
 
