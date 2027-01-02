@@ -7,8 +7,9 @@ import { ObjectReconciler } from "../../src/cluster/reconcile-each.js";
 import { RetryBackoff } from "../../src/cluster/retry-backoff.js";
 import { parallelBatch, slowStartBatch } from "../../src/cluster/slow-start-batch.js";
 
-test("a namespace that keeps failing does not hold up the others", { timeout: 5_000 }, async () => {
+test("a namespace that keeps failing does not hold up the others", { timeout: 5_000 }, async (t) => {
   const stop = new AbortController();
+  t.after(() => stop.abort());
   const passes: string[] = [];
   const queue = new NamespacedReconcileQueue(stop.signal, async (namespace) => {
     passes.push(namespace ?? "*");
@@ -25,8 +26,9 @@ test("a namespace that keeps failing does not hold up the others", { timeout: 5_
   await queue.settled();
 });
 
-test("a failing namespace backs off even when it is requested again", async () => {
+test("a failing namespace backs off even when it is requested again", async (t) => {
   const stop = new AbortController();
+  t.after(() => stop.abort());
   let attempts = 0;
   const queue = new NamespacedReconcileQueue(stop.signal, async () => {
     attempts += 1;
@@ -43,8 +45,9 @@ test("a failing namespace backs off even when it is requested again", async () =
   await queue.settled();
 });
 
-test("a delayed request runs at the earliest deadline and stops with the controller", async () => {
+test("a delayed request runs at the earliest deadline and stops with the controller", async (t) => {
   const stop = new AbortController();
+  t.after(() => stop.abort());
   const passes: number[] = [];
   const started = performance.now();
   const queue = new NamespacedReconcileQueue(stop.signal, async () => { passes.push(performance.now() - started); }, () => undefined);

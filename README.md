@@ -1,4 +1,4 @@
-# Kubernetes TypeScript
+# Kubernetes TypeScript - Run a control plane and worker nodes in Node.js
 
 Run a Kubernetes-compatible control plane and worker nodes in Node.js. Create namespaces and manage Pods through the API server, the CLI or a TypeScript application.
 

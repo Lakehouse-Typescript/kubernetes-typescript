@@ -100,13 +100,7 @@ import {
   type FieldValidationMode,
   type ResourceDefinition,
 } from "../api/resources.js";
-import {
-  exactFieldSelectorValue,
-  matchesFields,
-  matchesLabels,
-  parseFieldSelector,
-  parseLabelSelector,
-} from "../api/selectors.js";
+import { exactFieldSelectorValue, parseFieldSelector, parseLabelSelector } from "../api/selectors.js";
 import {
   isRecord,
   type KubernetesObject,
@@ -201,6 +195,7 @@ import { builtinStorageVersion, convertBuiltinToStorage, convertBuiltinVersion }
 import { coreEventForResponse, isCoreEvent, isEventsV1 } from "../api/event-version-conversion.js";
 import { validateEventWrite } from "../api/event-validation.js";
 import { TlsFileReloader } from "./tls-file-reloader.js";
+import { selected, watchEventFor } from "./watch-events.js";
 
 // The limit of the upstream API server.
 const maximumBodyBytes = 3 * 1024 * 1024;
@@ -728,14 +723,6 @@ function scaleObjectFor(resource: ResourceDefinition, object: KubernetesObject):
   };
 }
 
-function selected(
-  object: KubernetesObject,
-  labels: ReturnType<typeof parseLabelSelector>,
-  fields: ReturnType<typeof parseFieldSelector>,
-): boolean {
-  return matchesLabels(object, labels) && matchesFields(object, fields);
-}
-
 function usesDirectStorage(resource: ResourceDefinition): boolean {
   return resource.storageVersion === undefined && resource.customResourceDefinition === undefined &&
     builtinStorageVersion(resource) === undefined;
@@ -743,30 +730,6 @@ function usesDirectStorage(resource: ResourceDefinition): boolean {
 
 function exactNameSelector(fields: ReturnType<typeof parseFieldSelector>): string | undefined {
   return fields.find((field) => field.key === "metadata.name" && field.operator === "equals")?.values[0];
-}
-
-function watchEventFor(
-  change: StoreChange,
-  labels: ReturnType<typeof parseLabelSelector>,
-  fields: ReturnType<typeof parseFieldSelector>,
-): { type: string; object: KubernetesObject } | undefined {
-  const afterMatches = change.type !== "DELETED" && selected(change.object, labels, fields);
-  const before = change.previous;
-  const beforeMatches = before !== undefined && selected(before, labels, fields);
-  if (change.type === "ADDED") {
-    return afterMatches ? { type: "ADDED", object: change.object } : undefined;
-  }
-  if (change.type === "MODIFIED") {
-    if (afterMatches) return { type: before === undefined || beforeMatches ? "MODIFIED" : "ADDED", object: change.object };
-    if (beforeMatches && before !== undefined) {
-      const deleted = structuredClone(before);
-      deleted.metadata.resourceVersion = change.revision;
-      return { type: "DELETED", object: deleted };
-    }
-    return undefined;
-  }
-  if (beforeMatches) return { type: "DELETED", object: change.object };
-  return undefined;
 }
 
 /**
