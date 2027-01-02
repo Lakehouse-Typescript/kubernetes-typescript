@@ -186,7 +186,7 @@ export class FlexVolumeMounter {
 
   async prepare(input: FlexMountInput): Promise<{ path: string; readOnly: boolean; selinuxRelabel: boolean; supportsMetrics: boolean }> {
     return this.exclusive(async () => {
-      if (input.signal?.aborted) throw input.signal.reason ?? new Error("Operation aborted");
+      if (input.signal?.aborted) throw input.signal.reason;
       safeName(input.volumeName);
       const { spec, podUID, signal } = input;
       const driver = await this.drivers.get(spec.driver);
@@ -262,7 +262,7 @@ export class FlexVolumeMounter {
     oldSize: bigint; newSize: bigint; signal?: AbortSignal }): Promise<void> {
     await this.exclusive(async () => {
       const { spec, podUID, volumeName, volumeUID, oldSize, newSize, signal } = input;
-      if (signal?.aborted) throw signal.reason ?? new Error("Operation aborted");
+      if (signal?.aborted) throw signal.reason;
       if ((this.expanded.get(volumeUID) ?? 0n) >= newSize) return;
       const driver = await this.drivers.get(spec.driver);
       if (!(await driver.initialize(signal)).requiresFSResize) return;

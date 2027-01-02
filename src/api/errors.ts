@@ -121,3 +121,12 @@ export function invalid(
     causes,
   });
 }
+
+export function isApiError<Value extends ApiError["code"]>(
+  error: unknown, code: Value, ...others: Value[]
+): error is ApiError & { readonly code: Value };
+export function isApiError(error: unknown, ...codes: ApiError["code"][]): error is ApiError;
+export function isApiError(error: unknown, ...codes: ApiError["code"][]): error is ApiError {
+  return error instanceof ApiError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

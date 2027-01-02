@@ -120,7 +120,7 @@ export class FibreChannelVolumeMounter {
   async prepare(input: FibreChannelVolumeInput): Promise<{ path: string; block: boolean; readOnly: boolean }> {
     return this.exclusive(async () => {
       if (process.platform !== "linux") throw new Error("Fibre Channel volumes require Linux");
-      if (input.signal?.aborted) throw input.signal.reason ?? new Error("Operation aborted");
+      if (input.signal?.aborted) throw input.signal.reason;
       const directory = resolve(input.podVolumeDirectory);
       const parts = relative(this.podDirectory, directory).split(sep);
       if (!isAbsolute(input.podVolumeDirectory) || parts.length !== 4 || parts[0] === ".." ||
@@ -195,7 +195,7 @@ export class FibreChannelVolumeMounter {
   }
 
   private async rescan(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) throw signal.reason ?? new Error("Operation aborted");
+    if (signal?.aborted) throw signal.reason;
     const hosts = (await this.entries("/sys/class/scsi_host")).filter((name) => /^host\d+$/.test(name));
     await Promise.all(hosts.map((host) => this.operations.write(`/sys/class/scsi_host/${host}/scan`, "- - -")));
   }

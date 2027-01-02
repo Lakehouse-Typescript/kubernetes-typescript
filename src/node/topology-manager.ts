@@ -210,3 +210,7 @@ export class TopologyManager {
     }));
   }
 }
+
+export function isTopologyAffinityError(error: unknown): error is TopologyAffinityError {
+  return error instanceof TopologyAffinityError;
+}

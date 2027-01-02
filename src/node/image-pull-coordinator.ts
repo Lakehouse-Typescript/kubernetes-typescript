@@ -70,7 +70,7 @@ export class ImagePullCoordinator {
         abort: () => {
           const index = this.waiters.indexOf(waiter);
           if (index >= 0) this.waiters.splice(index, 1);
-          reject(signal?.reason ?? new Error("Image pull was aborted"));
+          reject(signal?.reason);
         },
       };
       this.waiters.push(waiter);

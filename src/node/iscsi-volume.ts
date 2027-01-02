@@ -72,7 +72,7 @@ const linuxOperations: IscsiVolumeOperations = {
   writeFile: async (path, value, mode) => { await writeFile(path, value, mode === undefined ? undefined : { mode }); },
   pause: async (milliseconds, signal) => new Promise((resolvePause, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason ?? new Error("Operation aborted"));
+      reject(signal.reason);
       return;
     }
     const timer = setTimeout(() => {
@@ -81,7 +81,7 @@ const linuxOperations: IscsiVolumeOperations = {
     }, milliseconds);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal?.reason ?? new Error("Operation aborted"));
+      reject(signal?.reason);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   }),
@@ -508,7 +508,7 @@ export class IscsiVolumeMounter {
         await this.operations.run("iscsiadm", [...iscsiArgs, "-o", "update", "-n", `${prefix}.${key}`, "-v", value], signal);
       }
     } catch {
-      if (signal?.aborted) throw signal.reason ?? new Error("Operation aborted");
+      if (signal?.aborted) throw signal.reason;
       throw new Error("iSCSI CHAP settings could not be applied");
     }
   }

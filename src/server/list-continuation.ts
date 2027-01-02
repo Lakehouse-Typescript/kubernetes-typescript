@@ -63,3 +63,12 @@ export class ExpiredListContinuation extends ApiError {
     return { ...super.toStatus(), metadata: { continue: this.token } };
   }
 }
+
+export function isExpiredListContinuation<Value extends ExpiredListContinuation["code"]>(
+  error: unknown, code: Value, ...others: Value[]
+): error is ExpiredListContinuation & { readonly code: Value };
+export function isExpiredListContinuation(error: unknown, ...codes: ExpiredListContinuation["code"][]): error is ExpiredListContinuation;
+export function isExpiredListContinuation(error: unknown, ...codes: ExpiredListContinuation["code"][]): error is ExpiredListContinuation {
+  return error instanceof ExpiredListContinuation &&
+    (codes.length === 0 || codes.includes(error.code));
+}

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import type { ResourceDefinition } from "../api/resources.js";
 import { storageKeyGroup, storageKeyVersion } from "./resource-key.js";
@@ -362,6 +363,10 @@ export class EtcdV3ObjectStore implements ObjectStore {
     await this.compactor.close();
     await this.transport.close();
     await this.transformer?.close?.();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async currentRevision(signal?: AbortSignal): Promise<string> {

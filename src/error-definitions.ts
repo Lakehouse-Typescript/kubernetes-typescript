@@ -70,3 +70,38 @@ export function isKubernetesApiError(
   return error instanceof KubernetesApiError &&
     (statuses.length === 0 || statuses.includes(error.statusCode));
 }
+
+export function isCloudProviderError<Value extends CloudProviderError['code']>(
+  error: unknown, code: Value, ...others: Value[]
+): error is CloudProviderError & { readonly code: Value };
+export function isCloudProviderError(error: unknown, ...codes: CloudProviderError['code'][]): error is CloudProviderError;
+export function isCloudProviderError(error: unknown, ...codes: CloudProviderError['code'][]): error is CloudProviderError {
+  return error instanceof CloudProviderError &&
+    (codes.length === 0 || codes.includes(error.code));
+}
+
+export function isCpuManagerAdmissionError(error: unknown): error is CpuManagerAdmissionError {
+  return error instanceof CpuManagerAdmissionError;
+}
+
+export function isLinuxNetlinkError<Value extends LinuxNetlinkError['errno']>(
+  error: unknown, code: Value, ...others: Value[]
+): error is LinuxNetlinkError & { readonly errno: Value };
+export function isLinuxNetlinkError(error: unknown, ...codes: LinuxNetlinkError['errno'][]): error is LinuxNetlinkError;
+export function isLinuxNetlinkError(error: unknown, ...codes: LinuxNetlinkError['errno'][]): error is LinuxNetlinkError {
+  return error instanceof LinuxNetlinkError &&
+    (codes.length === 0 || codes.includes(error.errno));
+}
+
+export function isMemoryManagerAdmissionError(error: unknown): error is MemoryManagerAdmissionError {
+  return error instanceof MemoryManagerAdmissionError;
+}
+
+export function isPodStreamError<Value extends PodStreamError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is PodStreamError & { readonly statusCode: Value };
+export function isPodStreamError(error: unknown, ...statuses: PodStreamError['statusCode'][]): error is PodStreamError;
+export function isPodStreamError(error: unknown, ...statuses: PodStreamError['statusCode'][]): error is PodStreamError {
+  return error instanceof PodStreamError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

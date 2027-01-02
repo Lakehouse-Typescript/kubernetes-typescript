@@ -100,3 +100,12 @@ function interceptWrites(store: ObjectStore, around: <Result>(write: () => Promi
   return Object.fromEntries(Object.entries(methods)
     .filter(([name]) => store[name as keyof ObjectStore] !== undefined)) as unknown as ObjectStore;
 }
+
+export function isLeadershipLostError<Value extends LeadershipLostError["code"]>(
+  error: unknown, code: Value, ...others: Value[]
+): error is LeadershipLostError & { readonly code: Value };
+export function isLeadershipLostError(error: unknown, ...codes: LeadershipLostError["code"][]): error is LeadershipLostError;
+export function isLeadershipLostError(error: unknown, ...codes: LeadershipLostError["code"][]): error is LeadershipLostError {
+  return error instanceof LeadershipLostError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

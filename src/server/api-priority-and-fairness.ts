@@ -1500,3 +1500,12 @@ export class ApiPriorityAndFairness {
     }
   }
 }
+
+export function isApiPriorityAndFairnessError<Value extends ApiPriorityAndFairnessError["code"]>(
+  error: unknown, code: Value, ...others: Value[]
+): error is ApiPriorityAndFairnessError & { readonly code: Value };
+export function isApiPriorityAndFairnessError(error: unknown, ...codes: ApiPriorityAndFairnessError["code"][]): error is ApiPriorityAndFairnessError;
+export function isApiPriorityAndFairnessError(error: unknown, ...codes: ApiPriorityAndFairnessError["code"][]): error is ApiPriorityAndFairnessError {
+  return error instanceof ApiPriorityAndFairnessError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

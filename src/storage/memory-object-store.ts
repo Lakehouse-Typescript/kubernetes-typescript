@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { ApiError, notFound, objectModified, resourceExpired, tooLargeResourceVersion } from "../api/errors.js";
 import { getLabel } from "../api/label-selector-validation.js";
@@ -232,6 +233,10 @@ export class MemoryObjectStore implements ObjectStore {
     this.clearEventExpirationTimer();
     this.eventExpirations.clear();
     for (const watcher of this.watchers) this.closeWatcher(watcher);
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async currentRevision(signal?: AbortSignal): Promise<string> {
